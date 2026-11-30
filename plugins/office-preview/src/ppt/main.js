@@ -2,6 +2,8 @@ import { init } from 'pptx-preview';
 import JSZip from 'jszip';
 import { errorMessage, formatSize, sniff } from '../common/format.js';
 import { bootstrap, onClick, ui } from '../common/host.js';
+import { preparePresentation } from './package.js';
+import { configurePresentation } from './background.js';
 
 const $ = (id) => document.getElementById(id);
 const content = $('content');
@@ -186,20 +188,26 @@ async function render({ bytes, fileType, isCurrent }) {
   if (!zip.file('ppt/presentation.xml')) {
     throw new Error('這個檔案不是 PowerPoint 簡報（找不到 ppt/presentation.xml）。它可能是 Word、Excel 或其他壓縮檔。');
   }
+  const prepared = await preparePresentation(zip, bytes);
+  if (!isCurrent()) return;
 
   const token = ++renderToken;
   previewer?.destroy?.();
   stage.replaceChildren();
   previewer = init(stage, { width: BASE_WIDTH, mode: 'list' });
-  // pptx-preview 會把輸入的 ArrayBuffer 交給 JSZip；複製一份，避免動到 Orca 傳進來的原始資料
-  const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  await previewer.load(copy);
+  try {
+    await previewer.load(prepared.buffer);
+    configurePresentation(previewer, prepared);
+  } catch (err) {
+    throw new Error(`簡報解析失敗：${errorMessage(err)}`);
+  }
   if (!isCurrent() || token !== renderToken) return;
 
   slideCount = previewer.slideCount || 0;
-  if (!slideCount) throw new Error('這份簡報沒有投影片。');
+  if (!slideCount) throw new Error('簡報解析失敗：檔案有投影片清單，但預覽器未能讀取投影片。');
   index = Math.min(index, slideCount - 1);
   ui.info(`${formatSize(bytes.byteLength)}${fileType ? ` · ${fileType}` : ''}`);
+  ui.notice(prepared.ignoredMasters ? `已略過 ${prepared.ignoredMasters} 個未使用且不存在的母片宣告；原始檔未變更。` : '');
 
   const wrapper = stage.querySelector('.pptx-preview-wrapper');
   wrapper?.replaceChildren();

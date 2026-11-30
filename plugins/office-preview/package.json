@@ -1,6 +1,6 @@
 {
   "name": "office-preview",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Orca Office 文件預覽外掛的建置與測試設定（執行時不需要 node_modules，建置結果已放在 editor/dist）。",
   "type": "module",

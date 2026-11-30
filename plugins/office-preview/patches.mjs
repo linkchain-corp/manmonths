@@ -35,6 +35,28 @@ const patches = [
     filter: /pptx-preview[\\/]dist[\\/]pptx-preview\.es\.js$/,
     why: 'pptx-preview：容錯與圖表動畫',
     edits: [
+      // 不限制作者的圖片命名（Marp 使用 Slide-1-image-1.png 等名稱）。
+      {
+        pattern: /return t\.startsWith\("ppt\/media\/image"\)/,
+        replacement: 'return /^ppt\\/media\\/.+\\.(png|jpe?g|gif|svg|webp|bmp|ico|emf|wmf)$/i.test(t)'
+      },
+      {
+        pattern: /case"png":e="image\/png";break;/,
+        replacement: 'case"svg":e="image/svg+xml";break;case"webp":e="image/webp";break;case"png":e="image/png";break;'
+      },
+      {
+        pattern: /\(y=n\.name\)\.substr\(2\+\(~-y\.lastIndexOf\("\."\)>>>0\)\)/,
+        replacement: '(y=n.name).substr(2+(~-y.lastIndexOf(".")>>>0)).toLowerCase()'
+      },
+      // 這兩個 catch 原本吞掉 XML／必要資源讀取錯誤，最後誤報成零張投影片。
+      {
+        pattern: /case 22:return r\.sent\(\),\[3,23\];case 23:return\[2\]/,
+        replacement: 'case 22:throw r.sent();case 23:return[2]'
+      },
+      {
+        pattern: /case 4:return r\.sent\(\),\[3,5\];case 5:return\[2\]/,
+        replacement: 'case 4:throw r.sent();case 5:return[2]'
+      },
       // 部分簡報（例如 LibreOffice 存出的）的 presentation.xml 沒有 p:defaultTextStyle，
       // 原本會在 Object.keys(undefined) 丟出未處理的例外（畫面雖然仍能畫出來，但會污染外掛記錄）。
       {

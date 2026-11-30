@@ -4,7 +4,7 @@
   "id": "office-preview",
   "publisher": "linkchain-corp",
   "name": "Office 文件預覽",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Office 文件預覽：在 Orca 內直接開啟 Word（.docx / .doc）、Excel（.xlsx / .xls / .ods 等）與 PowerPoint（.pptx）。完全離線、唯讀預覽，不會改動原檔。",
   "icon": "assets/icon.png",
   "cover": {
