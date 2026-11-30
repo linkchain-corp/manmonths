@@ -141,9 +141,9 @@
       ],
       "releases": [
         {
-          "version": "1.0.0",
-          "commit": "8614e0d614ffc957c6635e81a69f341ed517e8e7",
-          "contentHash": "ade035e37bc006be50f525a2eafd600957ecdd8d736697cf6af3680ff2ee62c7",
+          "version": "1.0.1",
+          "commit": "d2210f1928ae4abebe5441dc488382b614280e77",
+          "contentHash": "9741e3ab66ba98c1303a3580c50de7dda78e121ee576d14bdc569cca56c91eda",
           "execution": "sandboxed-ui",
           "minimumOrca": "1.4.248",
           "name": "Office 文件預覽",
