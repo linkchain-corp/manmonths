@@ -8,6 +8,13 @@
 
 ---
 
+## 1.0.1 版本說明
+
+- 修正 Marp 等工具產生的圖片背景簡報：圖片不再限定檔名以 `image` 開頭，依關聯檔定位圖片並支援來源裁切、伸展及透明度。
+- 只在記憶體中略過未被引用且不存在的母片宣告，不修改原始簡報。缺少投影片或必要資源時，顯示缺少的檔名與引用來源。
+- 投影片依簡報清單的順序顯示；區分空簡報與解析失敗，避免錯誤顯示「沒有投影片」。
+- 圖片背景的平鋪模式、外部連結圖片與進階圖片效果仍未支援；平鋪或外部連結背景會明確提示。
+
 ## 支援的格式
 
 | 類型 | 副檔名 | 預覽方式 | 還原度 |
@@ -71,6 +78,16 @@ npm run build      # 重新打包 editor/dist/*.js（改過 src/ 就要跑，並
 npm test           # 單元測試
 orca plugin check . && orca plugin validate .
 ```
+
+PowerPoint 瀏覽器回歸測試（使用瀏覽器原生 XML 解析器與實際 `pptx-preview`）：
+
+```bash
+node test/build-ppt-browser.mjs
+python test/create-ppt-fixture.py .orca/tests/ordinary.pptx  # 需要 python-pptx、Pillow
+python -m http.server 18726 --bind 127.0.0.1
+```
+
+開啟 `http://127.0.0.1:18726/test/ppt-package.html?fixture=/.orca/tests/ordinary.pptx`，頁面列出所有測試結果；`window.pptTestResults` 可供自動化讀取。不帶 `fixture` 參數時執行封裝、錯誤與背景幾何測試。`.orca/` 是測試產物，不會進入外掛封裝。
 
 - **為什麼打包結果也要 commit？** Orca 安裝外掛時只抓 Git 內的檔案，使用者端不會跑 npm / esbuild。
 - **離線與 CSP**：編輯器 frame 沒有網路，只能載入外掛資料夾內的檔案、`data:` 與 `blob:`；打包後不含任何外部 URL。Word 圖片以 base64 內嵌。
