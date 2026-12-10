@@ -4,7 +4,7 @@
   "id": "tfs-work-items",
   "publisher": "linkchain-corp",
   "name": "Azure DevOps",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Azure DevOps / 地端 TFS 工項互動面板，支援使用 PAT 查詢、新增（Task / Bug）、更新狀態、留言與一鍵派工給 Orca Agent。",
   "icon": "assets/icon.png",
   "author": {
@@ -61,7 +61,7 @@
       {
         "key": "authMode",
         "title": "認證方式",
-        "description": "PAT：使用個人存取權杖。Windows：使用這台電腦目前登入的網域帳號（Kerberos，僅限 Windows，網址須用網域名稱）；失敗時若已設定 PAT 會自動改用 PAT。",
+        "description": "PAT：使用個人存取權杖。Windows：使用目前登入的網域帳號，依 Windows 原則選用 Kerberos 或 NTLM，不依賴 curl（僅限 Windows，請使用網域名稱）；失敗時若已設定 PAT 會自動改用 PAT。",
         "type": "string",
         "default": "pat",
         "enum": ["pat", "windows"],

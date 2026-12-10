@@ -435,7 +435,7 @@
   function updateAuthModeUI() {
     const isWindows = cfgAuthMode.value === 'windows';
     cfgAuthHint.textContent = isWindows
-      ? '使用這台電腦目前登入的網域帳號（Kerberos），免輸入帳密。僅限 Windows，網址須用網域名稱（不能用 IP）。驗證失敗時，若下方有填 PAT 會自動改用 PAT。'
+      ? '使用目前登入的網域帳號，依 Windows 原則選用 Kerberos 或 NTLM，免輸入帳密。僅限 Windows，請使用 TFS 網域名稱。驗證失敗時，若下方有填 PAT 會自動改用 PAT。'
       : '使用個人存取權杖（PAT）連線。';
     cfgPatLabel.textContent = isWindows
       ? 'PAT（選填，Windows 驗證失敗時的備用）'
