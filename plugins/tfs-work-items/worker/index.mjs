@@ -710,13 +710,16 @@ async function mapLimit(items, limit, fn) {
 export default function activate(orca) {
   orca.log('TFS Work Items worker activated.');
 
+  // 面板 plugin.request 沒帶資料時 Orca 傳 null；統一轉成空物件，避免 handler 讀取 null 的屬性
+  const handle = (name, fn) => orca.panels.handle(name, (input, ctx) => fn(input ?? {}, ctx));
+
   // Orca 專案自動關聯（Host 不支援時 supported() 為 false，面板會隱藏相關功能）
   const links = createOrcaLinks(orca, {
     getTfsUrl: async () => (await loadConfig(orca)).tfsUrl,
     listTfsProjects: async () => (await fetchProjectsCatalog(await loadConfig(orca), false)).projects
   });
 
-  orca.panels.handle('tfs.getConfig', async () => {
+  handle('tfs.getConfig', async () => {
     const cfg = await loadConfig(orca);
     return {
       tfsUrl: cfg.tfsUrl,
@@ -731,7 +734,7 @@ export default function activate(orca) {
     };
   });
 
-  orca.panels.handle('tfs.saveConfig', async (input = {}) => {
+  handle('tfs.saveConfig', async (input = {}) => {
     if (typeof input.tfsUrl === 'string') {
       await orca.settings.set('tfsUrl', normalizeBaseUrl(input.tfsUrl));
     }
@@ -767,12 +770,12 @@ export default function activate(orca) {
     };
   });
 
-  orca.panels.handle('tfs.clearPat', async () => {
+  handle('tfs.clearPat', async () => {
     await orca.secrets.delete(SECRET_PAT_KEY);
     return { ok: true };
   });
 
-  orca.panels.handle('tfs.testConnection', async (input) => {
+  handle('tfs.testConnection', async (input) => {
     const baseCfg = await loadConfig(orca);
     const cfg = {
       ...baseCfg,
@@ -793,7 +796,7 @@ export default function activate(orca) {
     };
   });
 
-  orca.panels.handle('tfs.listProjects', async (input = {}) => {
+  handle('tfs.listProjects', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects } = await fetchProjectsCatalog(cfg, Boolean(input.force));
     return { projects: await withAliases(cfg, projects) };
@@ -839,18 +842,18 @@ export default function activate(orca) {
     return { cfg, projects, coll: await currentCollection(cfg) };
   }
 
-  orca.panels.handle('aliases.set', async (input = {}) => {
+  handle('aliases.set', async (input = {}) => {
     const { cfg, projects, coll } = await aliasContext();
     const res = await updateAliasStore((store) => Aliases.setAliases(store, coll, projects, input.changes));
     return { ...res, projects: await withAliases(cfg, projects) };
   });
 
-  orca.panels.handle('aliases.export', async () => {
+  handle('aliases.export', async () => {
     const { projects, coll } = await aliasContext();
     return Aliases.exportAliases(await readAliasStore(), coll, projects);
   });
 
-  orca.panels.handle('aliases.previewImport', async (input = {}) => {
+  handle('aliases.previewImport', async (input = {}) => {
     const { projects, coll } = await aliasContext();
     try {
       return Aliases.previewImport(await readAliasStore(), coll, projects, input.data);
@@ -859,7 +862,7 @@ export default function activate(orca) {
     }
   });
 
-  orca.panels.handle('aliases.applyImport', async (input = {}) => {
+  handle('aliases.applyImport', async (input = {}) => {
     const { cfg, projects, coll } = await aliasContext();
     let res;
     try {
@@ -873,13 +876,13 @@ export default function activate(orca) {
     return { ...res, projects: await withAliases(cfg, projects) };
   });
 
-  orca.panels.handle('tfs.getWorkItemTypeStates', async (input = {}) => {
+  handle('tfs.getWorkItemTypeStates', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const states = await fetchWorkItemTypeStates(cfg, input.project, input.type);
     return { states };
   });
 
-  orca.panels.handle('tfs.getWorkItemAncestors', async (input = {}) => {
+  handle('tfs.getWorkItemAncestors', async (input = {}) => {
     const id = Number(input.id);
     if (!Number.isInteger(id) || id <= 0) {
       throw makeError('缺少有效的工項 ID。', 'invalid_params');
@@ -890,7 +893,7 @@ export default function activate(orca) {
   });
 
   // 篩選選項：依查詢的專案動態取得工項類型與狀態（跨專案合併、去重），不寫死類型
-  orca.panels.handle('tfs.listFilterOptions', async (input = {}) => {
+  handle('tfs.listFilterOptions', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
     const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
@@ -913,13 +916,13 @@ export default function activate(orca) {
   });
 
   // 人員搜尋（指派對象、建立者）：輸入至少 2 個字才向 TFS 查詢，最多 20 筆
-  orca.panels.handle('tfs.searchPeople', async (input = {}) => {
+  handle('tfs.searchPeople', async (input = {}) => {
     const cfg = await loadConfig(orca);
     return searchPeople(cfg, input.text);
   });
 
   // 目前登入者（顯示用；查詢條件一律用 WIQL 的 @Me）
-  orca.panels.handle('tfs.getMe', async () => {
+  handle('tfs.getMe', async () => {
     const cfg = await loadConfig(orca);
     return cached(`me|${cfg.tfsUrl}|${cfg.authMode}`, META_TTL_MS, async () => {
       const conn = await fetchConnectionData(cfg);
@@ -939,7 +942,7 @@ export default function activate(orca) {
   });
 
   // Iteration／Area 路徑選項
-  orca.panels.handle('tfs.listPaths', async (input = {}) => {
+  handle('tfs.listPaths', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const kind = input.kind === 'areas' ? 'areas' : 'iterations';
     const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
@@ -955,7 +958,7 @@ export default function activate(orca) {
   });
 
   // 標籤選項；伺服器不提供標籤清單時回傳 supported:false（面板改為直接輸入標籤）
-  orca.panels.handle('tfs.listTags', async (input = {}) => {
+  handle('tfs.listTags', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
     const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
@@ -980,7 +983,7 @@ export default function activate(orca) {
     };
   });
 
-  orca.panels.handle('tfs.listWorkItems', async (input = {}) => {
+  handle('tfs.listWorkItems', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects, projectMap } = await fetchProjectsCatalog(cfg, false).catch(() => ({
       projects: cachedProjects,
@@ -1066,7 +1069,7 @@ export default function activate(orca) {
   });
 
   // ---- 個人查詢偏好（只存在本機的外掛儲存區，不傳送到外部服務） ----
-  orca.panels.handle('prefs.get', async () => {
+  handle('prefs.get', async () => {
     if (!orca.storage) return { supported: false, prefs: null };
     try {
       return { supported: true, prefs: (await orca.storage.get(PREFS_KEY)) ?? null };
@@ -1075,7 +1078,7 @@ export default function activate(orca) {
     }
   });
 
-  orca.panels.handle('prefs.set', async (input = {}) => {
+  handle('prefs.set', async (input = {}) => {
     if (!orca.storage) return { ok: false };
     const value = input && typeof input.prefs === 'object' && input.prefs ? input.prefs : null;
     // 大小上限：偏好只含名稱與條件，正常情況遠小於此
@@ -1085,9 +1088,9 @@ export default function activate(orca) {
   });
 
   // ---- Orca 專案自動關聯 ----
-  orca.panels.handle('orca.links.list', async (input = {}) => links.inventory({ force: Boolean(input.force) }));
-  orca.panels.handle('orca.links.current', async (input = {}) => links.current({ force: Boolean(input.force) }));
-  orca.panels.handle('orca.links.set', async (input = {}) => {
+  handle('orca.links.list', async (input = {}) => links.inventory({ force: Boolean(input.force) }));
+  handle('orca.links.current', async (input = {}) => links.current({ force: Boolean(input.force) }));
+  handle('orca.links.set', async (input = {}) => {
     const res = await links.set(input);
     try { orca.panels.post?.('orca.linksChanged', {}); } catch { /* 面板未開啟 */ }
     return res;
@@ -1099,7 +1102,7 @@ export default function activate(orca) {
     });
   }
 
-  orca.panels.handle('tfs.createWorkItem', async (input = {}) => {
+  handle('tfs.createWorkItem', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const targetProject = String(input.project || cfg.project || '').trim();
     if (!targetProject || targetProject === '__ALL__') {
@@ -1176,7 +1179,7 @@ export default function activate(orca) {
     return { item: normalized };
   });
 
-  orca.panels.handle('tfs.updateWorkItem', async (input = {}) => {
+  handle('tfs.updateWorkItem', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const id = Number(input.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1215,7 +1218,7 @@ export default function activate(orca) {
     return { item: normalizeWorkItem(cfg, updated, projectMap) };
   });
 
-  orca.panels.handle('tfs.listCurrentAgents', async () => {
+  handle('tfs.listCurrentAgents', async () => {
     const [ctx, res] = await Promise.all([
       orca.host.call('workspace.readContext').catch(() => null),
       orca.host.call('agents.list').catch(() => ({ agents: [] }))
@@ -1229,7 +1232,7 @@ export default function activate(orca) {
 
   // 把工項內容「放進」Agent 的輸入框但不送出，由使用者確認後自行按 Enter。
   // 有指定現有終端機就送給它；否則開新的 CLI。
-  orca.panels.handle('tfs.launchAgent', async (input = {}) => {
+  handle('tfs.launchAgent', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const cleanDesc = stripHtml(input.reproSteps || input.description || '');
     const projPart = input.projectLabel
