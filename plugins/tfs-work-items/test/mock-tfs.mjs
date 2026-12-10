@@ -247,11 +247,13 @@ export const DEFAULT_TYPES = [
  * - stateMeta：{ 專案 或 專案|類型: 狀態 } 個別指定狀態分類
  * - identityPicker:false 模擬沒有 Identity Picker 端點；identities:false 模擬身分端點失敗，'empty' 模擬 General 搜尋找不到
  * - tagsApi：'wit'（預設）| 'tagging'（舊版）| 'none'
+ * - collectionId：connectionData 的 instanceId（Collection ID；null 模擬沒有回傳）
  * - meAccountNoDomain：connectionData 的 Account 不含網域（內部部署 TFS 實測如此）
  */
 export async function startMockTfs({
   items = makeItems(), onRequest, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
-  hiddenTypes = ['Shared Steps'], categories = true, identityPicker = true, identities = true, tagsApi = 'wit', today = MOCK_TODAY, meAccountNoDomain = false
+  hiddenTypes = ['Shared Steps'], categories = true, identityPicker = true, identities = true, tagsApi = 'wit', today = MOCK_TODAY, meAccountNoDomain = false,
+  collectionId = '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'
 } = {}) {
   const log = [];
   const server = http.createServer(async (req, res) => {
@@ -354,7 +356,7 @@ export async function startMockTfs({
       ] });
     }
     if (p === '/_apis/connectionData') {
-      return json(200, { authenticatedUser: { id: 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
+      return json(200, { instanceId: collectionId || undefined, deploymentId: 'dep-0001', authenticatedUser: { id: 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
     }
     if (/\/_apis\/wit\/wiql$/.test(p) && req.method === 'POST') {
       const { query } = JSON.parse(body);

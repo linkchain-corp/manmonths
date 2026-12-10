@@ -717,6 +717,149 @@ try {
     await shot('16-light-orca-links');
   });
 
+  await step('專案自訂別名：設定、搜尋、分組與詳情套用、匯入預覽與匯出、還原；查詢仍用原始專案名稱', async () => {
+    await openPanel();
+    const store = () => JSON.parse(fs.readFileSync(storageFile, 'utf8'));
+    const colorsBefore = store()['panelPrefs.v2'].projectColors;
+    const favBefore = store()['panelPrefs.v2'].favorites;
+    const setAlias = (name, value) => page.eval(`const r = [...document.querySelectorAll('#alias-list .alias-row')].find((x) => x.querySelector('.ar-code').textContent === ${JSON.stringify(name)}); const i = r.querySelector('.ar-input'); i.value = ${JSON.stringify(value)}; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    const aliasRows = () => page.eval(`return [...document.querySelectorAll('#alias-list .alias-row')].map((r) => [r.querySelector('.ar-code').textContent, r.querySelector('.ar-input').value]);`);
+    const aliasSearch = (q) => page.eval(`const i = document.querySelector('#alias-search'); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    const banner = () => text('#banner');
+
+    // 1. 從專案選單進入「名稱管理」
+    await page.click('#pk-project');
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '名稱管理').click();`);
+    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && document.querySelectorAll('#alias-list .alias-row').length === 6`, { label: '名稱管理' });
+    assert.match(await text('#alias-summary'), /0／6 個專案已自訂名稱/);
+
+    // 2. 批次設定兩個專案，儲存一次
+    await setAlias('Infra', '雲端維運平台');
+    await setAlias('DataHub', '數據中台');
+    assert.match(await text('#alias-dirty'), /2 個專案的名稱尚未儲存/);
+    await page.click('#btn-alias-save');
+    await page.waitFor(`/已更新 2 個專案的名稱/.test(document.querySelector('#banner').textContent)`, { label: '儲存別名' });
+    const saved = store()['projectAliases.v1'].entries;
+    assert.deepEqual(saved.map((e) => [e.projectId, e.alias]).sort(), [['id-datahub', '數據中台'], ['id-infra', '雲端維運平台']]);
+    assert.ok(saved.every((e) => e.collectionId === '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'), '以 Collection ID 為鍵');
+    await page.eval(`document.querySelector('#alias-section').scrollIntoView();`);
+    await sleep(100);
+    await shot('26-alias-settings');
+    // 搜尋：別名、原始名稱、描述都找得到；篩選已命名
+    await aliasSearch('雲端');
+    assert.deepEqual((await aliasRows()).map((r) => r[0]), ['Infra']);
+    await aliasSearch('infra');
+    assert.deepEqual((await aliasRows()).map((r) => r[0]), ['Infra']);
+    await aliasSearch('');
+    await page.click('#alias-filter [data-filter="set"]');
+    assert.deepEqual((await aliasRows()).map((r) => r[0]).sort(), ['DataHub', 'Infra']);
+    await page.click('#alias-filter [data-filter="all"]');
+    await page.click('#btn-close-settings');
+
+    // 3. 專案選單：依別名搜尋，主要文字是別名、原始名稱是次要文字；查詢用原始名稱
+    await page.click('#pk-project');
+    await page.eval(`const i = document.querySelector('#pk-pop .pk-search input'); i.value = '雲端'; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    const row = await page.eval(`const r = [...document.querySelectorAll('#pk-pop .pk-row')][0]; return [r.querySelector('.pk-main').textContent, r.querySelector('.pk-sub').textContent];`);
+    assert.deepEqual(row, ['雲端維運平台', 'Infra']);
+    await page.eval(`const i = document.querySelector('#pk-pop .pk-search input'); i.value = 'Infra'; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    assert.deepEqual((await popRows()).map((r) => r.text), ['雲端維運平台'], '原始名稱也搜尋得到');
+    await page.eval(`const i = document.querySelector('#pk-pop .pk-search input'); i.value = ''; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    await clickRow('全部專案');
+    await page.click('#pk-project');
+    await sleep(150);
+    await shot('27-alias-project-picker');
+    await clickRow('雲端維運平台');
+    await clickRow('數據中台');
+    await closePop();
+    await page.click('#pk-assignee');
+    await clickRow('全部人員');
+    await page.click('#pk-state');
+    await clickRow('全部狀態');
+    await closePop();
+    await settle();
+    assert.match(lastWiql().query, /\[System\.TeamProject\] IN \('Infra', 'DataHub'\)/);
+
+    // 4. 工項分組與詳情
+    const groups = await page.eval(`return [...document.querySelectorAll('.group')].map((g) => [g.dataset.key, g.querySelector('.g-label').textContent, g.querySelector('.g-code')?.textContent || '']);`);
+    assert.deepEqual(groups.map((g) => g[1]).sort(), ['數據中台', '雲端維運平台']);
+    assert.ok(groups.every((g) => g[2] === g[0]), '原始名稱為次要文字');
+    await shot('28-alias-groups');
+    // 第一個分組的第一筆工項
+    const firstGroup = groups[0];
+    await page.eval(`document.querySelector('.wi').click();`);
+    await page.waitFor(`!document.querySelector('#view-detail').classList.contains('hidden')`);
+    assert.equal(await text('#detail-project .plabel'), firstGroup[1]);
+    assert.equal(await text('#detail-project .pcode'), firstGroup[0]);
+    await page.click('#btn-close-detail');
+
+    // 5. 匯入：預覽、重複項目預設保留、取消勾選
+    await page.click('#btn-settings');
+    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && document.querySelectorAll('#alias-list .alias-row').length === 6`, { label: '設定頁' });
+    await page.click('#btn-alias-import');
+    await page.eval(`const t = document.querySelector('#alias-io-panel textarea'); t.value = JSON.stringify({ Billing: '帳務中心', Infra: '維運平台', Mobile: '行動應用', Nope: '不存在' });`);
+    await page.eval(`[...document.querySelectorAll('#alias-io-panel button')].find((b) => b.textContent === '預覽').click();`);
+    await page.waitFor(`document.querySelectorAll('#alias-io-panel .aio-item').length === 4`, { label: '匯入預覽' });
+    const pv = await page.eval(`return [...document.querySelectorAll('#alias-io-panel .aio-item')].map((r) => [r.querySelector('.ar-code').textContent, r.querySelector('.aio-badge').textContent, r.querySelector('input').checked]);`);
+    assert.deepEqual(pv, [['Billing', '新增', true], ['Infra', '已有名稱', false], ['Mobile', '新增', true], ['Nope', '找不到專案', false]]);
+    await page.eval(`document.querySelector('#alias-section').scrollIntoView();`);
+    await sleep(100);
+    await shot('29-alias-import-preview');
+    // 取消勾選 Mobile
+    await page.eval(`const r = [...document.querySelectorAll('#alias-io-panel .aio-item')].find((x) => x.querySelector('.ar-code').textContent === 'Mobile'); r.querySelector('input').click();`);
+    await page.eval(`[...document.querySelectorAll('#alias-io-panel button')].find((b) => /^匯入 \\d+ 筆$/.test(b.textContent)).click();`);
+    await page.waitFor(`/匯入完成/.test(document.querySelector('#banner').textContent)`, { label: '匯入完成' });
+    assert.match(await banner(), /新增 1 筆、取代 0 筆、略過 3 筆/);
+    const after = Object.fromEntries(await aliasRows());
+    assert.equal(after.Billing, '帳務中心');
+    assert.equal(after.Infra, '雲端維運平台', '已有名稱不會被覆蓋');
+    assert.equal(after.Mobile, '', '取消勾選的項目不匯入');
+
+    // 6. 匯出
+    await page.click('#btn-alias-export');
+    await page.waitFor(`document.querySelector('#alias-io-panel textarea')?.readOnly`, { label: '匯出' });
+    const exported = JSON.parse(await page.eval(`return document.querySelector('#alias-io-panel textarea').value;`));
+    assert.equal(exported.format, 'orca-tfs-project-aliases');
+    assert.equal(exported.collection.id, '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0');
+    assert.deepEqual(exported.aliases.map((a) => [a.projectName, a.alias]), [['Billing', '帳務中心'], ['DataHub', '數據中台'], ['Infra', '雲端維運平台']]);
+
+    // 窄側邊欄：名稱管理不出現水平捲軸
+    await page.setViewport(280, 700);
+    await page.eval(`document.querySelector('#alias-section').scrollIntoView();`);
+    await sleep(150);
+    await noHScroll('280px 名稱管理');
+    await shot('30-alias-narrow-280');
+    await page.setViewport(400, 800);
+    // 7. Orca 關聯設定也顯示別名（關聯本身仍存原始名稱）
+    await page.waitFor(`document.querySelectorAll('#links-list .link-row').length === 3`);
+    const chips = await page.eval(`const r = [...document.querySelectorAll('.link-row')].find((x) => x.querySelector('.lr-name').textContent === 'erp-core'); return [...r.querySelectorAll('.lr-chip')].map((c) => c.textContent);`);
+    assert.ok(chips.includes('帳務中心'), `關聯顯示別名：${chips}`);
+
+    // 8. 還原原始名稱
+    await page.eval(`const r = [...document.querySelectorAll('#alias-list .alias-row')].find((x) => x.querySelector('.ar-code').textContent === 'DataHub'); r.querySelector('.ar-reset').click();`);
+    await page.click('#btn-alias-save');
+    await page.waitFor(`/已更新 1 個專案的名稱/.test(document.querySelector('#banner').textContent)`);
+    await page.click('#btn-close-settings');
+    await settle();
+    assert.deepEqual((await page.eval(`return [...document.querySelectorAll('.group .g-label')].map((e) => e.textContent);`)).sort(), ['資料平台', '雲端維運平台'], '還原後顯示描述');
+
+    // 9. 重新啟動後仍有效；配色、收藏、篩選與關聯不受影響；別名從未送到 TFS
+    await sleep(500);
+    await h.restartWorker();
+    await openPanel();
+    // 自動關聯開啟中：範圍為目前 Orca 專案 erp-core（ERP＋Billing），Billing 顯示別名
+    assert.match(await text('#pk-project .pk-label'), /Orca：erp-core/);
+    const labels = await page.eval(`return [...document.querySelectorAll('.group .g-label')].map((e) => e.textContent);`);
+    assert.ok(labels.includes('帳務中心'), `重新啟動後別名仍有效：${labels}`);
+    assert.match(lastWiql().query, /\[System\.TeamProject\] IN \('ERP', 'Billing'\)/);
+    const prefs = store()['panelPrefs.v2'];
+    assert.deepEqual(prefs.projectColors, { ...colorsBefore, ...prefs.projectColors }, '配色不變');
+    for (const [k, v] of Object.entries(colorsBefore)) assert.equal(prefs.projectColors[k], v, `專案 ${k} 配色不變`);
+    assert.deepEqual(prefs.favorites, favBefore, '收藏不變');
+    assert.ok(JSON.stringify(store()['orcaProjectLinks.v1'] || {}).includes('Billing'), '關聯仍存原始名稱');
+    const leaked = h.tfs.log.filter((r) => /雲端維運平台|數據中台|帳務中心/.test(decodeURIComponent(r.path) + (r.body || '')));
+    assert.deepEqual(leaked, [], '別名不得送到 TFS API');
+  });
+
   await step('頁面沒有 JavaScript 錯誤', async () => {
     assert.deepEqual(page.errors, []);
   });

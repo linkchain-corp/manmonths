@@ -101,6 +101,20 @@
   const linksList = $('links-list');
   const btnLinksRefresh = $('btn-links-refresh');
 
+  // 專案名稱管理（設定頁）
+  const aliasSection = $('alias-section');
+  const aliasSearch = $('alias-search');
+  const aliasFilter = $('alias-filter');
+  const aliasSummary = $('alias-summary');
+  const btnAliasImport = $('btn-alias-import');
+  const btnAliasExport = $('btn-alias-export');
+  const aliasIoPanel = $('alias-io-panel');
+  const aliasList = $('alias-list');
+  const aliasActions = $('alias-actions');
+  const aliasDirty = $('alias-dirty');
+  const btnAliasDiscard = $('btn-alias-discard');
+  const btnAliasSave = $('btn-alias-save');
+
   // Settings
   const cfgUrl = $('cfg-url');
   const cfgPat = $('cfg-pat');
@@ -411,8 +425,9 @@
     for (const p of ordered) {
       const opt = document.createElement('option');
       opt.value = p.name;
-      opt.textContent = `${favSet.has(p.name) ? '★ ' : ''}${p.label && p.label !== p.name ? `${p.label} (${p.name})` : p.name}`;
-      opt.title = p.description ? `${p.description} (${p.name})` : p.name;
+      const display = projectDisplayText(p);
+      opt.textContent = `${favSet.has(p.name) ? '★ ' : ''}${display !== p.name ? `${display} (${p.name})` : p.name}`;
+      opt.title = projectTitle(p);
       createProject.appendChild(opt);
     }
     const single = resolveRange().projects;
@@ -422,8 +437,9 @@
       createProject.value = single[0];
     }
 
-    // 3. 設定頁預設專案：專案清單更新後，重新顯示目前選擇（標籤可能從名稱變成描述）
+    // 3. 設定頁預設專案：專案清單更新後，重新顯示目前選擇（標籤可能從名稱變成描述或自訂名稱）
     if (settingsCombo) settingsCombo.setValue(settingsCombo.getValue());
+    if (currentView === 'settings') renderAliases();
   }
 
   // --- Searchable project combobox（設定頁與首頁篩選共用）---
@@ -435,9 +451,34 @@
     return chars.length > max ? `${chars.slice(0, max).join('')}…` : clean;
   }
 
-  // 顯示文字：優先用描述（最多 20 字），沒有描述就用名稱
+  // 顯示文字：自訂別名 → 描述（最多 20 字）→ 原始名稱。別名只用於顯示與搜尋，查詢一律用 p.name
   function projectDisplayText(p) {
-    return truncateChars((p && (p.description || p.name)) || '', 20);
+    if (!p) return '';
+    if (p.alias) return truncateChars(p.alias, 40);
+    return truncateChars(p.description || p.name || '', 20);
+  }
+
+  // 次要文字：原始案號／專案名稱（與主要文字相同時不顯示）
+  function projectSubText(p) {
+    if (!p) return '';
+    return p.name !== projectDisplayText(p) ? p.name : '';
+  }
+
+  function projectTitle(p) {
+    if (!p) return '';
+    const lines = [p.alias ? `${p.alias}（自訂名稱）` : '', `TFS 專案：${p.name}`, p.description ? `描述：${p.description}` : ''];
+    return lines.filter(Boolean).join('\n');
+  }
+
+  // 依原始名稱找專案並取顯示文字；不在目錄中的就顯示原始名稱
+  function projectLabelOf(name) {
+    const p = findProjectByName(name);
+    return p ? projectDisplayText(p) : String(name || '');
+  }
+
+  // 搜尋：原始案號／名稱、描述、自訂別名
+  function projectHaystack(p) {
+    return [p.name, p.description || '', p.alias || ''].map((t) => t.toLowerCase());
   }
 
   function findProjectByName(name) {
@@ -450,8 +491,8 @@
   function filterProjects(query) {
     const q = String(query || '').trim().toLowerCase();
     if (!q) return projects.slice();
-    const hit = (p) => p.name.toLowerCase().includes(q) || (p.description || '').toLowerCase().includes(q);
-    const starts = (p) => p.name.toLowerCase().startsWith(q) || (p.description || '').toLowerCase().startsWith(q);
+    const hit = (p) => projectHaystack(p).some((t) => t.includes(q));
+    const starts = (p) => projectHaystack(p).some((t) => t.startsWith(q));
     const matched = projects.filter(hit);
     return [...matched.filter(starts), ...matched.filter((p) => !starts(p))];
   }
@@ -490,7 +531,7 @@
       if (p) {
         value = p.name;
         input.value = projectDisplayText(p);
-        input.title = `${p.description ? `${p.description} ` : ''}(${p.name})`;
+        input.title = projectTitle(p);
       } else {
         input.value = truncateChars(value, 20);
         input.title = value || defaultTitle;
@@ -527,7 +568,7 @@
       if (!query.trim()) rows.push({ all: true });
       matches.slice(0, COMBO_MAX_ITEMS).forEach((p) => rows.push({ p }));
       if (rows.length === 0) {
-        addNote('找不到符合的專案（可搜尋專案名稱或描述）');
+        addNote('找不到符合的專案（可搜尋專案名稱、描述或自訂名稱）');
         return;
       }
 
@@ -547,10 +588,10 @@
           const sub = document.createElement('div');
           sub.className = 'ci-sub';
           highlightInto(main, projectDisplayText(row.p), query);
-          highlightInto(sub, truncateChars(row.p.name, 30), query);
+          highlightInto(sub, truncateChars(projectSubText(row.p) || row.p.name, 30), query);
           el.appendChild(sub);
           el.dataset.name = row.p.name;
-          el.title = `${row.p.description ? `${row.p.description} ` : ''}(${row.p.name})`;
+          el.title = projectTitle(row.p);
           if (row.p.name === value) el.classList.add('selected');
         }
 
@@ -1067,7 +1108,8 @@
   function rangeTitle() {
     const names = (list) => list.map((n) => {
       const p = findProjectByName(n);
-      return p && p.description ? `${p.description}（${p.name}）` : n;
+      const d = p ? projectDisplayText(p) : n;
+      return d !== n ? `${d}（${n}）` : n;
     }).join('\n');
     if (query.range === 'manual') return `查詢的專案：\n${names(query.projects)}`;
     if (query.range === 'favorites') return `收藏專案：\n${names(knownFavorites()) || '（尚未收藏）'}`;
@@ -1272,8 +1314,8 @@
       value: `p:${p.name}`,
       name: p.name,
       label: display,
-      sub: p.name !== display ? p.name : '',
-      title: p.description ? `${p.description}（${p.name}）` : p.name,
+      sub: projectSubText(p),
+      title: projectTitle(p),
       color: projectColorClass(p.name),
       checked,
       side: {
@@ -1287,7 +1329,7 @@
 
   const projectMatches = (q) => {
     const k = q.toLowerCase();
-    return (p) => !k || p.name.toLowerCase().includes(k) || (p.description || '').toLowerCase().includes(k);
+    return (p) => !k || projectHaystack(p).some((t) => t.includes(k));
   };
 
   // 依收藏 → 最近使用 → 其他排列的專案選項
@@ -1310,7 +1352,7 @@
         more: oth.length > LIMIT ? `還有 ${oth.length - LIMIT} 個，請輸入關鍵字縮小範圍` : ''
       });
     }
-    if (projects.length && !fav.length && !rec.length && !oth.length) secs.push({ items: [], note: '找不到符合的專案（可搜尋名稱或描述）' });
+    if (projects.length && !fav.length && !rec.length && !oth.length) secs.push({ items: [], note: '找不到符合的專案（可搜尋名稱、描述或自訂名稱）' });
     return secs;
   }
 
@@ -1319,7 +1361,7 @@
     const name = orcaProjectName();
     if (!name) return '目前沒有開啟的 Orca 專案';
     const list = orcaCtx?.tfsProjects || [];
-    return list.length ? `${name} → ${list.join('、')}` : `${name}（尚未關聯，可在設定建立）`;
+    return list.length ? `${name} → ${list.map(projectLabelOf).join('、')}` : `${name}（尚未關聯，可在設定建立）`;
   }
 
   function openProjectPicker() {
@@ -1329,7 +1371,7 @@
       multi: true,
       searchable: true,
       minWidth: 270,
-      placeholder: '搜尋專案名稱或描述',
+      placeholder: '搜尋專案名稱、描述或自訂名稱',
       footer: '勾選後自動查詢；點 ☆ 收藏，收藏的專案置頂',
       sections: (q) => {
         const secs = [];
@@ -1392,7 +1434,8 @@
             queryChanged();
           }
         },
-        { label: '清除', title: '取消所有勾選，改為查詢全部專案', run: () => setRange('all') }
+        { label: '清除', title: '取消所有勾選，改為查詢全部專案', run: () => setRange('all') },
+        { label: '名稱管理', title: '自訂專案顯示名稱（例如替案號取好認的名稱），可匯入／匯出對照', close: true, run: (q) => { openAliasSettings(q); } }
       ]
     });
   }
@@ -2489,7 +2532,7 @@
         const key = item.projectName || 'unknown';
         if (!groups.has(key)) {
           groups.set(key, {
-            label: item.projectLabel || key,
+            label: findProjectByName(key) ? projectLabelOf(key) : (item.projectLabel || key),
             name: item.projectName || '',
             items: []
           });
@@ -2651,12 +2694,15 @@
     detailProject.innerHTML = '';
     detailProject.className = `detail-project ${projectColorClass(item.projectName)}`;
     if (item.projectLabel || item.projectName) {
+      // 顯示用別名；item.projectLabel／projectName 保持 TFS 原始資訊（Agent 派送也用原始資訊）
+      const pInfo = findProjectByName(item.projectName);
+      const label = pInfo ? projectDisplayText(pInfo) : (item.projectLabel || item.projectName);
       detailProject.appendChild(el('span', 'pdot'));
-      detailProject.appendChild(el('span', 'plabel', item.projectLabel || item.projectName));
-      if (item.projectName && item.projectName !== item.projectLabel) {
+      detailProject.appendChild(el('span', 'plabel', label));
+      if (item.projectName && item.projectName !== label) {
         detailProject.appendChild(el('span', 'pcode', item.projectName));
       }
-      detailProject.title = `專案：${item.projectLabel || ''}${item.projectName ? `（${item.projectName}）` : ''}`;
+      detailProject.title = pInfo ? projectTitle(pInfo) : `專案：${label}${item.projectName ? `（${item.projectName}）` : ''}`;
     }
 
     // 基本資訊
@@ -2740,7 +2786,7 @@
       return;
     }
     const list = orcaCtx?.tfsProjects || [];
-    linksCurrent.append('目前 Orca 專案：', el('strong', '', name), list.length ? ` → ${list.join('、')}` : '（尚未關聯）');
+    linksCurrent.append('目前 Orca 專案：', el('strong', '', name), list.length ? ` → ${list.map(projectLabelOf).join('、')}` : '（尚未關聯）');
   }
 
   function renderLinks() {
@@ -2755,7 +2801,10 @@
     const curKey = orcaCtx?.orcaProject?.key;
     const linked = (r) => Boolean(r.link && r.link.tfsProjects && r.link.tfsProjects.length);
     const rows = linksData.rows
-      .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.link?.tfsProjects || []).some((n) => n.toLowerCase().includes(q)))
+      .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.link?.tfsProjects || []).some((n) => {
+        const p = findProjectByName(n);
+        return p ? projectHaystack(p).some((t) => t.includes(q)) : n.toLowerCase().includes(q);
+      }))
       .sort((a, b) => ((b.key === curKey) - (a.key === curKey)) || (linked(b) - linked(a)) || a.name.localeCompare(b.name, 'zh-Hant'));
     if (!rows.length) {
       linksList.appendChild(el('div', 'lr-empty', q ? '找不到符合的 Orca 專案' : 'Orca 裡還沒有專案。'));
@@ -2790,7 +2839,7 @@
     for (const n of list) {
       const p = findProjectByName(n);
       const chip = el('span', `lr-chip ${projectColorClass(n)}`, p ? projectDisplayText(p) : n);
-      chip.title = p && p.description ? `${p.description}（${n}）` : n;
+      chip.title = p ? projectTitle(p) : n;
       pj.appendChild(chip);
     }
     for (const n of r.link?.missing || []) {
@@ -2811,7 +2860,7 @@
     acts.appendChild(edit);
     for (const sug of r.suggested || []) {
       if (list.includes(sug)) continue;
-      const b = makeButton(`套用建議：${sug}`, 'btn-sm btn-ghost', 'plus', () => saveLink(r, 'manual', [...list, sug]));
+      const b = makeButton(`套用建議：${projectLabelOf(sug)}`, 'btn-sm btn-ghost', 'plus', () => saveLink(r, 'manual', [...list, sug]));
       b.title = `Orca 專案名稱與 TFS 專案「${sug}」相同；確認後才會建立關聯`;
       acts.appendChild(b);
     }
@@ -2851,7 +2900,7 @@
       await refreshOrcaContext(true);
       renderLinks();
       const msg = mode === 'manual'
-        ? `已將 Orca 專案「${r.name}」關聯到 ${list.join('、')}`
+        ? `已將 Orca 專案「${r.name}」關聯到 ${list.map(projectLabelOf).join('、')}`
         : mode === 'none' ? `已取消「${r.name}」的關聯，之後不會自動帶入` : `「${r.name}」已恢復自動偵測`;
       showBanner(msg, 'success');
       updateFilterButtons();
@@ -2864,18 +2913,364 @@
   async function openSettings() {
     hideBanner();
     Picker.close();
+    closeAliasIo();
     try {
       await loadConfigIntoForm();
     } catch (err) {
       showBanner(err.message || String(err), 'error');
     }
     showView('settings');
+    renderAliases();
     loadLinks();
   }
 
   async function openLinksSettings() {
     await openSettings();
     linksSection.scrollIntoView({ block: 'start' });
+  }
+
+  // ---- 專案名稱管理（自訂別名）----
+  // 別名存在 Worker（以 Collection ID＋Project ID 對應），面板只拿來顯示與搜尋；
+  // 查詢、收藏、配色、Orca 關聯與 Agent 派送一律使用原始專案名稱 p.name
+  const aliasDrafts = new Map(); // projectId -> 尚未儲存的別名（'' = 還原原始名稱）
+  let aliasFilterMode = 'all';
+  let aliasImport = null;        // { data, preview, checked:Set }
+  const ALIAS_ROW_LIMIT = 150;
+
+  const pid = (p) => String(p.id || '').toLowerCase();
+  const savedAlias = (p) => p.alias || '';
+  const draftAlias = (p) => (aliasDrafts.has(pid(p)) ? aliasDrafts.get(pid(p)) : savedAlias(p));
+
+  function updateAliasActions() {
+    const n = aliasDrafts.size;
+    aliasActions.classList.toggle('hidden', !n);
+    aliasDirty.textContent = n ? `${n} 個專案的名稱尚未儲存` : '';
+    const named = projects.filter((p) => savedAlias(p)).length;
+    aliasSummary.textContent = projects.length ? `${named}／${projects.length} 個專案已自訂名稱` : '';
+  }
+
+  function aliasRow(p) {
+    const row = el('div', `alias-row ${projectColorClass(p.name)}`);
+    row.setAttribute('role', 'listitem');
+    row.dataset.id = pid(p);
+    row.appendChild(el('span', 'pk-dot'));
+    const orig = el('div', 'ar-orig');
+    orig.appendChild(el('span', 'ar-desc', p.description ? truncateChars(p.description, 40) : p.name));
+    orig.appendChild(el('span', 'ar-code', p.name));
+    orig.title = `TFS 專案：${p.name}${p.description ? `\n描述：${p.description}` : ''}`;
+    row.appendChild(orig);
+    const input = el('input', 'control ar-input');
+    input.type = 'text';
+    input.maxLength = 60;
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.placeholder = '自訂名稱';
+    input.title = '未設定時顯示原始名稱；Enter 儲存';
+    input.setAttribute('aria-label', `${p.name} 的自訂名稱`);
+    input.value = draftAlias(p);
+    const reset = el('button', 'btn btn-ghost btn-sm ar-reset');
+    reset.type = 'button';
+    reset.title = '還原原始名稱（儲存後生效）';
+    reset.setAttribute('aria-label', `還原 ${p.name} 的原始名稱`);
+    reset.appendChild(icon('undo'));
+    const sync = () => {
+      const v = input.value.replace(/\s+/g, ' ').trim();
+      if (v === savedAlias(p)) aliasDrafts.delete(pid(p));
+      else aliasDrafts.set(pid(p), v);
+      row.classList.toggle('is-dirty', aliasDrafts.has(pid(p)));
+      reset.disabled = !input.value.trim();
+      updateAliasActions();
+    };
+    input.addEventListener('input', sync);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveAliasDrafts(); }
+      if (e.key === 'Escape' && aliasDrafts.has(pid(p))) { e.stopPropagation(); input.value = savedAlias(p); sync(); }
+    });
+    reset.addEventListener('click', () => { input.value = ''; sync(); input.focus(); });
+    reset.disabled = !input.value.trim();
+    row.classList.toggle('is-dirty', aliasDrafts.has(pid(p)));
+    row.append(input, reset);
+    return row;
+  }
+
+  function renderAliases() {
+    aliasList.textContent = '';
+    updateAliasActions();
+    if (!projects.length) {
+      aliasList.appendChild(el('div', 'alias-empty', '尚未載入專案清單，請先完成連線設定並按「測試連線並載入專案」。'));
+      return;
+    }
+    const k = aliasSearch.value.trim().toLowerCase();
+    const rows = projects.filter((p) => {
+      const a = draftAlias(p);
+      if (aliasFilterMode === 'set' && !a) return false;
+      if (aliasFilterMode === 'unset' && a) return false;
+      return !k || [p.name, p.description || '', a, savedAlias(p)].some((t) => t.toLowerCase().includes(k));
+    });
+    if (!rows.length) {
+      aliasList.appendChild(el('div', 'alias-empty', k ? '找不到符合的專案（可搜尋案號、專案名稱、描述或自訂名稱）' : '沒有符合的專案'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    rows.slice(0, ALIAS_ROW_LIMIT).forEach((p) => frag.appendChild(aliasRow(p)));
+    if (rows.length > ALIAS_ROW_LIMIT) frag.appendChild(el('div', 'alias-more', `還有 ${rows.length - ALIAS_ROW_LIMIT} 個專案，請輸入關鍵字縮小範圍`));
+    aliasList.appendChild(frag);
+  }
+
+  // 別名變更後：更新專案目錄並重繪用到專案名稱的地方（查詢條件不變，不需重新查詢）
+  function applyAliasProjects(list) {
+    if (Array.isArray(list) && list.length) populateProjectsUI(list);
+    renderList();
+    renderLinks();
+  }
+
+  async function saveAliasDrafts({ quiet = false } = {}) {
+    if (!aliasDrafts.size) return;
+    const changes = [...aliasDrafts].map(([projectId, alias]) => ({ projectId, alias }));
+    btnAliasSave.disabled = true;
+    try {
+      const res = await callWorker('aliases.set', { changes });
+      aliasDrafts.clear();
+      applyAliasProjects(res.projects);
+      renderAliases();
+      if (!quiet) showBanner(res.changed ? `已更新 ${res.changed} 個專案的名稱` : '名稱沒有變更', 'success');
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+      throw err;
+    } finally {
+      btnAliasSave.disabled = false;
+    }
+  }
+
+  function closeAliasIo() {
+    aliasImport = null;
+    aliasIoPanel.textContent = '';
+    aliasIoPanel.classList.add('hidden');
+  }
+
+  function aliasIoHead(title) {
+    const head = el('div', 'aio-head', title);
+    const x = makeButton('', 'btn-ghost btn-sm', 'close', closeAliasIo);
+    x.title = '關閉';
+    x.setAttribute('aria-label', '關閉');
+    head.appendChild(x);
+    return head;
+  }
+
+  async function openAliasExport() {
+    hideBanner();
+    try {
+      const data = await callWorker('aliases.export', {});
+      if (!data.aliases || !data.aliases.length) {
+        showBanner('目前沒有自訂名稱可以匯出。', 'info');
+        return;
+      }
+      const text = JSON.stringify(data, null, 2);
+      aliasImport = null;
+      aliasIoPanel.textContent = '';
+      aliasIoPanel.appendChild(aliasIoHead(`匯出名稱對照（${data.aliases.length} 筆）`));
+      aliasIoPanel.appendChild(el('div', 'hint', '內容包含 Collection 與專案 ID，同事匯入時只會套用到同一個 Collection 的專案。'));
+      const ta = el('textarea', 'control');
+      ta.readOnly = true;
+      ta.value = text;
+      ta.setAttribute('aria-label', '匯出的 JSON');
+      const acts = el('div', 'aio-row');
+      const copy = makeButton('複製', 'btn-sm', 'copy');
+      copy.addEventListener('click', () => copyWithFeedback(copy, text, '已複製 JSON'));
+      const dl = makeButton('下載 JSON 檔', 'btn-sm', 'export', () => {
+        try {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+          a.download = `tfs-project-names-${new Date().toISOString().slice(0, 10)}.json`;
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        } catch {
+          showBanner('無法下載檔案，請改用「複製」。', 'error');
+        }
+      });
+      acts.append(copy, dl);
+      aliasIoPanel.append(ta, acts);
+      aliasIoPanel.classList.remove('hidden');
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+    }
+  }
+
+  function openAliasImport() {
+    hideBanner();
+    aliasImport = null;
+    aliasIoPanel.textContent = '';
+    aliasIoPanel.appendChild(aliasIoHead('匯入名稱對照'));
+    aliasIoPanel.appendChild(el('div', 'hint', '選擇同事匯出的 JSON 檔，或直接貼上內容；也可貼上 {"案號": "名稱"} 的簡易對照。匯入前會先預覽，已有名稱的專案預設保留不覆蓋。'));
+    const file = el('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    file.className = 'hidden';
+    const ta = el('textarea', 'control');
+    ta.placeholder = '貼上 JSON 內容';
+    ta.spellcheck = false;
+    ta.setAttribute('aria-label', '要匯入的 JSON');
+    file.addEventListener('change', async () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      if (f.size > 2 * 1024 * 1024) { showBanner('檔案太大（上限 2 MB）。', 'error'); return; }
+      ta.value = await f.text();
+      runAliasPreview(ta.value);
+    });
+    const acts = el('div', 'aio-row');
+    const pick = makeButton('選擇 JSON 檔案', 'btn-sm', 'import', () => file.click());
+    const pv = makeButton('預覽', 'btn-sm btn-primary', '', () => runAliasPreview(ta.value));
+    acts.append(pick, pv, file);
+    aliasIoPanel.append(acts, ta);
+    aliasIoPanel.classList.remove('hidden');
+    ta.focus();
+  }
+
+  const IMPORT_STATUS = {
+    new: ['新增', 'is-new'],
+    conflict: ['已有名稱', 'is-conflict'],
+    same: ['相同，略過', 'is-same'],
+    missing: ['找不到專案', 'is-missing'],
+    duplicate: ['重複，略過', 'is-duplicate'],
+    invalid: ['資料不完整', 'is-invalid']
+  };
+
+  async function runAliasPreview(text) {
+    hideBanner();
+    if (!String(text || '').trim()) { showBanner('請先選擇檔案或貼上 JSON 內容。', 'error'); return; }
+    try {
+      const preview = await callWorker('aliases.previewImport', { data: String(text) });
+      // 預設勾選新增的項目；已有不同名稱的項目預設不勾（保留現有），不會直接覆蓋
+      const checked = new Set(preview.rows.filter((r) => r.status === 'new').map((r) => r.projectId));
+      aliasImport = { data: String(text), preview, checked };
+      renderAliasPreview();
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+    }
+  }
+
+  function renderAliasPreview() {
+    const { preview, checked } = aliasImport;
+    const c = preview.counts || {};
+    aliasIoPanel.textContent = '';
+    aliasIoPanel.appendChild(aliasIoHead('匯入預覽'));
+    if (preview.otherCollection) {
+      aliasIoPanel.appendChild(el('div', 'aio-warn', '這份對照來自其他 Collection，只有專案 ID 相符的項目會被套用。'));
+    }
+    const parts = [
+      c.new ? `新增 ${c.new}` : '', c.conflict ? `已有名稱 ${c.conflict}` : '', c.same ? `相同 ${c.same}` : '',
+      c.missing ? `找不到專案 ${c.missing}` : '', c.duplicate ? `重複 ${c.duplicate}` : '', c.invalid ? `資料不完整 ${c.invalid}` : ''
+    ].filter(Boolean);
+    aliasIoPanel.appendChild(el('div', 'hint', `共 ${preview.rows.length} 筆：${parts.join('、')}`));
+
+    const conflicts = preview.rows.filter((r) => r.status === 'conflict');
+    if (conflicts.length) {
+      const seg = el('div', 'aio-row');
+      seg.appendChild(el('span', 'hint', '已有名稱的專案：'));
+      const group = el('div', 'seg');
+      const allOn = conflicts.every((r) => checked.has(r.projectId));
+      for (const [mode, label] of [['keep', '保留現有'], ['replace', '使用匯入']]) {
+        const b = el('button', (mode === 'replace') === allOn ? 'active' : '', label);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          conflicts.forEach((r) => (mode === 'replace' ? checked.add(r.projectId) : checked.delete(r.projectId)));
+          renderAliasPreview();
+        });
+        group.appendChild(b);
+      }
+      seg.appendChild(group);
+      aliasIoPanel.appendChild(seg);
+    }
+
+    const list = el('div', 'aio-preview');
+    for (const r of preview.rows) {
+      const selectable = r.status === 'new' || r.status === 'conflict';
+      const on = selectable && checked.has(r.projectId);
+      const item = el('label', `aio-item${on ? '' : ' is-off'}`);
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = on;
+      cb.disabled = !selectable;
+      cb.addEventListener('change', () => {
+        if (cb.checked) checked.add(r.projectId); else checked.delete(r.projectId);
+        renderAliasPreview();
+      });
+      const p = findProjectByName(r.projectName);
+      const name = el('span', 'aio-name', r.alias || '（空白）');
+      name.appendChild(el('span', 'ar-code', r.projectName || r.projectId || '—'));
+      if (p) name.title = projectTitle(p);
+      const [label, cls] = IMPORT_STATUS[r.status] || [r.status, ''];
+      const change = el('div', 'aio-change');
+      if (r.status === 'conflict') {
+        change.append('目前：', el('s', '', r.currentAlias), on ? ' → 改為匯入的名稱' : '（保留）');
+      } else if (r.status === 'new') {
+        change.textContent = p && p.description ? `目前顯示：${truncateChars(p.description, 30)}` : '目前沒有自訂名稱';
+      }
+      item.append(cb, name, el('span', `aio-badge ${cls}`, label));
+      if (change.childNodes.length) item.appendChild(change);
+      list.appendChild(item);
+    }
+    aliasIoPanel.appendChild(list);
+
+    const count = preview.rows.filter((r) => (r.status === 'new' || r.status === 'conflict') && checked.has(r.projectId)).length;
+    const acts = el('div', 'aio-row');
+    const back = makeButton('重新選擇', 'btn-sm btn-ghost', '', openAliasImport);
+    const go = makeButton(count ? `匯入 ${count} 筆` : '沒有要匯入的項目', 'btn-sm btn-primary', 'import', applyAliasImport);
+    go.disabled = !count;
+    acts.append(back, go);
+    aliasIoPanel.appendChild(acts);
+    aliasIoPanel.classList.remove('hidden');
+  }
+
+  async function applyAliasImport() {
+    if (!aliasImport) return;
+    const { data, preview, checked } = aliasImport;
+    // 只套用勾選的項目；已有名稱但未勾選的項目保留現有名稱
+    const exclude = preview.rows.filter((r) => !checked.has(r.projectId) && r.projectId).map((r) => r.projectId);
+    try {
+      const res = await callWorker('aliases.applyImport', { data, conflict: 'replace', exclude });
+      // 匯入的項目以匯入結果為準，捨棄這些專案尚未儲存的編輯
+      for (const r of preview.rows) if (checked.has(r.projectId)) aliasDrafts.delete(r.projectId);
+      closeAliasIo();
+      applyAliasProjects(res.projects);
+      renderAliases();
+      showBanner(`匯入完成：新增 ${res.added} 筆、取代 ${res.replaced} 筆、略過 ${res.skipped} 筆`, 'success');
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+    }
+  }
+
+  async function openAliasSettings(focusName) {
+    await openSettings();
+    if (focusName) {
+      aliasSearch.value = focusName;
+      aliasFilterMode = 'all';
+      syncAliasFilter();
+    }
+    renderAliases();
+    aliasSection.scrollIntoView({ block: 'start' });
+    const first = aliasList.querySelector('.ar-input');
+    if (focusName && first) first.focus();
+  }
+
+  function syncAliasFilter() {
+    aliasFilter.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.filter === aliasFilterMode));
+  }
+
+  function setupAliasEvents() {
+    aliasSearch.addEventListener('input', renderAliases);
+    aliasFilter.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-filter]');
+      if (!b) return;
+      aliasFilterMode = b.dataset.filter;
+      syncAliasFilter();
+      renderAliases();
+    });
+    btnAliasSave.addEventListener('click', () => saveAliasDrafts().catch(() => {}));
+    btnAliasDiscard.addEventListener('click', () => { aliasDrafts.clear(); renderAliases(); });
+    btnAliasImport.addEventListener('click', openAliasImport);
+    btnAliasExport.addEventListener('click', openAliasExport);
   }
 
   // Worker 轉送的 Orca 事件（沿用 TFS PR 外掛的作法：Worker 訂閱 workspace.changed，去重後 post 給面板）
@@ -2920,6 +3315,7 @@
     });
     linksSearch.addEventListener('input', () => renderLinks());
     btnLinksRefresh.addEventListener('click', () => loadLinks(true));
+    setupAliasEvents();
 
     btnCloseSettings.addEventListener('click', () => {
       hideBanner();
@@ -2977,6 +3373,8 @@
       btnSaveSettings.disabled = true;
       btnSaveSettings.textContent = '儲存中…';
       try {
+        // 專案名稱有未儲存的編輯時一併儲存
+        if (aliasDrafts.size) await saveAliasDrafts({ quiet: true });
         const projectToSave = settingsCombo.commit();
         await callWorker('tfs.saveConfig', {
           tfsUrl: cfgUrl.value,
@@ -3196,7 +3594,7 @@
         showView('list');
         applyStateFilter();
         content.scrollTop = 0;
-        showBanner(`已建立 ${created.type} #${created.id}（${created.projectLabel}）：${created.title}`, 'success');
+        showBanner(`已建立 ${created.type} #${created.id}（${projectLabelOf(created.projectName) || created.projectLabel}）：${created.title}`, 'success');
         await refreshWorkItems({ force: true, preserveBanner: true, ensureItem: created });
       } catch (err) {
         showBanner(err.message || String(err), 'error');

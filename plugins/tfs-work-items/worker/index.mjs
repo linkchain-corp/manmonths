@@ -5,6 +5,7 @@ import { resolveTargetWorkspace, describeWorkspace, linkedRepoIdsFromRelations }
 import { sendTextToTerminal, findWorkspaceOfTerminal, focusTerminal } from './terminal-input.mjs';
 import { normalizeListInput, buildWiql, classifyTypeStates, HIDDEN_TYPES } from './query.mjs';
 import { createOrcaLinks } from './orca-links.mjs';
+import * as Aliases from './project-aliases.mjs';
 
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
@@ -786,7 +787,7 @@ export default function activate(orca) {
     const { projects } = await fetchProjectsCatalog(cfg, true);
     return {
       ok: true,
-      projects,
+      projects: await withAliases(cfg, projects),
       authMode: cfg.authMode,
       authUsed: cfg.authUsed || cfg.authMode
     };
@@ -795,7 +796,81 @@ export default function activate(orca) {
   orca.panels.handle('tfs.listProjects', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects } = await fetchProjectsCatalog(cfg, Boolean(input.force));
-    return { projects };
+    return { projects: await withAliases(cfg, projects) };
+  });
+
+  // ---- 專案自訂別名（只影響外掛顯示與搜尋；查詢、關聯、收藏一律使用原始專案名稱）----
+  let aliasWrite = Promise.resolve();
+  async function readAliasStore() {
+    if (!orca.storage) return Aliases.normalizeStore(null);
+    try {
+      return Aliases.normalizeStore(await orca.storage.get(Aliases.ALIASES_KEY));
+    } catch {
+      return Aliases.normalizeStore(null);
+    }
+  }
+  // 寫入依序進行，避免同時修改互相覆蓋
+  function updateAliasStore(fn) {
+    const run = aliasWrite.then(async () => {
+      if (!orca.storage) throw makeError('此 Orca 版本不支援外掛儲存區，無法保存專案別名。', 'unsupported');
+      const { store, ...rest } = await fn(await readAliasStore());
+      await orca.storage.set(Aliases.ALIASES_KEY, store);
+      return rest;
+    });
+    aliasWrite = run.catch(() => {});
+    return run;
+  }
+  // Collection 識別：connectionData.instanceId（Collection 的 ID）；取不到時只用網址
+  async function currentCollection(cfg) {
+    const id = await cached(`collection|${cfg.tfsUrl}|${cfg.authMode}`, 24 * 60 * 60 * 1000, async () => {
+      const conn = await fetchConnectionData(cfg);
+      return String(conn?.instanceId || '');
+    }).catch(() => '');
+    return { id, url: cfg.tfsUrl };
+  }
+  async function withAliases(cfg, projects) {
+    const store = await readAliasStore();
+    if (!store.entries.length) return projects.map((p) => ({ ...p, alias: '' }));
+    return Aliases.applyAliases(projects, store, await currentCollection(cfg));
+  }
+  async function aliasContext() {
+    const cfg = await loadConfig(orca);
+    const { projects } = await fetchProjectsCatalog(cfg, false);
+    return { cfg, projects, coll: await currentCollection(cfg) };
+  }
+
+  orca.panels.handle('aliases.set', async (input = {}) => {
+    const { cfg, projects, coll } = await aliasContext();
+    const res = await updateAliasStore((store) => Aliases.setAliases(store, coll, projects, input.changes));
+    return { ...res, projects: await withAliases(cfg, projects) };
+  });
+
+  orca.panels.handle('aliases.export', async () => {
+    const { projects, coll } = await aliasContext();
+    return Aliases.exportAliases(await readAliasStore(), coll, projects);
+  });
+
+  orca.panels.handle('aliases.previewImport', async (input = {}) => {
+    const { projects, coll } = await aliasContext();
+    try {
+      return Aliases.previewImport(await readAliasStore(), coll, projects, input.data);
+    } catch (e) {
+      throw makeError(e.message, 'invalid_params');
+    }
+  });
+
+  orca.panels.handle('aliases.applyImport', async (input = {}) => {
+    const { cfg, projects, coll } = await aliasContext();
+    let res;
+    try {
+      res = await updateAliasStore((store) => Aliases.applyImport(store, coll, projects, input.data, {
+        conflict: input.conflict === 'replace' ? 'replace' : 'keep',
+        exclude: Array.isArray(input.exclude) ? input.exclude : []
+      }));
+    } catch (e) {
+      throw e.code ? e : makeError(e.message, 'invalid_params');
+    }
+    return { ...res, projects: await withAliases(cfg, projects) };
   });
 
   orca.panels.handle('tfs.getWorkItemTypeStates', async (input = {}) => {
@@ -931,7 +1006,7 @@ export default function activate(orca) {
         notFound = true;
       }
       const found = item ? [normalizeWorkItem(cfg, item, projectMap)] : [];
-      return { items: found, projects, total: found.length, loaded: found.length, truncated: false, exactId: targetId, notFound };
+      return { items: found, projects: await withAliases(cfg, projects), total: found.length, loaded: found.length, truncated: false, exactId: targetId, notFound };
     }
 
     // 類型與狀態分類依查詢的專案動態取得（類型不限時排除各專案的隱藏類型）
@@ -959,7 +1034,7 @@ export default function activate(orca) {
     const total = ids.length;
     // 恰好等於查詢上限，代表實際可能更多（伺服器已在上限截斷）
     const queryLimitReached = total >= WIQL_MAX_IDS;
-    const base = { projects, sort: q.sort, stateMode: q.stateMode, sortedBy: 'server', filteredBy: 'server' };
+    const base = { projects: await withAliases(cfg, projects), sort: q.sort, stateMode: q.stateMode, sortedBy: 'server', filteredBy: 'server' };
     if (total === 0) {
       return { ...base, items: [], total: 0, loaded: 0, truncated: false };
     }

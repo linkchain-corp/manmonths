@@ -18,6 +18,7 @@
 - 指派對象改為多選（目前登入者、未指派、指定人員），新增建立者篩選；人員依姓名、帳號、Email 向 TFS 搜尋（identities，不支援時改用 Identity Picker），以帳號區分同名者。
 - 新增可收合的進階篩選：建立者、優先權、Iteration Path、Area Path、標籤、建立時間與最後更新時間區間；全部由 WIQL 在伺服器端篩選，收合時仍顯示生效的條件數。
 - 詳情頁新增建立者與標籤；各種工項類型有對應的圖示與顏色。
+- 新增專案自訂名稱（別名）：專案選單「名稱管理」與設定頁「專案名稱管理」可新增、修改、還原與批次編輯；以 Collection ID＋Project ID 對應，全介面統一以別名為主、原始案號為輔，搜尋支援別名；JSON 匯入（含預覽與重複處理）及匯出。別名只用於顯示與搜尋，不送到 TFS API。
 - 修正新增工項勾選「指派給我」時，地端 TFS 的 `connectionData` 因帶 api-version 回傳 HTTP 400。
 - 新增 `worker/query.mjs`、`worker/orca-links.mjs` 與對應測試、模擬 Orca Host 的端對端介面測試。
 

@@ -12,6 +12,10 @@
     <defs>
       <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
       <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-import" viewBox="0 0 16 16"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-export" viewBox="0 0 16 16"><path d="M8 10V2M4.8 5.2 8 2l3.2 3.2M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-rename" viewBox="0 0 16 16"><path d="M10.8 2.6l2.6 2.6L6 12.6l-3.2.6.6-3.2 7.4-7.4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 4 2.5 7l3 3M3 7h6.5a3.5 3.5 0 0 1 0 7H7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
       <symbol id="i-close" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
@@ -234,6 +238,37 @@
           </div>
         </div>
 
+        <div id="alias-section" class="form-section">
+          <h3 class="form-section-title">專案名稱管理</h3>
+          <div class="hint">為以案號命名的 TFS 專案取一個好認的名稱。自訂名稱只用於本外掛的顯示與搜尋，不會修改 TFS；查詢、收藏、配色與 Orca 關聯仍使用原始專案。</div>
+          <div class="field-row alias-tools">
+            <input id="alias-search" class="control" type="search" autocomplete="off" spellcheck="false" placeholder="搜尋案號、專案名稱或自訂名稱" aria-label="搜尋專案">
+            <div class="seg" id="alias-filter" role="group" aria-label="顯示範圍">
+              <button type="button" data-filter="all" class="active">全部</button>
+              <button type="button" data-filter="set">已命名</button>
+              <button type="button" data-filter="unset">未命名</button>
+            </div>
+          </div>
+          <div class="field-row alias-tools">
+            <span id="alias-summary" class="hint"></span>
+            <span class="alias-io">
+              <button id="btn-alias-import" class="btn btn-sm btn-ghost" type="button" title="從 JSON 匯入名稱對照（先預覽，不會直接覆蓋）">
+                <svg class="ic" aria-hidden="true"><use href="#i-import"/></svg><span>匯入</span>
+              </button>
+              <button id="btn-alias-export" class="btn btn-sm btn-ghost" type="button" title="匯出目前 Collection 的名稱對照 JSON，可分享給同事">
+                <svg class="ic" aria-hidden="true"><use href="#i-export"/></svg><span>匯出</span>
+              </button>
+            </span>
+          </div>
+          <div id="alias-io-panel" class="alias-io-panel hidden"></div>
+          <div id="alias-list" class="alias-list" role="list"></div>
+          <div id="alias-actions" class="alias-actions hidden">
+            <span id="alias-dirty" class="hint"></span>
+            <button id="btn-alias-discard" class="btn btn-sm btn-ghost" type="button">捨棄</button>
+            <button id="btn-alias-save" class="btn btn-sm btn-primary" type="button">儲存名稱</button>
+          </div>
+        </div>
+
         <div id="links-section" class="form-section">
           <h3 class="form-section-title">Orca 專案關聯</h3>
           <label class="check">
@@ -258,7 +293,7 @@
             <div id="project-combo" class="combo">
               <input id="cfg-project" class="control" type="text" autocomplete="off" spellcheck="false"
                      role="combobox" aria-expanded="false" aria-controls="project-combo-list"
-                     placeholder="輸入專案名稱或描述搜尋，留空代表全部專案">
+                     placeholder="輸入專案名稱、描述或自訂名稱搜尋，留空代表全部專案">
               <button id="cfg-project-clear" class="combo-clear hidden" type="button" title="清除，改為全部專案" aria-label="清除預設專案">
                 <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
               </button>
