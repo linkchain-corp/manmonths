@@ -3859,7 +3859,6 @@
   const aliasDrafts = new Map(); // projectId -> 尚未儲存的別名（'' = 還原原始名稱）
   let aliasFilterMode = 'all';
   let aliasImport = null;        // { data, preview, checked:Set }
-  const ALIAS_ROW_LIMIT = 150;
 
   const pid = (p) => String(p.id || '').toLowerCase();
   const savedAlias = (p) => p.alias || '';
@@ -3936,8 +3935,8 @@
       return;
     }
     const frag = document.createDocumentFragment();
-    rows.slice(0, ALIAS_ROW_LIMIT).forEach((p) => frag.appendChild(aliasRow(p)));
-    if (rows.length > ALIAS_ROW_LIMIT) frag.appendChild(el('div', 'alias-more', `還有 ${rows.length - ALIAS_ROW_LIMIT} 個專案，請輸入關鍵字縮小範圍`));
+    // 全部列出，清單高度隨專案數量延伸（不在區塊內另外捲動）
+    rows.forEach((p) => frag.appendChild(aliasRow(p)));
     aliasList.appendChild(frag);
   }
 

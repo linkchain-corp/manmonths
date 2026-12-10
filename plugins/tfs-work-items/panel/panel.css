@@ -521,7 +521,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .alias-tools > .control { flex: 1 1 160px; min-width: 0; height: 26px; }
 .alias-tools .seg { height: 26px; }
 .alias-io { display: inline-flex; gap: 2px; margin-left: auto; }
-.alias-list { display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--radius); max-height: 360px; overflow-y: auto; overflow-x: hidden; background: var(--surface); }
+.alias-list { display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
 .alias-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; min-width: 0; }
 .alias-row + .alias-row { border-top: 1px solid var(--line-soft); }
 .alias-row.is-dirty { background: color-mix(in srgb, var(--ring) 8%, transparent); }
