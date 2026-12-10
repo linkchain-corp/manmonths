@@ -86,7 +86,7 @@ async function drag(fromSel, toY, { steps = 8, hold = null } = {}) {
   for (let i = 1; i <= steps; i++) await m('mouseMoved', from.x, from.y + ((toY - from.y) * i) / steps);
   if (hold) await hold();
   await m('mouseReleased', from.x, toY);
-  await sleep(150);
+  await sleep(350); // 落下動畫後才套用新順序
 }
 const handleOf = (key) => `.grp[data-key="${key}"] .g-handle`;
 const headTop = (key) => page.eval(`return document.querySelector('.grp[data-key="${key}"] .ghead').getBoundingClientRect().top;`);
@@ -278,7 +278,10 @@ try {
     const last = keys0.at(-1);
     await drag(handleOf(last), (await headTop(keys0[0])) + 3, {
       hold: async () => {
-        assert.ok(await page.eval(`return Boolean(document.querySelector('#view-list .drop-line'));`), '拖曳時顯示插入位置');
+        assert.ok(await page.eval(`return Boolean(document.querySelector('#view-list .grp.is-lifted'));`), '拖曳中的專案浮起跟著指標');
+        await sleep(250); // 等其他專案滑開的動畫
+        const shifted = await page.eval(`return [...document.querySelectorAll('#view-list .grp:not(.is-lifted)')].map((g) => new DOMMatrix(getComputedStyle(g).transform).m42);`);
+        assert.ok(shifted.every((y) => y > 0), `其他專案往下滑開讓出位置：${shifted}`);
         await shot('p3-05-dragging');
       }
     });

@@ -3249,39 +3249,65 @@
   }
 
   /**
-   * 通用的垂直拖曳排序（指標事件）：
-   *  keys：目前看得到的項目順序；elOf(key)：項目元素；headOf(key)：用來判斷插入位置的元素（標題列）
-   *  container：插入指示線所在的定位容器；scroller：可捲動容器（靠近邊緣時自動捲動）
+   * 通用的垂直拖曳排序（指標事件），滑順版：
+   *  拖曳中的項目「浮起」跟著指標移動，其他項目以動畫滑開讓出位置；放開時落到目標位置再套用新順序。
+   *  keys：目前看得到的項目順序；elOf(key)：項目元素；headOf(key)：未使用（相容舊參數）
+   *  container：項目所在容器；scroller：可捲動容器（靠近邊緣時自動捲動）
    */
-  function beginDrag(e, { key, keys, elOf, headOf = elOf, container, scroller, onDrop }) {
+  const SLIDE_MS = 180;
+  const SLIDE_EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+  function beginDrag(e, { key, keys, elOf, container, scroller, onDrop }) {
     if (e.button !== 0 || keys.length < 2) return;
     e.preventDefault();
     e.stopPropagation();
-    const line = el('div', 'drop-line');
-    line.setAttribute('aria-hidden', 'true');
-    const st = { moved: false, index: -1, y0: e.clientY, raf: 0, lastY: e.clientY };
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const ms = reduce ? 0 : SLIDE_MS;
+    const from = keys.indexOf(key);
+    const st = { moved: false, index: from, y0: e.clientY, raf: 0, lastY: e.clientY, scroll0: scroller.scrollTop, done: false };
     const target = e.currentTarget;
     try { target.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    let items = null; // [{ k, el, top, h }]（以拖曳開始時的位置為準，含捲動量）
+    let dragH = 0;
 
-    const place = () => {
-      const y = st.lastY;
-      let idx = keys.length;
-      for (let i = 0; i < keys.length; i++) {
-        const r = headOf(keys[i]).getBoundingClientRect();
-        if (y < r.top + r.height / 2) { idx = i; break; }
-      }
-      st.index = idx;
-      const cRect = container.getBoundingClientRect();
-      let top;
-      if (idx < keys.length) top = elOf(keys[idx]).getBoundingClientRect().top - cRect.top;
-      else top = elOf(keys[keys.length - 1]).getBoundingClientRect().bottom - cRect.top;
-      line.style.top = `${Math.round(top - 1 + container.scrollTop)}px`;
-      const from = keys.indexOf(key);
-      line.classList.toggle('is-noop', idx === from || idx === from + 1);
+    const measure = () => {
+      const sTop = scroller.scrollTop;
+      items = keys.map((k) => {
+        const node = elOf(k);
+        const r = node.getBoundingClientRect();
+        return { k, el: node, top: r.top + sTop, h: r.height };
+      });
+      const me = items[from];
+      // 拖曳項目佔用的空間＝本身高度＋與下一項（或上一項）的間距
+      const next = items[from + 1];
+      const prev = items[from - 1];
+      const gap = next ? next.top - (me.top + me.h) : prev ? me.top - (prev.top + prev.h) : 0;
+      dragH = me.h + Math.max(0, gap);
     };
+
+    const offsetY = () => st.lastY - st.y0 + (scroller.scrollTop - st.scroll0);
+
+    const layout = () => {
+      const dy = offsetY();
+      const me = items[from];
+      me.el.style.transform = `translate3d(0, ${dy}px, 0) scale(1.015)`;
+      const center = me.top + me.h / 2 + dy;
+      // 目標位置：拖曳項目中心越過其他項目中心時交換
+      let idx = from;
+      for (let i = from + 1; i < items.length; i++) if (center > items[i].top + items[i].h / 2) idx = i;
+      for (let i = from - 1; i >= 0; i--) if (center < items[i].top + items[i].h / 2) idx = i;
+      st.index = idx;
+      items.forEach((it, i) => {
+        if (i === from) return;
+        let shift = 0;
+        if (from < idx && i > from && i <= idx) shift = -dragH;
+        else if (idx < from && i >= idx && i < from) shift = dragH;
+        it.el.style.transform = shift ? `translate3d(0, ${shift}px, 0)` : '';
+      });
+    };
+
     const autoScroll = () => {
       st.raf = 0;
-      if (!st.moved) return;
+      if (!st.moved || st.done) return;
       const r = scroller.getBoundingClientRect();
       const edge = 36;
       let dy = 0;
@@ -3289,36 +3315,70 @@
       else if (st.lastY > r.bottom - edge) dy = Math.ceil((st.lastY - (r.bottom - edge)) / 3);
       if (dy) {
         scroller.scrollTop += dy;
-        place();
+        layout();
         st.raf = requestAnimationFrame(autoScroll);
       }
     };
+
+    const start = () => {
+      st.moved = true;
+      measure();
+      document.body.classList.add('is-sorting');
+      container.classList.add('is-sorting-list');
+      items.forEach((it, i) => {
+        it.el.style.willChange = 'transform';
+        it.el.style.transition = i === from ? 'box-shadow 120ms ease' : `transform ${ms}ms ${SLIDE_EASE}`;
+      });
+      items[from].el.classList.add('is-lifted');
+    };
+
     const move = (ev) => {
       st.lastY = ev.clientY;
       if (!st.moved) {
         if (Math.abs(ev.clientY - st.y0) < 4) return;
-        st.moved = true;
-        elOf(key).classList.add('is-dragging');
-        document.body.classList.add('is-sorting');
-        container.appendChild(line);
+        start();
       }
-      place();
+      layout();
       if (!st.raf) st.raf = requestAnimationFrame(autoScroll);
     };
+
+    const cleanup = () => {
+      if (!items) return;
+      items.forEach((it) => {
+        it.el.style.transition = 'none';
+        it.el.style.transform = '';
+        it.el.style.willChange = '';
+      });
+      items[from].el.classList.remove('is-lifted');
+      container.classList.remove('is-sorting-list');
+      // 下一個畫格再移除 transition 設定，避免清除位移時出現動畫
+      requestAnimationFrame(() => items.forEach((it) => { it.el.style.transition = ''; }));
+    };
+
     const end = (commit) => {
+      if (st.done) return;
+      st.done = true;
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
       window.removeEventListener('keydown', esc, true);
       if (st.raf) cancelAnimationFrame(st.raf);
-      line.remove();
-      elOf(key)?.classList.remove('is-dragging');
       document.body.classList.remove('is-sorting');
-      if (!commit || !st.moved || st.index < 0) return;
-      const from = keys.indexOf(key);
-      const to = st.index > from ? st.index - 1 : st.index;
-      if (to === from) return;
-      onDrop(UI.moveInOrder(keys, key, to));
+      if (!st.moved) return;
+      const to = commit ? st.index : from;
+      const me = items[from];
+      // 落點：往下移時與目標項目的底部對齊，往上移時與目標項目的頂部對齊
+      let land = 0;
+      if (to > from) land = items[to].top + items[to].h - (me.top + me.h);
+      else if (to < from) land = items[to].top - me.top;
+      if (!commit) items.forEach((it, i) => { if (i !== from) it.el.style.transform = ''; });
+      me.el.style.transition = `transform ${ms}ms ${SLIDE_EASE}, box-shadow ${ms}ms ease`;
+      me.el.style.transform = `translate3d(0, ${land - (scroller.scrollTop - st.scroll0)}px, 0)`;
+      me.el.classList.remove('is-lifted');
+      setTimeout(() => {
+        cleanup();
+        if (commit && to !== from) onDrop(UI.moveInOrder(keys, key, to));
+      }, ms + 10);
     };
     const up = () => end(true);
     const cancel = () => end(false);
@@ -3334,7 +3394,6 @@
       key,
       keys: currentGroupKeys.slice(),
       elOf: (k) => groupEls.get(k).root,
-      headOf: (k) => groupEls.get(k).head,
       container: viewList,
       scroller: content,
       onDrop: (keys) => applyProjectOrder(keys)

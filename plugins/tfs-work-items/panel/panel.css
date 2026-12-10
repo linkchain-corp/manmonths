@@ -731,20 +731,19 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .g-handle:hover { color: var(--fg); }
 .g-handle .ic { width: 12px; height: 12px; }
 @media (hover: none) { .g-handle { opacity: 0.6; } }
-.grp.is-dragging, .alias-row.is-dragging { opacity: 0.45; }
 body.is-sorting, body.is-sorting * { cursor: grabbing !important; user-select: none; }
-.drop-line {
-  position: absolute;
-  left: 4px;
-  right: 4px;
-  height: 3px;
-  border-radius: 2px;
-  background: var(--ring);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ring) 35%, transparent);
-  pointer-events: none;
-  z-index: 6;
+/* 滑順拖曳：拖曳中的項目浮起跟著指標，其他項目以動畫滑開 */
+.is-lifted {
+  position: relative;
+  z-index: 30;
+  border-radius: var(--radius);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38), 0 0 0 1px color-mix(in srgb, var(--ring) 50%, transparent);
 }
-.drop-line.is-noop { opacity: 0.3; }
+body.light .is-lifted { box-shadow: 0 10px 24px rgba(31, 35, 40, 0.18), 0 0 0 1px color-mix(in srgb, var(--ring) 45%, transparent); }
+.alias-row.is-lifted { background: color-mix(in srgb, var(--ring) 12%, var(--bg)); }
+.alias-row.is-lifted .ar-handle { opacity: 1; color: var(--fg); }
+.grp.is-lifted { background: var(--bg); }
+.alias-list.is-sorting-list { overflow: visible; }
 .g-spacer { flex: none; }
 
 /* 載入更多 */
