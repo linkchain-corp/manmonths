@@ -1878,7 +1878,9 @@ export default function activate(orca) {
     return c;
   });
 
+  // all：離開詳情頁時釋放所有圖片與附件暫存（只在記憶體中，不影響使用者已儲存的檔案）
   handle('tfs.blobRelease', async (input = {}) => {
+    if (input.all === true) { blobs.clear(); return { ok: true }; }
     for (const t of Array.isArray(input.tokens) ? input.tokens.slice(0, 200) : [input.token]) blobs.release(t);
     return { ok: true };
   });

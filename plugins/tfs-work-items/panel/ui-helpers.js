@@ -236,6 +236,25 @@
   };
 
   /** 從儲存讀回的偏好設定：不認得或格式錯誤的欄位都回到預設值。v1（第一階段）的資料會保留。 */
+  function normalizeSectionState(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [k, v] of Object.entries(raw).slice(0, 60)) {
+      if (typeof k === 'string' && k.length <= 80 && typeof v === 'boolean') out[k] = v;
+    }
+    return out;
+  }
+
+  /** 檔案大小顯示（附件） */
+  function formatBytes(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '';
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`;
+    if (v < 1024 * 1024 * 1024) return `${(v / 1048576).toFixed(1)} MB`;
+    return `${(v / 1073741824).toFixed(2)} GB`;
+  }
+
   function normalizePrefs(raw) {
     const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const collapsed = Array.isArray(p.collapsed)
@@ -268,7 +287,11 @@
       colorMode: COLOR_MODES.includes(p.colorMode) ? p.colorMode : 'multi',
       colorHue: COLOR_HUES.includes(p.colorHue) ? p.colorHue : 'blue',
       // 設定頁收合的區塊（區塊 id）；預設全部展開
-      settingsCollapsed: strList(p.settingsCollapsed, 30)
+      settingsCollapsed: strList(p.settingsCollapsed, 30),
+      // 第四階段：詳情頁各區塊的展開／收合（區塊種類 -> true 展開／false 收合；沒有記錄的區塊用預設值）
+      detailSections: normalizeSectionState(p.detailSections),
+      // 討論與留言的排列順序：desc 新到舊（預設）／asc 舊到新
+      commentOrder: p.commentOrder === 'asc' ? 'asc' : 'desc'
     };
   }
 
@@ -651,7 +674,9 @@
     effectiveProjectOrder,
     reorderVisible,
     moveInOrder,
-    sortByOrder
+    sortByOrder,
+    formatBytes,
+    normalizeSectionState
   };
   root.TfsUi = api;
 })(typeof window !== 'undefined' ? window : globalThis);

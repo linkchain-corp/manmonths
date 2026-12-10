@@ -180,8 +180,12 @@
   const detailTitle = $('detail-title');
   const detailProject = $('detail-project');
   const detailInfo = $('detail-info');
-  const detailDesc = $('detail-desc');
-  const detailDescTitle = $('detail-desc-title');
+  const detailBody = $('detail-body');
+  const detailSync = $('detail-sync');
+  const detailTrail = $('detail-trail');
+  const btnDetailUp = $('btn-detail-up');
+  const detailUpLabel = $('detail-up-label');
+  const btnDetailRefresh = $('btn-detail-refresh');
   const detailParents = $('detail-parents');
   const detailParentsWrap = $('detail-parents-wrap');
   const detailAgentTarget = $('detail-agent-target');
@@ -274,6 +278,7 @@
   function showView(name) {
     Picker.close();
     if (currentView === 'list' && name !== 'list') listScrollTop = content.scrollTop;
+    if (currentView === 'detail' && name !== 'detail') leaveDetail(); // 釋放詳情的圖片與預覽
     currentView = name;
     const isList = name === 'list';
     viewList.classList.toggle('hidden', !isList);
@@ -903,6 +908,7 @@
   async function loadConfigIntoForm() {
     const cfg = await callWorker('tfs.getConfig');
     cfgUrl.value = cfg.tfsUrl || '';
+    currentTfsUrl = cfg.tfsUrl || '';
     cfgAuthMode.value = cfg.authMode === 'windows' ? 'windows' : 'pat';
     updateAuthModeUI();
     if (settingsCombo) settingsCombo.setValue(cfg.project || '');
@@ -3407,7 +3413,7 @@
   }
 
   function openExternalUrl(url) {
-    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (!url || !/^(https?:\/\/|mailto:)/i.test(url)) return;
     if (window.orca?.shell?.openExternal) {
       window.orca.shell.openExternal(url);
     } else {
@@ -3435,8 +3441,8 @@
 
         const link = el('button', 'parent-link', `#${p.id} ${p.title}`);
         link.type = 'button';
-        link.title = `在瀏覽器開啟 #${p.id}`;
-        link.addEventListener('click', () => openExternalUrl(p.webUrl));
+        link.title = `在外掛內開啟 #${p.id}（可用「上一筆」返回）`;
+        link.addEventListener('click', () => navigateToItem(p.id, { id: p.id, title: p.title, type: p.type, state: p.state, webUrl: p.webUrl }));
         row.appendChild(link);
         if (p.state) row.appendChild(el('span', 'parent-state', p.state));
         detailParents.appendChild(row);
@@ -3508,44 +3514,122 @@
     detailInfo.appendChild(wrap);
   }
 
-  function showDescription(item, loading = false) {
-    const isBug = item.type === 'Bug';
-    const bodyText = stripHtml(isBug ? (item.reproSteps || item.description) : (item.description || item.reproSteps));
-    detailDesc.textContent = bodyText || (loading ? '載入說明中…' : '（無詳細說明）');
-    detailDesc.classList.toggle('is-empty', !bodyText);
+  // ---- 第四階段：工項詳情（內容區、瀏覽路徑、背景更新） ----
+  // 瀏覽路徑：從清單開啟的工項是第一層；在關聯工項中點選會往下一層，「上一筆」回到前一層。
+  // 點到路徑上已有的工項（循環關聯）時直接回到那一層，不會無限堆疊。
+  let detailNav = [];          // [{ id, item, detail, cachedAt, fresh, scrollTop }]
+  let detailSeq = 0;
+  let currentTfsUrl = '';
+  let media = null;
+  let viewer = null;
+  let detailView = null;
+  const DETAIL_NAV_MAX = 30;
+
+  function setupDetailModules() {
+    if (!window.TfsRich || !window.TfsMedia || !window.TfsViewer || !window.TfsDetail) return;
+    media = window.TfsMedia.create({ request: (name, input) => callWorker(name, input) });
+    viewer = window.TfsViewer.create({
+      icon,
+      onDownload: (it) => {
+        if (!it || !it.download) return;
+        it.download().then((st) => { if (st === 'saved') showBanner(`已儲存「${it.name}」`, 'success'); })
+          .catch((err) => showBanner(err.needsGesture ? '圖片已準備好，請再按一次「下載」開啟儲存對話框。' : (err.message || String(err)), err.needsGesture ? 'info' : 'error'));
+      },
+      onOpenExternal: (it) => { if (it && it.webUrl) openExternalUrl(it.webUrl); }
+    });
+    detailView = window.TfsDetail.create({
+      icon,
+      el,
+      request: (name, input) => callWorker(name, input),
+      media,
+      viewer,
+      scroller: content,
+      getPrefs: () => prefs,
+      savePrefs,
+      getBase: () => currentTfsUrl,
+      getTheme: () => (document.body.classList.contains('light') ? 'light' : 'dark'),
+      openExternal: openExternalUrl,
+      openWorkItem: (id, summary) => navigateToItem(id, summary),
+      saveBlob,
+      showText: showTextPreview,
+      showBanner,
+      typeInfo,
+      applyTypeColor,
+      makeStatePill,
+      formatBytes: UI.formatBytes,
+      formatDateTime: UI.formatDateTime,
+      relativeTime: (v) => UI.relativeTime(v)
+    });
+    detailView.attach(detailBody);
   }
 
-  // 清單不含說明（避免一次傳輸大量 HTML）；開啟詳情時先顯示快取，再向 TFS 取得最新內容
-  async function loadItemDetail(item) {
-    if (item.descriptionLoaded) return;
-    const id = item.id;
-    const apply = (full) => {
-      if (!full || !selectedItem || selectedItem.id !== id) return;
-      selectedItem = { ...selectedItem, description: full.description || '', reproSteps: full.reproSteps || '', descriptionLoaded: true };
-      showDescription(selectedItem);
-    };
-    showDescription(item, true);
+  // 以 Orca 的儲存對話框存檔：路徑由使用者選擇，同名檔案由系統對話框詢問是否取代，不會無聲覆蓋
+  async function saveBlob(blob, name) {
+    const files = window.orca && window.orca.files;
+    if (!files || typeof files.saveAs !== 'function') throw new Error('此 Orca 版本不支援由外掛儲存檔案，請在瀏覽器開啟原始工項下載。');
+    if (blob.size > 64 * 1024 * 1024) throw new Error('檔案超過 Orca 可儲存的上限（64 MB），請在瀏覽器開啟原始工項下載。');
+    const data = await blob.arrayBuffer();
     try {
-      const cached = await callWorker('tfs.getWorkItem', { id, cacheOnly: true });
-      if (cached && cached.item) apply(cached.item);
-    } catch { /* 沒有快取 */ }
-    try {
-      const res = await callWorker('tfs.getWorkItem', { id });
-      apply(res && res.item);
-    } catch {
-      if (selectedItem && selectedItem.id === id && !selectedItem.descriptionLoaded) {
-        detailDesc.textContent = '（無法載入說明，可在瀏覽器開啟查看）';
-        detailDesc.classList.add('is-empty');
-      }
+      const res = await files.saveAs({ suggestedName: name, mimeType: blob.type || 'application/octet-stream', data });
+      return res && res.status === 'cancelled' ? 'cancelled' : 'saved';
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      if (/click or key press|gesture|user activation/i.test(msg)) throw Object.assign(new Error('需要再按一次才能開啟儲存對話框'), { needsGesture: true });
+      const ext = /cannot save \.([\w-]+)/i.exec(msg);
+      if (ext) throw new Error(`基於安全考量，Orca 不允許外掛儲存可執行的檔案類型（.${ext[1]}）；請在瀏覽器開啟原始工項下載。`);
+      throw new Error(`無法儲存：${msg}`);
     }
   }
 
-  function openDetail(item) {
-    selectedItem = item;
-    hideBanner();
-    const t = typeInfo(item.type);
+  // 文字附件預覽（以 textContent 顯示，不解析 HTML）
+  let textOverlay = null;
+  function showTextPreview(name, text, onSave) {
+    if (!textOverlay) {
+      textOverlay = el('div', 'tv hidden');
+      textOverlay.setAttribute('role', 'dialog');
+      textOverlay.setAttribute('aria-modal', 'true');
+      const top = el('div', 'iv-top');
+      const title = el('div', 'iv-name');
+      const save = el('button', 'iv-btn');
+      save.type = 'button';
+      save.appendChild(icon('download'));
+      save.title = '下載這個檔案';
+      save.setAttribute('aria-label', save.title);
+      const close = el('button', 'iv-btn');
+      close.type = 'button';
+      close.appendChild(icon('close'));
+      close.title = '關閉預覽（Esc）';
+      close.setAttribute('aria-label', close.title);
+      top.append(title, save, close);
+      const pre = el('pre', 'tv-pre');
+      pre.tabIndex = 0;
+      textOverlay.append(top, pre);
+      document.body.appendChild(textOverlay);
+      const hide = () => { textOverlay.classList.add('hidden'); pre.textContent = ''; if (textOverlay._back) textOverlay._back.focus(); };
+      close.addEventListener('click', hide);
+      save.addEventListener('click', () => textOverlay._save && textOverlay._save());
+      textOverlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); hide(); } });
+      textOverlay._parts = { title, pre, close, hide };
+    }
+    const p = textOverlay._parts;
+    textOverlay._back = document.activeElement;
+    textOverlay._save = onSave;
+    p.title.textContent = name;
+    p.title.title = name;
+    p.pre.textContent = text;
+    p.pre.scrollTop = 0;
+    textOverlay.classList.remove('hidden');
+    p.close.focus();
+  }
 
-    // 標題區：類型、編號、狀態
+  function closeDetailOverlays() {
+    if (viewer) viewer.close();
+    if (textOverlay && !textOverlay.classList.contains('hidden')) textOverlay._parts.hide();
+  }
+
+  // 標題區與基本資訊（資料存在才顯示）
+  function renderDetailHeader(item) {
+    const t = typeInfo(item.type);
     detailBadges.innerHTML = '';
     const typeBadge = el('span', `type-badge ${t.cls}`);
     applyTypeColor(typeBadge, t);
@@ -3556,12 +3640,19 @@
     idBtn.type = 'button';
     idBtn.title = `複製工項編號 #${item.id}`;
     idBtn.addEventListener('click', () => copyWithFeedback(idBtn, `#${item.id}`, `已複製 #${item.id}`));
-    detailBadges.append(typeBadge, idBtn, makeStatePill(item.state));
+    detailBadges.append(typeBadge, idBtn);
+    if (item.state) detailBadges.appendChild(makeStatePill(item.state));
+    if (item.reason) {
+      const r = el('span', 'detail-reason', item.reason);
+      r.title = `原因：${item.reason}`;
+      detailBadges.appendChild(r);
+    }
 
-    detailTitle.textContent = item.title;
+    detailTitle.textContent = item.title || `#${item.id}`;
 
     detailProject.innerHTML = '';
     detailProject.className = `detail-project ${projectColorClass(item.projectName)}`;
+    detailProject.removeAttribute('title');
     if (item.projectLabel || item.projectName) {
       // 顯示用別名；item.projectLabel／projectName 保持 TFS 原始資訊（Agent 派送也用原始資訊）
       const pInfo = findProjectByName(item.projectName);
@@ -3574,16 +3665,13 @@
       detailProject.title = pInfo ? projectTitle(pInfo) : `專案：${label}${item.projectName ? `（${item.projectName}）` : ''}`;
     }
 
-    // 基本資訊
     detailInfo.innerHTML = '';
-    addInfoItem('指派給', 'user', item.assignedTo || '未指派');
+    if (item.type !== undefined) addInfoItem('指派給', 'user', item.assignedTo || '未指派');
     addInfoItem('優先權', 'alert', item.priority ? `P${item.priority}` : '');
     if (item.changedDate) {
-      addInfoItem('最後更新', 'clock', UI.relativeTime(item.changedDate), { tip: UI.formatDateTime(item.changedDate) });
+      addInfoItem('最後更新', 'clock', UI.relativeTime(item.changedDate), { tip: `${UI.formatDateTime(item.changedDate)}${item.changedBy ? `（${item.changedBy}）` : ''}` });
     }
-    if (item.createdDate) {
-      addInfoItem('建立時間', 'clock', UI.formatDateTime(item.createdDate));
-    }
+    if (item.createdDate) addInfoItem('建立時間', 'clock', UI.formatDateTime(item.createdDate));
     addInfoItem('建立者', 'user', item.createdBy, { tip: item.createdById || '' });
     addInfoItem('Iteration', 'iteration', item.iterationPath, { wide: true });
     addInfoItem('Area', 'area', item.areaPath, { wide: true });
@@ -3601,17 +3689,261 @@
       wrap.append(dt, dd);
       detailInfo.appendChild(wrap);
     }
-
-    const isBug = item.type === 'Bug';
-    detailDescTitle.lastChild.textContent = isBug ? '重現步驟 / 說明' : '說明';
-    showDescription(item);
-    loadItemDetail(item);
-
     btnDetailOpen.disabled = !(item.webUrl && /^https?:\/\//i.test(item.webUrl));
-    launchAgentHint.textContent = '內容只會放進輸入框，不會自動送出，由你確認後按 Enter';
-    loadAncestorsForItem(item);
-    loadCurrentAgentsForDetail();
+  }
+
+  const HEADER_KEYS = ['id', 'type', 'title', 'state', 'reason', 'projectName', 'projectLabel', 'assignedTo', 'priority', 'changedDate', 'changedBy', 'createdDate', 'createdBy', 'iterationPath', 'areaPath', 'tags', 'webUrl'];
+  const headerSig = (it) => JSON.stringify(HEADER_KEYS.map((k) => it[k]));
+
+  // 瀏覽路徑（麵包屑）：只有一層時不顯示
+  function renderTrail() {
+    const top = detailNav[detailNav.length - 1];
+    const prev = detailNav[detailNav.length - 2];
+    btnDetailUp.classList.toggle('hidden', !prev);
+    if (prev) {
+      detailUpLabel.textContent = `#${prev.id}`;
+      btnDetailUp.title = `回到上一筆：#${prev.id} ${prev.item.title || ''}`;
+    }
+    detailTrail.textContent = '';
+    detailTrail.classList.toggle('hidden', detailNav.length < 2);
+    if (detailNav.length < 2) return;
+    detailNav.forEach((e, i) => {
+      if (i > 0) detailTrail.appendChild(icon('chevron-right', 'trail-sep'));
+      if (e === top) {
+        const cur = el('span', 'trail-item is-current', `#${e.id}`);
+        cur.setAttribute('aria-current', 'page');
+        cur.title = e.item.title || '';
+        detailTrail.appendChild(cur);
+      } else {
+        const b = el('button', 'trail-item', `#${e.id}`);
+        b.type = 'button';
+        b.title = `回到 #${e.id} ${e.item.title || ''}`;
+        b.addEventListener('click', () => goToNavIndex(i));
+        detailTrail.appendChild(b);
+      }
+    });
+  }
+
+  function setDetailSync(kind, text, retry) {
+    detailSync.textContent = '';
+    detailSync.className = `detail-sync${kind ? ` is-${kind}` : ''}`;
+    if (!text) { detailSync.classList.add('hidden'); return; }
+    if (kind === 'loading') detailSync.appendChild(el('span', 'spin'));
+    else if (kind === 'error') detailSync.appendChild(icon('alert'));
+    detailSync.appendChild(el('span', '', text));
+    if (retry) {
+      const b = el('button', 'btn btn-ghost btn-xs', '重試');
+      b.type = 'button';
+      b.addEventListener('click', retry);
+      detailSync.appendChild(b);
+    }
+  }
+
+  // 只保留清單／標題需要的欄位（傳給 Agent 時也用這些）
+  function summaryOf(d) {
+    const out = {};
+    for (const k of [...HEADER_KEYS, 'assignedToId', 'createdById', 'rev', 'description', 'reproSteps', 'descriptionLoaded']) if (d[k] !== undefined) out[k] = d[k];
+    return out;
+  }
+
+  function applyDetail(entry, d, { cachedAt = 0, fresh = false } = {}) {
+    entry.detail = d;
+    entry.cachedAt = cachedAt;
+    entry.fresh = fresh;
+    entry.item = { ...entry.item, ...summaryOf(d) };
+    if (detailNav[detailNav.length - 1] !== entry || currentView !== 'detail') return;
+    const before = selectedItem ? headerSig(selectedItem) : '';
+    selectedItem = entry.item;
+    if (headerSig(selectedItem) !== before) renderDetailHeader(selectedItem);
+    renderTrail();
+    if (detailView) {
+      const top = content.scrollTop;
+      if (detailView.render(detailBody, d)) content.scrollTop = top; // 背景更新：保留捲動位置與展開狀態
+    }
+    // 清單上的同一筆工項一併更新標題與狀態
+    const inList = allItems.find((i) => i.id === d.id);
+    if (fresh && inList && (inList.title !== d.title || inList.state !== d.state)) {
+      Object.assign(inList, { title: d.title, state: d.state, assignedTo: d.assignedTo, changedDate: d.changedDate });
+      cardCache.delete(d.id);
+    }
+  }
+
+  const isForbiddenMsg = (msg) => /HTTP 403|沒有權限讀取工項/.test(String(msg || ''));
+  const isNotFoundMsg = (msg) => /HTTP 404|找不到工項/.test(String(msg || ''));
+
+  // 先顯示目前身分可用的快取，再向 TFS 取得最新內容（失敗時保留快取並標示）
+  async function loadDetail(entry, { userRefresh = false } = {}) {
+    const seq = ++detailSeq;
+    const id = entry.id;
+    const alive = () => seq === detailSeq && currentView === 'detail' && detailNav[detailNav.length - 1] === entry;
+    if (!detailView) {
+      detailBody.textContent = '';
+      detailBody.appendChild(el('div', 'dnote is-error', '詳情元件載入失敗，請重新開啟外掛面板。'));
+      return;
+    }
+    if (!entry.detail) {
+      detailView.renderMessage(detailBody, '載入工項內容中…', { kind: 'loading' });
+      setDetailSync('loading', '讀取中…');
+      try {
+        const c = await callWorker('tfs.getWorkItemDetail', { id, cacheOnly: true });
+        if (!alive()) return;
+        if (c && c.item) applyDetail(entry, c.item, { cachedAt: c.cachedAt || 0 });
+      } catch { /* 沒有可用的快取 */ }
+    }
+    if (!alive()) return;
+    setDetailSync('loading', entry.detail ? `顯示${entry.cachedAt ? ` ${UI.relativeTime(entry.cachedAt)}的` : '先前的'}資料，正在更新…` : '正在向 TFS 取得內容…');
+    btnDetailRefresh.classList.add('is-loading');
+    btnDetailRefresh.disabled = true;
+    try {
+      const res = await callWorker('tfs.getWorkItemDetail', { id });
+      if (!alive()) return;
+      applyDetail(entry, res.item, { fresh: true });
+      setDetailSync('ok', `已更新 ${UI.formatDateTime(new Date().toISOString())}`);
+      if (userRefresh) announce(`#${id} 已更新`);
+    } catch (err) {
+      if (!alive()) return;
+      const msg = err.message || String(err);
+      if (isForbiddenMsg(msg) || isNotFoundMsg(msg) || isAuthError(msg)) {
+        // 權限或驗證問題：不再顯示這筆工項的快取內容
+        entry.detail = null;
+        detailView.renderMessage(detailBody, isAuthError(msg) ? `驗證失敗，無法讀取工項內容。請到設定頁確認連線後再試。（${msg}）` : msg);
+        setDetailSync('', '');
+      } else if (entry.detail) {
+        setDetailSync('error', `無法更新：${msg}（目前顯示${entry.cachedAt ? ` ${UI.relativeTime(entry.cachedAt)}的快取` : '先前取得的資料'}）`, () => loadDetail(entry, { userRefresh: true }));
+      } else {
+        setDetailSync('', '');
+        detailView.renderMessage(detailBody, `無法載入工項內容：${msg}`, { retry: () => loadDetail(entry, { userRefresh: true }) });
+      }
+    } finally {
+      if (seq === detailSeq) {
+        btnDetailRefresh.classList.remove('is-loading');
+        btnDetailRefresh.disabled = false;
+      }
+    }
+  }
+
+  function announce(text) {
+    const live = $('live-region');
+    if (live) live.textContent = text;
+  }
+
+  function showDetailEntry(entry, { restoreScroll = false } = {}) {
+    closeDetailOverlays();
+    selectedItem = entry.item;
+    hideBanner();
+    renderDetailHeader(entry.item);
+    renderTrail();
     showView('detail');
+    if (detailView) {
+      if (entry.detail) detailView.render(detailBody, entry.detail, { force: true });
+      else detailView.renderMessage(detailBody, '載入工項內容中…', { kind: 'loading' });
+    }
+    if (restoreScroll) {
+      const top = entry.scrollTop || 0;
+      content.scrollTop = top;
+      requestAnimationFrame(() => { content.scrollTop = top; });
+    }
+    launchAgentHint.textContent = '內容只會放進輸入框，不會自動送出，由你確認後按 Enter';
+    loadAncestorsForItem(entry.item);
+    loadDetail(entry);
+  }
+
+  // 從清單開啟：重新開始一條瀏覽路徑
+  function openDetail(item) {
+    detailNav = [{ id: item.id, item: { ...item }, detail: null, scrollTop: 0 }];
+    showDetailEntry(detailNav[0]);
+    loadCurrentAgentsForDetail();
+  }
+
+  // 在詳情內開啟另一筆工項（關聯、上層、內文中的工項連結）
+  function navigateToItem(id, summary) {
+    id = Number(id);
+    if (!Number.isInteger(id) || id <= 0) return;
+    const cur = detailNav[detailNav.length - 1];
+    if (cur && cur.id === id) return;
+    if (cur) cur.scrollTop = content.scrollTop;
+    const at = detailNav.findIndex((e) => e.id === id);
+    if (at >= 0) { goToNavIndex(at); return; }
+    const known = allItems.find((i) => i.id === id);
+    const item = { id, title: '', ...(known || {}), ...(summary || {}) };
+    detailNav.push({ id, item, detail: null, scrollTop: 0 });
+    if (detailNav.length > DETAIL_NAV_MAX) detailNav.splice(1, detailNav.length - DETAIL_NAV_MAX);
+    showDetailEntry(detailNav[detailNav.length - 1]);
+  }
+
+  function goToNavIndex(i) {
+    if (i < 0 || i >= detailNav.length) return;
+    const cur = detailNav[detailNav.length - 1];
+    if (cur) cur.scrollTop = content.scrollTop;
+    detailNav = detailNav.slice(0, i + 1);
+    showDetailEntry(detailNav[i], { restoreScroll: true });
+  }
+
+  function detailBack() {
+    if (detailNav.length > 1) goToNavIndex(detailNav.length - 2);
+  }
+
+  // 離開詳情：釋放圖片、預覽與暫存
+  function leaveDetail() {
+    detailSeq++;
+    detailNav = [];
+    closeDetailOverlays();
+    if (detailView) detailView.clear();
+    detailBody.textContent = '';
+    if (media) callWorker('tfs.blobRelease', { all: true }).catch(() => {});
+    setDetailSync('', '');
+  }
+
+  // 工項被刪除或失去權限（Worker 通知）：從清單移除，正在檢視的話顯示訊息
+  function onItemRevoked(payload) {
+    const id = Number(payload && payload.id);
+    if (!id) return;
+    const before = allItems.length;
+    allItems = allItems.filter((i) => i.id !== id);
+    cardCache.delete(id);
+    if (allItems.length !== before && currentView === 'list') applyStateFilter();
+    for (const e of detailNav) if (e.id === id) e.detail = null;
+  }
+
+  // 認證失敗或身分改變：清除詳情中的所有內容與圖片（不顯示其他身分的資料）
+  function resetDetailForIdentity(reason) {
+    for (const e of detailNav) e.detail = null;
+    if (media) media.clear();
+    closeDetailOverlays();
+    if (currentView === 'detail' && detailView) {
+      const msg = reason === 'auth-failed' ? '驗證失敗，已停止顯示這筆工項的快取內容。請到設定頁確認連線後重新整理。'
+        : reason === 'logout' ? '已登出，已清除這筆工項的內容。' : '登入身分已變更，正在以新的身分重新讀取…';
+      detailView.renderMessage(detailBody, msg, { kind: reason === 'identity-changed' ? 'loading' : 'error' });
+      setDetailSync('', '');
+      if (reason === 'identity-changed' && detailNav.length) loadDetail(detailNav[detailNav.length - 1]);
+    }
+  }
+
+  // 主題切換：重新繪製內容（文字顏色依主題調整對比）
+  function onDetailThemeChanged() {
+    const entry = detailNav[detailNav.length - 1];
+    if (currentView === 'detail' && entry && entry.detail && detailView) {
+      const top = content.scrollTop;
+      detailView.render(detailBody, entry.detail, { force: true });
+      content.scrollTop = top;
+    }
+  }
+
+  // 傳給 Agent 的內容：只帶 Worker 需要的欄位，避免超過面板訊息大小上限
+  function agentPayloadOf(item) {
+    const keys = ['id', 'type', 'title', 'state', 'projectName', 'projectLabel', 'assignedTo', 'priority', 'iterationPath', 'areaPath', 'tags', 'webUrl'];
+    const out = {};
+    for (const k of keys) if (item[k] !== undefined) out[k] = item[k];
+    const desc = String(item.description || '');
+    const repro = String(item.reproSteps || '');
+    if (item.descriptionLoaded && desc.length + repro.length <= 40000) {
+      out.description = desc;
+      out.reproSteps = repro;
+      out.descriptionLoaded = true;
+    } else if (item.descriptionLoaded && repro.length <= 40000 && repro) {
+      out.reproSteps = repro; // 重現步驟優先；說明太長時由 Worker 讀取
+    }
+    return out;
   }
 
   // ---- 設定頁：Orca 專案關聯 ----
@@ -3805,10 +4137,17 @@
   async function loadCacheStats() {
     cacheUsage.textContent = '讀取快取用量…';
     try {
-      const st = await callWorker('cache.stats');
-      if (!st.enabled) cacheUsage.textContent = '快取已停用（只在記憶體中暫存，不寫入磁碟）。';
-      else if (st.broken) cacheUsage.textContent = '快取資料夾無法使用，暫時只在記憶體中暫存。';
-      else cacheUsage.textContent = `目前使用 ${fmtBytes(st.bytes)}／上限 ${fmtBytes(st.maxBytes)}，共 ${st.entries} 筆快取。`;
+      const st = await callWorker('cache.stats', { checkAcl: true });
+      let line;
+      if (!st.enabled) line = '快取已停用（只在記憶體中暫存，不寫入磁碟）。';
+      else if (st.broken) line = '快取資料夾無法使用，暫時只在記憶體中暫存。';
+      else line = `目前使用 ${fmtBytes(st.bytes)}／上限 ${fmtBytes(st.maxBytes)}，共 ${st.entries} 筆快取。`;
+      // 第四階段：加密方式、資料夾存取權限、圖片與附件暫存（只在記憶體）
+      const enc = { dpapi: '已加密（AES-256-GCM，金鑰以 Windows DPAPI 保護，只有目前的 Windows 使用者能解開）', file: '已加密（AES-256-GCM，金鑰檔只允許目前使用者讀取）', none: '未加密' }[st.encryption] || '';
+      const acl = st.acl && st.acl.checked ? (st.acl.restricted ? '資料夾只允許目前使用者與 SYSTEM 存取' : `資料夾權限過寬，請檢查（${(st.acl.others || []).join('、')}）`) : '';
+      const temp = st.temp ? `圖片與附件暫存 ${fmtBytes(st.temp.bytes)}（只在記憶體，關閉詳情或外掛時釋放，不寫入磁碟）` : '';
+      cacheUsage.textContent = [line, st.enabled && !st.broken ? enc : '', st.enabled && !st.broken ? acl : '', temp].filter(Boolean).join('\n');
+      cacheUsage.style.whiteSpace = 'pre-line';
       cacheUsage.title = st.dir ? `快取位置：${st.dir}` : '';
     } catch (err) {
       cacheUsage.textContent = `無法讀取快取用量：${err.message || err}`;
@@ -4236,8 +4575,10 @@
     // 篩選選項背景載入完成
     bridge.on('tfs.metaUpdated', () => onMetaUpdated());
     // 身分改變、登出或認證失敗：不再顯示前一個身分的資料
+    bridge.on('tfs.itemRevoked', (payload) => onItemRevoked(payload));
     bridge.on('tfs.cacheReset', (payload) => {
       const reason = payload && payload.reason;
+      resetDetailForIdentity(reason);
       filterOptions = { ...filterOptions, key: '' };
       optionCache.clear();
       if (reason === 'identity-changed' || reason === 'logout') {
@@ -4626,6 +4967,16 @@
       returnToList();
     });
 
+    btnDetailUp.addEventListener('click', detailBack);
+    btnDetailRefresh.addEventListener('click', () => {
+      const entry = detailNav[detailNav.length - 1];
+      if (entry) loadDetail(entry, { userRefresh: true });
+    });
+    // Alt+← 回到上一筆（預覽視窗開啟時由預覽處理按鍵）
+    viewDetail.addEventListener('keydown', (e) => {
+      if (e.altKey && e.key === 'ArrowLeft' && detailNav.length > 1) { e.preventDefault(); detailBack(); }
+    });
+
     btnDetailOpen.addEventListener('click', () => {
       if (!selectedItem?.webUrl || !/^https?:\/\//i.test(selectedItem.webUrl)) return;
       openExternalUrl(selectedItem.webUrl);
@@ -4646,7 +4997,7 @@
       launchLabel.textContent = '傳送中…';
       try {
         const targetVal = detailAgentTarget.value;
-        const payload = { ...selectedItem };
+        const payload = agentPayloadOf(selectedItem);
         // 說明尚未載入時由 Worker 讀取；已載入（即使是空的）就不再讀取
         if (targetVal && targetVal !== '__NEW__') {
           payload.terminalId = targetVal;
@@ -4674,9 +5025,10 @@
     applyTheme(document.documentElement.classList.contains('light') ? 'light' : 'dark');
     if (window.orca?.on) {
       window.orca.on('theme', (t) => {
-        if (t?.colorScheme) applyTheme(t.colorScheme);
+        if (t?.colorScheme) { applyTheme(t.colorScheme); onDetailThemeChanged(); }
       });
     }
+    setupDetailModules();
 
     setupEvents();
     subscribeHostEvents();

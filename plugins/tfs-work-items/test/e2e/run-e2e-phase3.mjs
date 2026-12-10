@@ -206,14 +206,18 @@ try {
     assert.equal(await sync(), 'ok');
   });
 
-  await step('離線重新開啟：顯示快取並標示更新失敗（不清空清單）', async () => {
+  // 第四階段資安要求：重新開啟時必須先向 TFS 確認目前身分才使用快取；離線時無法確認，因此不顯示快取（資安優先於 SWR）
+  await step('離線重新開啟：無法確認身分時不顯示快取，清楚顯示無法連線；恢復連線後先顯示快取再更新', async () => {
     await h.restartWorker();
     control.offline = true;
     await openPanel({ wait: false });
-    await page.waitFor(`document.querySelectorAll('.wi').length > 0`, { label: '離線顯示快取', timeout: 10000 });
-    await page.waitFor(`document.querySelector('#view-list').dataset.sync === 'error'`, { label: '更新失敗', timeout: 20000 });
-    assert.ok((await listIds()).length > 0);
+    await page.waitFor(`/無法連線|連線失敗/.test(document.querySelector('#content').textContent + document.querySelector('#conn-status').textContent)`, { label: '顯示無法連線', timeout: 20000 });
+    assert.equal(await page.eval(`return document.querySelectorAll('.wi').length;`), 0, '未確認身分前不顯示快取');
+    await shot('p3-03b-offline-no-cache');
     control.offline = false;
+    await page.click('#btn-refresh');
+    await settle();
+    assert.ok((await listIds()).length > 0, '恢復連線後取得資料');
   });
 
   await step('驗證失敗：不再顯示資料；重新開啟時也不顯示前一個身分的快取', async () => {
@@ -451,7 +455,7 @@ try {
     const it = items.find((i) => i.id === id);
     it.description = '<p>詳細說明內容 ABC</p>';
     await page.eval(`document.querySelector('.wi[data-id="${it.id}"]').click();`);
-    await page.waitFor(`/詳細說明內容 ABC/.test(document.querySelector('#detail-desc').textContent)`, { label: '說明載入' });
+    await page.waitFor(`/詳細說明內容 ABC/.test(document.querySelector('#detail-body').textContent)`, { label: '說明載入', timeout: 15000 });
     const batch = h.tfs.log.filter((r) => r.path.endsWith('/_apis/wit/workitems')).at(-1);
     assert.ok(!/System\.Description/.test(decodeURIComponent(batch.search)), '清單請求不含說明欄位');
     await page.click('#btn-close-detail');

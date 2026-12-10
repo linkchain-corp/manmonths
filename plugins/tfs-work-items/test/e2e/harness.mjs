@@ -80,10 +80,11 @@ export function demoItems() {
   return items;
 }
 
-export async function startHarness({ items = demoItems(), storageFile, delay = null, cacheDir = null, control = {} } = {}) {
+export async function startHarness({ items = demoItems(), storageFile, delay = null, cacheDir = null, control = {}, attachments, commentsApi = true } = {}) {
   const projectTypes = Object.fromEntries(Object.entries(PROJECT_TYPES).map(([k, v]) => [k, v.map(([name, color]) => ({ name, color }))]));
   const tfs = await startMockTfs({
-    items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10', control,
+    items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10', control, commentsApi,
+    ...(attachments ? { attachments } : {}),
     delay: (req, url, body) => (state.delay ? state.delay(req, url, body) : 0)
   });
   // 用真的本機 Git 儲存庫模擬 Orca 專案：shop-web 的 remote 指向模擬 TFS 的 WebShop 專案（測試自動偵測），
@@ -165,7 +166,19 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
         plugin: { request, on: (e, f) => { if (!listeners.has(e)) listeners.set(e, []); listeners.get(e).push(f); return { dispose(){} }; } },
         on: () => ({ dispose(){} }),
         settings: { get: async () => null, set: async () => {} },
-        shell: { openExternal: async () => ({ opened: false }) }
+        shell: { openExternal: async (url) => { (window.__opened = window.__opened || []).push(url); return { opened: false }; } },
+        // 模擬 Orca 的儲存對話框：記錄檔名、類型與內容（不寫入磁碟）。
+        // window.__saveMode：'saved'（預設）、'cancelled'、'gesture'（模擬「使用者操作已過期」）、'blocked'（可執行檔類型）
+        files: {
+          saveAs: async ({ suggestedName, mimeType, data }) => {
+            const mode = window.__saveMode || 'saved';
+            if (mode === 'gesture') { window.__saveMode = 'saved'; const e = new Error('files.saveAs needs a click or key press in the frame'); e.code = 'not_permitted'; throw e; }
+            if (mode === 'blocked') { const e = new Error('plugins cannot save .exe files: they would run when opened'); throw e; }
+            const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new TextEncoder().encode(String(data));
+            (window.__saved = window.__saved || []).push({ name: suggestedName, mime: mimeType, size: bytes.length, head: Array.from(bytes.slice(0, 8)) });
+            return { status: mode === 'cancelled' ? 'cancelled' : 'saved' };
+          }
+        }
       };
       const tag = () => { const b = document.createElement('div'); b.textContent = '模擬環境：Mock Orca Host ＋ 模擬 TFS 資料'; b.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99;padding:2px 7px;border-radius:4px;font:600 10.5px/1.5 system-ui,sans-serif;background:#7c3aed;color:#fff;opacity:.92;pointer-events:none'; document.body.appendChild(b); };
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tag); else tag();
@@ -208,7 +221,11 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       let html = fs.readFileSync(path.join(PLUGIN_DIR, 'panel/index.html'), 'utf8');
       html = html.replace('<html lang="zh-TW">', `<html lang="zh-TW" class="${theme}" style="${THEME[theme]}">`);
       html = html.replace('<script src="ui-helpers.js"></script>', '<script src="/mock-host.js"></script>\n  <script src="ui-helpers.js"></script>');
-      html = html.replace('href="panel.css"', 'href="/panel/panel.css"').replace('src="ui-helpers.js"', 'src="/panel/ui-helpers.js"').replace('src="panel.js"', 'src="/panel/panel.js"').replace('src="../assets/icon.png"', 'src="/assets/icon.png"');
+      html = html.replace('href="panel.css"', 'href="/panel/panel.css"').replace(/src="(?!\/|https?:|\.\.\/)([^"]+\.js)"/g, 'src="/panel/$1"').replace('src="../assets/icon.png"', 'src="/assets/icon.png"');
+      // ?csp=1：套用與 Orca 面板相同限制的 CSP（圖片只允許 data:／blob:，不允許 iframe／object、外部連線）
+      if (url.searchParams.get('csp') === '1') {
+        html = html.replace('<head>', `<head>\n  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`);
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
     }
