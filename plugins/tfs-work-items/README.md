@@ -6,7 +6,7 @@
 
 - **連線地端 TFS / Azure DevOps Server**：支援自訂 Collection URL（如 `https://tfs.company.com/tfs/DefaultCollection`）、API 版本切換（`4.1` ~ `7.0`）與內網自簽 HTTPS 憑證選項。
 - **PAT 安全儲存**：Personal Access Token 透過 Orca 的 `secrets:own` 加密儲存於系統金鑰圈，不會明文寫入設定檔。
-- **Windows 整合驗證（選用）**：設定頁的「認證方式」可改成 Windows，改用這台電腦目前登入的網域帳號連線（呼叫系統內建 `curl.exe --negotiate`，Kerberos），不需要 PAT。僅限 Windows，TFS 網址須使用網域名稱（不能用 IP）。驗證失敗時，若已設定 PAT 會自動改用 PAT。預設仍是 PAT。
+- **Windows 整合驗證（選用）**：設定頁的「認證方式」可改成 Windows，使用目前登入的網域帳號，由 Windows 原生整合驗證依系統原則選用 Kerberos 或 NTLM，不需要 PAT，也不依賴 curl。僅限 Windows，請使用 TFS 網域名稱。驗證失敗時，若已設定 PAT 會自動改用 PAT。預設仍是 PAT。
 - **查詢與篩選 Task / Bug**：
   - 快速切換「指派給我」或「全部」
   - 依 `Task` / `Bug`、標題關鍵字或直接輸入 `#ID`（例如 `#1234`）查詢
@@ -27,3 +27,12 @@
    - **TFS Collection 網址**（例如 `https://tfs.company.com/tfs/DefaultCollection`）
    - **PAT**（需具備 `Work Items (Read & Write)` 權限）
    - 點擊 **「測試連線並載入專案」** 選擇專案並儲存即可開始使用。
+
+## 1.3.1 版本說明
+
+- 修正 Windows 更新至內建 curl 8.22.0 後，`--negotiate` 不再退回 NTLM 而造成的 401：Windows 模式改由 Windows PowerShell 執行固定的 .NET 請求程式，使用目前登入帳號，不呼叫 curl、不要求降級或變更系統驗證原則。
+- 請求參數與中文 JSON／JSON Patch 經標準輸入傳遞，不拼接成 PowerShell 程式碼；不自動追蹤 HTTP 重新導向。單次網路請求上限 25 秒，子行程上限 30 秒。
+- 自簽憑證選項僅套用於該次請求，不修改 Windows 憑證或全域設定。只有驗證失敗、讀取遇到登入頁或原生程式不可用時才使用已儲存的 PAT 備援；權限不足、憑證錯誤、逾時及寫入後收到非 JSON 成功回應時不自動重送。
+- 如果 Windows PowerShell 或編譯固定輔助程式的功能被組織原則／防毒封鎖，會顯示原因並在已設定 PAT 時使用備援；不會繞過執行原則。
+
+開發驗證：`node --test plugins/tfs-work-items/test/*.test.mjs`。Windows 測試會實際啟動原生輔助程式，對本機測試伺服器檢查 GET／POST／PATCH、中文、HTTP 狀態、重新導向及 PAT 備援；自簽憑證測試需 Git for Windows 的 OpenSSL。測試不會新增或修改真實 TFS 工項。
