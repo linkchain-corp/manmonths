@@ -114,9 +114,67 @@ test('面板結構：圖示都有定義，且不載入外部資源', () => {
   const defined = new Set([...html.matchAll(/<symbol id="i-([^"]+)"/g)].map((m) => m[1]));
   const usedHtml = [...html.matchAll(/href="#i-([^"]+)"/g)].map((m) => m[1]);
   const usedJs = [...js.matchAll(/icon\('([^']+)'/g)].map((m) => m[1]);
-  const typeIcons = ['task', 'bug', 'item'];
+  const typeIcons = ['task', 'bug', 'item', 'epic', 'feature', 'story', 'issue', 'testcase'];
+  usedJs.push(...[...js.matchAll(/icon: '([^']+)'/g)].map((m) => m[1]));
   const missing = [...new Set([...usedHtml, ...usedJs, ...typeIcons])].filter((n) => !defined.has(n));
   assert.deepEqual(missing, []);
   assert.doesNotMatch(html, /(src|href)="https?:/i, '不可引用外部 CDN');
   assert.doesNotMatch(read('panel.css'), /@import|url\(\s*['"]?https?:/);
+});
+
+const plain = (x) => JSON.parse(JSON.stringify(x));
+
+test('第二階段追加：舊版單選指派轉成多選格式；進階條件預設為空', () => {
+  const q = UI.normalizeQuery({ assignee: 'person', person: { name: '王小明', id: 'CORP\\ming' } });
+  assert.deepEqual(plain(q.assignees), { me: false, none: false, people: [{ name: '王小明', account: 'CORP\\ming', id: '', mail: '' }] });
+  assert.deepEqual(plain(UI.normalizeQuery({ assignee: 'unassigned' }).assignees), { me: false, none: true, people: [] });
+  assert.deepEqual(plain(UI.normalizeQuery({}).assignees), { me: true, none: false, people: [] }, '預設指派給我');
+  assert.deepEqual(plain(UI.normalizeQuery({}).types), [], '預設不限類型');
+  const d = UI.normalizeQuery({});
+  assert.deepEqual(plain([d.creators.people, d.priorities, d.iterations, d.areas, d.tags, d.created, d.changed]), [[], [], [], [], [], null, null]);
+  // 建立者沒有「未指派」；同一人（帳號不分大小寫）只保留一次；優先權只接受 1–4
+  const c = UI.normalizeQuery({ creators: { none: true, people: [{ name: 'A', account: 'D\\a' }, { name: 'A2', account: 'd\\A' }] }, priorities: [3, '1', 7] });
+  assert.equal(c.creators.none, false);
+  assert.equal(c.creators.people.length, 1);
+  assert.deepEqual(plain(c.priorities), [1, 3]);
+});
+
+test('第二階段追加：進階條件數、人員摘要、時間區間文字', () => {
+  const q = UI.normalizeQuery({ creators: { me: true }, tags: ['x'], created: { preset: '30d' }, changed: { preset: 'custom', from: '2026-01-02', to: '2026-01-01' } });
+  assert.deepEqual(plain(UI.advancedActive(q)), ['creator', 'tags', 'created', 'changed']);
+  assert.deepEqual(plain(q.changed), { preset: 'custom', from: '2026-01-01', to: '2026-01-02' }, '日期顛倒自動對調');
+  assert.equal(UI.dateRangeText(q.created), '近 30 天');
+  assert.equal(UI.dateRangeText(q.changed), '2026/01/01–2026/01/02');
+  assert.equal(UI.dateRangeText({ preset: 'custom', from: '2026-03-01' }), '2026/03/01 起');
+  assert.equal(UI.normalizeDateRange({ preset: 'custom', from: 'bad' }), null);
+  assert.equal(UI.summarizePeople({ me: false, none: false, people: [] }).text, '全部人員');
+  assert.equal(UI.summarizePeople({ me: true, none: true, people: [] }).text, '目前登入者、未指派');
+  assert.equal(UI.summarizePeople({ me: true, none: false, people: [{ name: 'B' }, { name: 'C' }] }).text, '目前登入者 等 3 項');
+});
+
+test('第二階段追加：查詢鍵包含所有條件（順序不同視為相同）', () => {
+  const base = { projects: [], types: [], assignees: { me: true, people: [] }, sort: { field: 'changed', dir: 'desc' } };
+  const a = UI.queryKey({ ...base, tags: ['b', 'A'], priorities: [2, 1], assignees: { people: [{ account: 'X\\b' }, { account: 'X\\a' }] } });
+  const b = UI.queryKey({ ...base, tags: ['a', 'B'], priorities: [1, 2], assignees: { people: [{ account: 'x\\a' }, { account: 'x\\B' }] } });
+  assert.equal(a, b);
+  for (const extra of [{ iterations: ['P\\S1'] }, { areas: ['P'] }, { created: { preset: '7d' } }, { changed: { preset: 'today' } }, { creators: { me: true } }, { tags: ['a'], tagMode: 'all' }]) {
+    assert.notEqual(UI.queryKey({ ...base, ...extra }), UI.queryKey(base), JSON.stringify(extra));
+  }
+  // 進階條件不同時，清除篩選要能偵測
+  assert.deepEqual(plain(UI.changedFilters(UI.normalizeQuery({ priorities: [1] }), UI.normalizeQuery({}))), ['advanced']);
+  assert.deepEqual(plain(UI.changedFilters(UI.normalizeQuery({ assignees: {} }), UI.normalizeQuery({}))), ['scope']);
+});
+
+test('第二階段追加：最近選過的人員依帳號去重、最多 15 位，偏好保存相容', () => {
+  let list = [];
+  for (let i = 0; i < 20; i++) list = UI.pushRecentPerson(list, { name: `P${i}`, account: `D\\p${i}` });
+  assert.equal(list.length, 15);
+  assert.equal(list[0].name, 'P19');
+  list = UI.pushRecentPerson(list, { name: 'P10 新名稱', account: 'd\\P10' });
+  assert.equal(list[0].name, 'P10 新名稱');
+  assert.equal(list.filter((p) => p.account.toLowerCase() === 'd\\p10').length, 1);
+  const prefs = UI.normalizePrefs({ recentPeople: [{ name: 'A', account: 'D\\a' }, 'bad', null], advOpen: true });
+  assert.deepEqual(plain(prefs.recentPeople), [{ name: 'A', account: 'D\\a', id: '', mail: '' }]);
+  assert.equal(prefs.advOpen, true);
+  assert.equal(UI.normalizePrefs({}).advOpen, false, '進階篩選預設收合');
 });

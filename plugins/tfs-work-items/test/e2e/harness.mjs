@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { startMockTfs, ME } from '../mock-tfs.mjs';
+import { startMockTfs, ME, PEOPLE } from '../mock-tfs.mjs';
 
 const PLUGIN_DIR = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -32,35 +32,60 @@ export const PROJECT_DESC = {
   Infra: '基礎設施維運'
 };
 
-// 模擬資料：6 個專案、不同類型與狀態、指派對象、優先權
+// 各專案的 Process 不同：工項類型由模擬 TFS 的 workitemtypes 端點回傳（含顏色），面板不寫死類型
+export const PROJECT_TYPES = {
+  WebShop: [['Epic', 'FF7B00'], ['Feature', '773B93'], ['User Story', '009CCC'], ['Task', 'F2CB1D'], ['Bug', 'CC293D'], ['Issue', 'B4009E']],
+  ERP: [['需求', '009CCC'], ['Task', 'F2CB1D'], ['Bug', 'CC293D']],
+  Billing: [['Product Backlog Item', '009CCC'], ['Task', 'F2CB1D'], ['Bug', 'CC293D'], ['Impediment', 'B4009E']],
+  Mobile: [['User Story', '009CCC'], ['Task', 'F2CB1D'], ['Bug', 'CC293D'], ['Test Case', '004B50']],
+  DataHub: [['需求', '009CCC'], ['Task', 'F2CB1D'], ['Bug', 'CC293D']],
+  Infra: [['維運工單', '339933'], ['Task', 'F2CB1D'], ['Bug', 'CC293D']]
+};
+
+// 模擬資料：6 個專案、不同類型與狀態、指派對象、建立者、優先權、Iteration、Area、標籤
 export function demoItems() {
   const titles = ['登入頁驗證碼無法顯示', '訂單匯出 Excel 欄位錯位', '發票號碼重複檢查', '首頁載入速度優化', '會員等級計算錯誤',
     '購物車數量上限', 'API 逾時重試機制', '報表權限控管', '推播通知設定', '密碼重設信件延遲', '商品搜尋排序', '退貨流程調整'];
   const states = ['已提議', '作用中', '已解決', '已關閉'];
-  const people = [ME, { displayName: '王小明', uniqueName: 'CORP\\ming' }, { displayName: '陳美玲', uniqueName: 'CORP\\meiling' }, null];
+  const people = [ME, PEOPLE[1], PEOPLE[3], null, PEOPLE[2]];
+  const creators = [ME, PEOPLE[1], PEOPLE[3], PEOPLE[4], PEOPLE[2]];
+  const tagSets = ['緊急', 'UI', 'API; 緊急', '', 'UI; 客戶回報', ''];
   const items = [];
   let id = 4100;
   const projects = Object.keys(PROJECT_DESC);
   for (let i = 0; i < 150; i++) {
     id += 1 + (i % 3);
     const project = projects[(i + Math.floor(i / 3)) % projects.length];
+    const types = PROJECT_TYPES[project].map((t) => t[0]);
+    // 第一階段的測試資料型態（需求／Bug／Task）保留，其他類型穿插其中
+    let type = i % 11 === 0 ? (types.includes('需求') ? '需求' : types[0]) : i % 3 === 0 ? 'Bug' : 'Task';
+    if (i % 5 === 1 && !['ERP', 'DataHub'].includes(project)) type = types[(i >> 1) % types.length];
+    if (project === 'Mobile' && i % 4 === 2) type = 'Test Case';
     items.push({
       id,
       project,
-      type: i % 11 === 0 ? '需求' : i % 3 === 0 ? 'Bug' : 'Task',
+      type,
       state: states[(i * 7) % 4],
       title: `${titles[(i * 5) % titles.length]}${i >= titles.length ? `（${Math.floor(i / titles.length) + 1}）` : ''}`,
       changed: new Date(Date.UTC(2026, 11, 10, 8) - i * 47 * 60000).toISOString(),
       created: new Date(Date.UTC(2026, 9, 1) + ((i * 7919) % 1500) * 3600000).toISOString(),
       priority: i % 7 === 0 ? null : (i % 4) + 1,
-      assignedTo: people[(i + Math.floor(i / 6)) % 4]
+      assignedTo: people[(i + Math.floor(i / 6)) % 5 === 4 && i % 2 ? 4 : ((i + Math.floor(i / 6)) % 4)],
+      createdBy: creators[(i * 3 + Math.floor(i / 5)) % 5],
+      iteration: `${project}\\Release ${1 + (i % 2)}\\Sprint ${1 + (Math.floor(i / 2) % 3)}`,
+      area: `${project}\\${['前端', '後端', '維運'][i % 3]}`,
+      tags: tagSets[(i * 5 + Math.floor(i / 4)) % tagSets.length]
     });
   }
   return items;
 }
 
 export async function startHarness({ items = demoItems(), storageFile, delay = null } = {}) {
-  const tfs = await startMockTfs({ items, descriptions: PROJECT_DESC, delay: (req, url, body) => (state.delay ? state.delay(req, url, body) : 0) });
+  const projectTypes = Object.fromEntries(Object.entries(PROJECT_TYPES).map(([k, v]) => [k, v.map(([name, color]) => ({ name, color }))]));
+  const tfs = await startMockTfs({
+    items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10',
+    delay: (req, url, body) => (state.delay ? state.delay(req, url, body) : 0)
+  });
   // 用真的本機 Git 儲存庫模擬 Orca 專案：shop-web 的 remote 指向模擬 TFS 的 WebShop 專案（測試自動偵測），
   // erp-core 的 remote 指向其他 Collection（不可自動關聯），team-docs 是一般資料夾
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-wi-e2e-'));

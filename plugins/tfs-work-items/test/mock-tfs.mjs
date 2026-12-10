@@ -25,12 +25,18 @@ export function makeItems({ perProject = { ProjA: 200, ProjB: 120, ProjC: 30 } }
   // 依 ChangedDate 由新到舊（這裡以 id 代表時間先後，且讓各專案交錯）
   items.sort((a, b) => ((b.id * 7919) % 10007) - ((a.id * 7919) % 10007));
   const people = [ME, { displayName: '王小明', uniqueName: 'CORP\\ming' }, null];
+  const creators = [ME, PEOPLE[1], PEOPLE[2], PEOPLE[3]];
+  const tagSets = ['UI; 緊急', 'API', '', '緊急'];
   items.forEach((it, i) => {
     it.changed = new Date(Date.UTC(2026, 10, 20) - i * 60000).toISOString();
     // 建立時間與更新時間順序不同；優先權有重複值與空值，用來驗證排序穩定
     it.created = new Date(Date.UTC(2026, 0, 1) + ((it.id * 37) % 500) * 3600000).toISOString();
     it.priority = it.id % 5 === 0 ? null : (it.id % 4) + 1;
     it.assignedTo = people[it.id % 3];
+    it.createdBy = creators[it.id % 4];
+    it.iteration = `${it.project}\\Release 1\\Sprint ${(it.id % 3) + 1}`;
+    it.area = it.id % 2 ? `${it.project}\\前端` : `${it.project}\\後端`;
+    it.tags = tagSets[it.id % 4];
   });
   return items;
 }
@@ -39,10 +45,19 @@ export function makeItems({ perProject = { ProjA: 200, ProjB: 120, ProjC: 30 } }
 // 條件：[Field] = 'v' | <> 'v' | IN (...) | NOT IN (...) | CONTAINS 'v' | = @Me，可用 AND / OR / 括號組合
 // ORDER BY [Field] ASC|DESC, ...
 export const ME = { displayName: '測試使用者', uniqueName: 'CORP\\me' };
+// 模擬的 TFS 人員目錄（含同名不同帳號的人），只供人員搜尋端點使用
+export const PEOPLE = [
+  { ...ME, mail: 'me@corp.example', id: 'guid-me' },
+  { displayName: '王小明', uniqueName: 'CORP\\ming', mail: 'ming@corp.example', id: 'guid-ming' },
+  { displayName: '王小明', uniqueName: 'CORP\\ming2', mail: 'ming.wang@corp.example', id: 'guid-ming2' },
+  { displayName: '陳美華', uniqueName: 'CORP\\mei', mail: 'mei.chen@corp.example', id: 'guid-mei' },
+  { displayName: 'Lin Ya-Ting', uniqueName: 'CORP\\yating', mail: 'yating@corp.example', id: 'guid-yating' }
+];
+export const MOCK_TODAY = '2026-11-20';
 
 function tokenize(s) {
   const out = [];
-  const re = /\s*(\[[^\]]+\]|'(?:[^']|'')*'|@Me|\(|\)|,|<>|=|NOT\s+IN\b|IN\b|CONTAINS\b|AND\b|OR\b)/giy;
+  const re = /\s*(\[[^\]]+\]|'(?:[^']|'')*'|@Me\b|@Today\b|\d+|\(|\)|,|<>|>=|<=|<|>|=|-|NOT\s+IN\b|IN\b|UNDER\b|CONTAINS\b|AND\b|OR\b)/giy;
   let m;
   let last = 0;
   while ((m = re.exec(s))) {
@@ -64,18 +79,34 @@ function fieldValue(item, field) {
     case 'System.CreatedDate': return item.created || item.changed;
     case 'Microsoft.VSTS.Common.Priority': return item.priority ?? null;
     case 'System.AssignedTo': return item.assignedTo || null;
+    case 'System.CreatedBy': return item.createdBy || null;
+    case 'System.IterationPath': return item.iteration || item.project;
+    case 'System.AreaPath': return item.area || item.project;
+    case 'System.Tags': return item.tags || '';
     default: throw new Error(`mock 不支援欄位 ${field}`);
   }
 }
 
-const unq = (t) => t.slice(1, -1).replace(/''/g, "'");
+const unq = (t) => (t.startsWith("'") ? t.slice(1, -1).replace(/''/g, "'") : t);
 const matchesIdentity = (who, v) => !!who && (v === who.displayName || v === who.uniqueName || v === `${who.displayName} <${who.uniqueName}>`);
+const IDENTITY_FIELDS = new Set(['System.AssignedTo', 'System.CreatedBy']);
+const dayMs = 86400000;
 
-function parseExpr(tokens) {
+function parseExpr(tokens, today) {
   let i = 0;
   const peek = () => tokens[i];
   const next = () => tokens[i++];
   const up = (t) => String(t || '').toUpperCase().replace(/\s+/g, ' ');
+  // 日期值：'YYYY-MM-DD' 或 @Today [- N]
+  function dateValue() {
+    const t = next();
+    if (t === '@Today') {
+      let ms = Date.parse(`${today}T00:00:00Z`);
+      if (peek() === '-') { next(); ms -= Number(next()) * dayMs; }
+      return ms;
+    }
+    return Date.parse(`${unq(t)}T00:00:00Z`);
+  }
   function primary() {
     if (peek() === '(') {
       next();
@@ -90,10 +121,18 @@ function parseExpr(tokens) {
       const vals = [];
       while (peek() !== ')') { const t = next(); if (t !== ',') vals.push(unq(t)); }
       next();
+      if (IDENTITY_FIELDS.has(field)) return (it) => vals.some((v) => matchesIdentity(fieldValue(it, field), v)) === (op === 'IN');
       return (it) => vals.includes(String(fieldValue(it, field))) === (op === 'IN');
     }
+    if (op === '>=' || op === '<' || op === '>' || op === '<=') {
+      const v = dateValue();
+      return (it) => {
+        const x = Date.parse(fieldValue(it, field));
+        return op === '>=' ? x >= v : op === '<' ? x < v : op === '>' ? x > v : x <= v;
+      };
+    }
     const raw = next();
-    if (field === 'System.AssignedTo') {
+    if (IDENTITY_FIELDS.has(field)) {
       const who = (it) => fieldValue(it, field);
       if (raw === '@Me') return (it) => matchesIdentity(who(it), ME.uniqueName);
       const v = unq(raw);
@@ -101,6 +140,13 @@ function parseExpr(tokens) {
       return (it) => matchesIdentity(who(it), v) === (op === '=');
     }
     const v = unq(raw);
+    if (op === 'UNDER') {
+      const k = v.toLowerCase();
+      return (it) => { const x = String(fieldValue(it, field)).toLowerCase(); return x === k || x.startsWith(`${k}\\`); };
+    }
+    if (op === 'CONTAINS' && field === 'System.Tags') {
+      return (it) => String(fieldValue(it, field)).split(';').map((t) => t.trim().toLowerCase()).includes(v.toLowerCase());
+    }
     if (op === '=') return (it) => String(fieldValue(it, field)) === v;
     if (op === '<>') return (it) => String(fieldValue(it, field)) !== v;
     if (op === 'CONTAINS') return (it) => String(fieldValue(it, field)).includes(v);
@@ -121,10 +167,10 @@ function parseExpr(tokens) {
   return e;
 }
 
-export function applyQuery(items, query) {
+export function applyQuery(items, query, { today = MOCK_TODAY } = {}) {
   const m = /^SELECT \[System\.Id\] FROM WorkItems\s*(?:WHERE (.*?))?\s*ORDER BY (.*)$/s.exec(query);
   if (!m) throw new Error(`mock WIQL 格式不符：${query}`);
-  const pred = m[1] ? parseExpr(tokenize(m[1])) : () => true;
+  const pred = m[1] ? parseExpr(tokenize(m[1]), today) : () => true;
   const order = m[2].split(',').map((p) => {
     const mm = /\[([^\]]+)\]\s*(ASC|DESC)?/i.exec(p.trim());
     return { field: mm[1], dir: /DESC/i.test(mm[2] || '') ? -1 : 1 };
@@ -162,11 +208,51 @@ function itemFields(it) {
     'System.ChangedDate': it.changed,
     'System.CreatedDate': it.created || it.changed,
     ...(it.priority !== undefined && it.priority !== null ? { 'Microsoft.VSTS.Common.Priority': it.priority } : {}),
-    ...(it.assignedTo ? { 'System.AssignedTo': it.assignedTo } : {})
+    ...(it.assignedTo ? { 'System.AssignedTo': it.assignedTo } : {}),
+    ...(it.createdBy ? { 'System.CreatedBy': it.createdBy } : {}),
+    'System.IterationPath': it.iteration || it.project,
+    'System.AreaPath': it.area || it.project,
+    ...(it.tags ? { 'System.Tags': it.tags } : {})
   };
 }
 
-export async function startMockTfs({ items = makeItems(), onRequest, stateMeta = {}, delay = null, types = null, descriptions = {} } = {}) {
+// 依路徑清單組出 classificationnodes 的樹（根節點名稱 = 專案名稱）
+function pathTree(project, paths) {
+  const root = { id: 1, name: project, children: [] };
+  for (const p of [...paths].sort()) {
+    const parts = p.split('\\').slice(1);
+    let node = root;
+    for (const part of parts) {
+      let c = node.children.find((x) => x.name === part);
+      if (!c) { c = { id: Math.floor(Math.random() * 1e6), name: part, children: [] }; node.children.push(c); }
+      node = c;
+    }
+  }
+  const strip = (n) => (n.children.length ? { ...n, hasChildren: true, children: n.children.map(strip) } : { id: n.id, name: n.name, hasChildren: false });
+  return strip(root);
+}
+
+export const DEFAULT_TYPES = [
+  { name: 'Task', color: 'F2CB1D' },
+  { name: 'Bug', color: 'CC293D' },
+  { name: '需求', color: '009CCC' },
+  { name: 'Test Case', color: '004B50' },
+  { name: 'Shared Steps', color: '004B50' }
+];
+
+/**
+ * 選項：
+ * - types：全部專案共用的工項類型（名稱陣列或 { name, color }）；projectTypes：{ 專案: 類型 } 個別指定
+ * - hiddenTypes：Microsoft.HiddenCategory 的類型（預設 Shared Steps）；categories:false 模擬類別端點失敗
+ * - stateMeta：{ 專案 或 專案|類型: 狀態 } 個別指定狀態分類
+ * - identityPicker:false 模擬沒有 Identity Picker 端點；identities:false 模擬身分端點失敗，'empty' 模擬 General 搜尋找不到
+ * - tagsApi：'wit'（預設）| 'tagging'（舊版）| 'none'
+ * - meAccountNoDomain：connectionData 的 Account 不含網域（內部部署 TFS 實測如此）
+ */
+export async function startMockTfs({
+  items = makeItems(), onRequest, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
+  hiddenTypes = ['Shared Steps'], categories = true, identityPicker = true, identities = true, tagsApi = 'wit', today = MOCK_TODAY, meAccountNoDomain = false
+} = {}) {
   const log = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -192,16 +278,92 @@ export async function startMockTfs({ items = makeItems(), onRequest, stateMeta =
     const st = /^\/([^/]+)\/_apis\/wit\/workitemtypes\/([^/]+)\/states$/.exec(p);
     if (st) {
       const proj = decodeURIComponent(st[1]);
-      return json(200, { value: stateMeta[proj] || STATE_META });
+      const type = decodeURIComponent(st[2]);
+      return json(200, { value: stateMeta[`${proj}|${type}`] || stateMeta[proj] || STATE_META });
     }
     const wt = /^\/([^/]+)\/_apis\/wit\/workitemtypes$/.exec(p);
     if (wt) {
-      const names = types || ['Task', 'Bug', '需求', 'Test Case'];
-      return json(200, { value: names.map((name) => ({ name })) });
+      const proj = decodeURIComponent(wt[1]);
+      const list = (projectTypes[proj] || types || DEFAULT_TYPES).map((t) => (typeof t === 'string' ? { name: t } : t));
+      return json(200, { value: list.map((t) => ({ name: t.name, color: t.color, isDisabled: false })) });
+    }
+    const wc = /^\/([^/]+)\/_apis\/wit\/workitemtypecategories$/.exec(p);
+    if (wc) {
+      if (!categories) return json(404, { message: 'mock：沒有類別端點' });
+      return json(200, { value: [
+        { name: 'Hidden Types Category', referenceName: 'Microsoft.HiddenCategory', workItemTypes: hiddenTypes.map((name) => ({ name })) },
+        { name: 'Bug Category', referenceName: 'Microsoft.BugCategory', workItemTypes: [{ name: 'Bug' }] }
+      ] });
+    }
+    const cn = /^\/([^/]+)\/_apis\/wit\/classificationnodes\/(Iterations|Areas)$/.exec(p);
+    if (cn) {
+      const proj = decodeURIComponent(cn[1]);
+      const mine = items.filter((i) => i.project === proj);
+      if (!mine.length) return json(404, { message: 'TF200016: 專案不存在' });
+      const key = cn[2] === 'Iterations' ? 'iteration' : 'area';
+      return json(200, pathTree(proj, new Set(mine.map((i) => i[key] || proj))));
+    }
+    const tg = /^\/([^/]+)\/_apis\/wit\/tags$/.exec(p);
+    if (tg) {
+      if (tagsApi !== 'wit') return json(404, { message: 'mock：此版本沒有 wit/tags' });
+      const proj = decodeURIComponent(tg[1]);
+      const set = new Set(items.filter((i) => i.project === proj).flatMap((i) => String(i.tags || '').split(';').map((t) => t.trim()).filter(Boolean)));
+      return json(200, { value: [...set].map((name, n) => ({ id: `t${n}`, name })) });
+    }
+    const tgs = /^\/_apis\/tagging\/scopes\/([^/]+)\/tags$/.exec(p);
+    if (tgs) {
+      if (tagsApi !== 'tagging') return json(404, { message: 'mock：沒有 tagging 端點' });
+      const proj = decodeURIComponent(tgs[1]).replace(/^id-/, '');
+      const set = new Set(items.filter((i) => i.project === proj).flatMap((i) => String(i.tags || '').split(';').map((t) => t.trim()).filter(Boolean)));
+      return json(200, { value: [...set].map((name, n) => ({ id: `t${n}`, name, active: true })) });
+    }
+    const match = (person, q) => {
+      const k = q.toLowerCase();
+      const acc = person.uniqueName.split('\\')[1];
+      return [person.displayName, acc, person.mail].some((v) => String(v || '').toLowerCase().startsWith(k)) || person.displayName.toLowerCase().includes(k);
+    };
+    if (p === '/_apis/IdentityPicker/Identities' && req.method === 'POST') {
+      if (!identityPicker) return json(404, { message: 'mock：沒有 IdentityPicker' });
+      const { query: text } = JSON.parse(body || '{}');
+      const found = PEOPLE.filter((x) => match(x, String(text || '')));
+      return json(200, { results: [{ queryToken: text, identities: found.map((x) => ({
+        entityId: `vss.ad.${x.id}`, entityType: 'User', originDirectory: 'ad', originId: x.id, localId: x.id,
+        // 真實環境的 scopeName 可能是 DNS 網域（與 WIQL 用的 NetBIOS 網域不同），Worker 要以身分 id 確認帳號
+        displayName: x.displayName, scopeName: 'corp.example', samAccountName: x.uniqueName.split('\\')[1], mail: x.mail, active: true
+      })) }] });
+    }
+    if (p === '/_apis/identities' && url.searchParams.get('identityIds')) {
+      if (!identities) return json(500, { message: 'mock：身分端點失敗' });
+      const want = url.searchParams.get('identityIds').split(',');
+      return json(200, { count: want.length, value: PEOPLE.filter((x) => want.includes(x.id)).map((x) => ({
+        id: x.id, providerDisplayName: x.displayName, isContainer: false, isActive: true,
+        properties: { Account: { $value: x.uniqueName.split('\\')[1] }, Domain: { $value: x.uniqueName.split('\\')[0] }, Mail: { $value: x.mail } }
+      })) });
+    }
+    if (p === '/_apis/identities' && url.searchParams.get('searchFilter') === 'General') {
+      if (identities === 'empty') return json(200, { count: 0, value: [] });
+      if (!identities) return json(500, { message: 'mock：身分端點失敗' });
+      const text = String(url.searchParams.get('filterValue') || '');
+      const found = PEOPLE.filter((x) => match(x, text));
+      return json(200, { count: found.length, value: [
+        ...found.map((x) => ({
+          id: x.id, providerDisplayName: x.displayName, isContainer: false, isActive: true,
+          properties: { Account: { $value: x.uniqueName.split('\\')[1] }, Domain: { $value: x.uniqueName.split('\\')[0] }, Mail: { $value: x.mail } }
+        })),
+        { id: 'grp', providerDisplayName: `[Proj]\\${text} 群組`, isContainer: true, properties: {} }
+      ] });
+    }
+    if (p === '/_apis/connectionData') {
+      return json(200, { authenticatedUser: { id: 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
     }
     if (/\/_apis\/wit\/wiql$/.test(p) && req.method === 'POST') {
       const { query } = JSON.parse(body);
-      let rows = applyQuery(items, query);
+      let rows;
+      try {
+        rows = applyQuery(items, query, { today });
+      } catch (e) {
+        return json(400, { message: `TF51006: WIQL 語法錯誤（mock）：${e.message}` });
+      }
       const top = Number(url.searchParams.get('$top'));
       // 真實伺服器：超過 20000 筆的查詢會失敗；有 $top 就截斷
       if (!top && rows.length > 20000) return json(400, { message: 'VS402337: 查詢超過 20000 筆上限' });

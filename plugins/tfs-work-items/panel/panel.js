@@ -10,9 +10,10 @@
   let orcaCtx = null;             // 目前 Orca 專案與關聯（orca.links.current）
   let orcaSupported = false;      // Host 是否支援 Orca 專案關聯
   let orcaNote = '';              // 自動關聯的提示（例如目前 Orca 專案尚未關聯）
-  let filterOptions = { types: ['Task', 'Bug'], states: [], key: '' };
+  let filterOptions = { types: [], states: [], projectCount: 0, partial: false, key: '' }; // types: [{ name, color, projects }]
+  let meInfo = null;              // 目前登入者（tfs.getMe，只用於顯示）
   let filterOptionsSeq = 0;
-  const knownPeople = new Map();  // uniqueName -> 顯示名稱（取自已載入的工項）
+  const knownPeople = new Map();  // 帳號（小寫）-> { name, account }（取自已載入工項的指派對象與建立者）
   let listMeta = { total: 0, loaded: 0, truncated: false }; // 伺服器回報的符合總數與載入數
   let queryTimer = null;
   let searchText = '';
@@ -74,6 +75,17 @@
   const pkType = $('pk-type');
   const pkState = $('pk-state');
   const pkAssignee = $('pk-assignee');
+  const pkCreator = $('pk-creator');
+  const pkPriority = $('pk-priority');
+  const pkIteration = $('pk-iteration');
+  const pkArea = $('pk-area');
+  const pkTags = $('pk-tags');
+  const pkCreated = $('pk-created');
+  const pkChanged = $('pk-changed');
+  const btnAdv = $('btn-adv');
+  const advCount = $('adv-count');
+  const advSummary = $('adv-summary');
+  const advGrid = $('adv-grid');
   const exactNote = $('exact-note');
   const btnSort = $('btn-sort');
   const sortLabel = $('sort-label');
@@ -346,10 +358,25 @@
     });
   }
 
+  // 工項類型的圖示與顏色：常見類型（含中文名稱）有固定圖示；自訂類型用 TFS 回傳的類型顏色
+  const TYPE_KINDS = [
+    [/^(bug|錯誤|缺陷|臭蟲)$/i, 'bug', 'bug'],
+    [/^(task|工作|任務)$/i, 'task', 'task'],
+    [/^(epic|史詩)$/i, 'epic', 'epic'],
+    [/^(feature|功能)$/i, 'feature', 'feature'],
+    [/^(user story|product backlog item|requirement|backlog item|需求|使用者故事|產品待辦項目)$/i, 'story', 'story'],
+    [/^(issue|impediment|問題|障礙|議題)$/i, 'issue', 'issue'],
+    [/^(test case|測試案例)$/i, 'test', 'testcase']
+  ];
   function typeInfo(type) {
-    if (type === 'Bug') return { icon: 'bug', cls: 'is-bug' };
-    if (type === 'Task') return { icon: 'task', cls: 'is-task' };
-    return { icon: 'item', cls: 'is-other' };
+    const name = String(type || '').trim();
+    for (const [re, kind, ic] of TYPE_KINDS) if (re.test(name)) return { icon: ic, cls: `is-${kind}`, kind, color: '' };
+    const meta = filterOptions.types.find((t) => t.name === name);
+    return { icon: 'item', cls: 'is-custom', kind: 'custom', color: (meta && meta.color) || '' };
+  }
+
+  function applyTypeColor(node, t) {
+    if (t.color) node.style.setProperty('--type-c', t.color);
   }
 
   function makeStatePill(state) {
@@ -756,12 +783,14 @@
           text = searchEl.value;
           active = 0;
           render();
+          if (cfg && cfg.onSearch) cfg.onSearch(text.trim());
         });
         searchEl.addEventListener('input', (e) => {
           if (composing || e.isComposing) return; // 中文組字完成後才篩選
           text = searchEl.value;
           active = 0;
           render();
+          if (cfg && cfg.onSearch) cfg.onSearch(text.trim());
         });
         wrap.appendChild(searchEl);
         pkPop.appendChild(wrap);
@@ -794,6 +823,12 @@
       listEl.setAttribute('role', 'listbox');
       if (cfg.multi) listEl.setAttribute('aria-multiselectable', 'true');
       pkPop.appendChild(listEl);
+      if (cfg.extra) {
+        // 自訂內容（例如日期輸入、標籤比對方式）；只建立一次，避免輸入中被重繪
+        const box = el('div', 'pk-extra');
+        cfg.extra(box);
+        pkPop.appendChild(box);
+      }
       if (cfg.footer || (!cfg.multi && (cfg.actions || []).length)) {
         const foot = el('div', 'pk-foot');
         foot.appendChild(el('span', '', cfg.footer || ''));
@@ -844,6 +879,7 @@
       row.appendChild(el('span', 'pk-mark'));
       if (it.color) row.appendChild(el('span', `pk-dot ${it.color}`));
       if (it.icon) row.appendChild(icon(it.icon, it.iconCls || ''));
+      if (it.iconColor) row.style.setProperty('--type-c', it.iconColor);
       const textEl = el('span', 'pk-text');
       const main = el('span', 'pk-main');
       highlightInto(main, it.label, q);
@@ -902,6 +938,7 @@
       if (!cfg || !it || it.disabled) return;
       const res = cfg.onPick(it);
       if (!cfg) return;
+      if (res === 'keep') { render(); position(); return; }
       if (!cfg.multi || res === 'close') close({ refocus: true });
       else { render(); position(); }
     }
@@ -957,6 +994,8 @@
 
     pkPop.tabIndex = -1;
     pkPop.addEventListener('keydown', (e) => {
+      // 自訂內容中的輸入框（日期等）自己處理方向鍵與 Enter
+      if (e.target.closest && e.target.closest('.pk-extra') && e.key !== 'Escape') return;
       if (handleKey(e)) e.stopPropagation();
     });
     document.addEventListener('pointerdown', (e) => {
@@ -974,7 +1013,8 @@
       close,
       isOpen,
       handleKey,
-      refresh() { if (cfg) { render(); position(); } }
+      refresh() { if (cfg) { render(); position(); } },
+      text: () => text.trim()
     };
   })();
 
@@ -984,7 +1024,7 @@
   const SORT_FIELDS = UI.SORT_FIELDS;
   const sortInfo = (field) => SORT_FIELDS.find((f) => f.value === field) || SORT_FIELDS[0];
   const STATE_MODE_LABEL = { open: '未結案', closed: '已結案', all: '全部狀態' };
-  const ASSIGNEE_LABEL = { mine: '指派給我', all: '全部人員', unassigned: '未指派' };
+  const PRIORITY_LABEL = { 1: '1（最高）', 2: '2', 3: '3', 4: '4（最低）' };
 
   function knownFavorites() {
     if (!projects.length) return prefs.favorites.slice();
@@ -1039,11 +1079,11 @@
   }
 
   function typeSummary() {
-    return UI.summarizeSelection(query.types, { total: filterOptions.types.length, emptyText: 'Task、Bug', allText: '全部類型（{n}）' });
+    return UI.summarizeSelection(query.types, { total: filterOptions.types.length, emptyText: '全部類型', allText: '全部類型（已選 {n} 種）' });
   }
 
   function stateChoices() {
-    const list = filterOptions.states.map((s) => ({ name: s.name, closed: Boolean(s.closed) }));
+    const list = filterOptions.states.map((s) => ({ name: s.name, closed: Boolean(s.closed), types: s.types || [] }));
     const add = (name) => { if (name && !list.some((s) => s.name === name)) list.push({ name, closed: false, unknown: true }); };
     for (const it of allItems) add(it.state);
     for (const s of query.states) add(s);
@@ -1058,10 +1098,74 @@
     return { text: s.text, state: 'set' };
   }
 
-  function assigneeText() {
-    if (query.assignee === 'person' && query.person) return query.person.name || query.person.id;
-    return ASSIGNEE_LABEL[query.assignee] || '指派給我';
+  function assigneeSummary() {
+    const s = UI.summarizePeople(query.assignees, { meText: '指派給我' });
+    if (s.state !== 'none' && query.assignees.me && s.count === 1) return { ...s, text: '指派給我' };
+    return s;
   }
+
+  function creatorSummary() {
+    return UI.summarizePeople(query.creators, { meText: '我建立的', allText: '全部建立者' });
+  }
+
+  const peopleTitle = (sel, label) => {
+    const names = [];
+    if (sel.me) names.push(`目前登入者${meInfo && meInfo.name ? `（${meInfo.name}）` : ''}`);
+    if (sel.none) names.push('未指派');
+    for (const p of sel.people) names.push(p.account ? `${p.name}（${p.account}）` : p.name);
+    return `${label}：${names.length ? `\n${names.join('\n')}` : '不限'}`;
+  };
+
+  function priorityText() {
+    return query.priorities.length ? `優先權 ${query.priorities.join('、')}` : '全部優先權';
+  }
+
+  const lastSeg = (path) => String(path || '').split('\\').filter(Boolean).pop() || path;
+  function pathsText(list, allText) {
+    if (!list.length) return allText;
+    if (list.length === 1) return lastSeg(list[0]);
+    return `${lastSeg(list[0])} 等 ${list.length} 個`;
+  }
+
+  function tagsText() {
+    if (!query.tags.length) return '全部標籤';
+    const s = UI.summarizeSelection(query.tags, { maxNames: 2 });
+    return query.tags.length > 1 ? `${s.text}（${query.tagMode === 'all' ? '全部符合' : '任一'}）` : s.text;
+  }
+
+  const dateText = (r, label) => (r ? `${label}：${UI.dateRangeText(r)}` : `${label}不限`);
+
+  // 進階條件摘要（收合時也看得到生效的條件數）
+  function advancedParts() {
+    const parts = [];
+    if (UI.advancedActive(query).includes('creator')) parts.push(`建立者：${creatorSummary().text}`);
+    if (query.priorities.length) parts.push(priorityText());
+    if (query.iterations.length) parts.push(`Iteration：${pathsText(query.iterations, '')}`);
+    if (query.areas.length) parts.push(`Area：${pathsText(query.areas, '')}`);
+    if (query.tags.length) parts.push(`標籤：${tagsText()}`);
+    if (query.created) parts.push(dateText(query.created, '建立'));
+    if (query.changed) parts.push(dateText(query.changed, '更新'));
+    return parts;
+  }
+
+  function updateAdvanced() {
+    const parts = advancedParts();
+    const open = Boolean(prefs.advOpen);
+    advGrid.classList.toggle('hidden', !open);
+    btnAdv.setAttribute('aria-expanded', String(open));
+    btnAdv.classList.toggle('is-set', parts.length > 0);
+    advCount.classList.toggle('hidden', !parts.length);
+    advCount.textContent = parts.length ? String(parts.length) : '';
+    advCount.title = parts.length ? `${parts.length} 項進階條件生效中` : '';
+    advSummary.textContent = !open && parts.length ? parts.join('；') : '';
+    const state = open ? '點擊收合' : '點擊展開';
+    btnAdv.title = parts.length
+      ? `進階篩選：${parts.length} 項條件生效中（${state}）\n${parts.join('\n')}`
+      : `進階篩選：建立者、優先權、Iteration、Area、標籤、建立與更新時間（${state}）`;
+    btnAdv.setAttribute('aria-label', parts.length ? `進階篩選，${parts.length} 項條件生效中` : '進階篩選');
+    advSummary.title = parts.join('\n');
+  }
+
 
   function setPickerButton(btn, textValue, isSet, title) {
     btn.querySelector('.pk-label').textContent = textValue;
@@ -1077,7 +1181,19 @@
     setPickerButton(pkType, t.text, t.state !== 'none', `工項類型：${t.text}${t.state === 'none' ? '（預設）' : ''}（可複選）`);
     const st = stateSummary();
     setPickerButton(pkState, st.text, st.state !== 'none', `工項狀態：${st.text}（未結案／已結案依各 Process 的狀態分類判斷，可再複選特定狀態）`);
-    setPickerButton(pkAssignee, assigneeText(), query.assignee !== 'mine', `指派對象：${assigneeText()}`);
+    const as = assigneeSummary();
+    const asDefault = query.assignees.me && !query.assignees.none && !query.assignees.people.length;
+    setPickerButton(pkAssignee, as.text, !asDefault, `${peopleTitle(query.assignees, '指派對象')}\n（可複選；可依姓名、帳號或 Email 搜尋人員）`);
+    const cs = creatorSummary();
+    setPickerButton(pkCreator, cs.text, cs.state !== 'none', `${peopleTitle(query.creators, '建立者')}\n（可複選；可依姓名、帳號或 Email 搜尋人員）`);
+    setPickerButton(pkPriority, priorityText(), query.priorities.length > 0, `優先權：${query.priorities.join('、') || '不限'}（可複選）`);
+    setPickerButton(pkIteration, pathsText(query.iterations, '全部 Iteration'), query.iterations.length > 0, `Iteration Path（含子路徑）：${query.iterations.length ? `\n${query.iterations.join('\n')}` : '不限'}`);
+    setPickerButton(pkArea, pathsText(query.areas, '全部 Area'), query.areas.length > 0, `Area Path（含子路徑）：${query.areas.length ? `\n${query.areas.join('\n')}` : '不限'}`);
+    setPickerButton(pkTags, tagsText(), query.tags.length > 0, `標籤：${query.tags.length ? `${query.tags.join('、')}（${query.tagMode === 'all' ? '全部符合' : '符合任一'}）` : '不限'}`);
+    setPickerButton(pkCreated, dateText(query.created, '建立時間'), Boolean(query.created), `建立時間：${UI.dateRangeText(query.created)}`);
+    setPickerButton(pkChanged, dateText(query.changed, '更新時間'), Boolean(query.changed), `最後更新時間：${UI.dateRangeText(query.changed)}`);
+    updateAdvanced();
+
     const info = sortInfo(query.sort.field);
     sortLabel.textContent = info.label;
     btnSort.title = `排序方式：${info.label}（${query.sort.dir === 'asc' ? '升冪' : '降冪'}）；由 TFS 依全部符合的工項排序`;
@@ -1093,8 +1209,10 @@
     return { ...UI.normalizeQuery({ range: r.range, projects: r.projects }), sort: { ...query.sort } };
   }
 
+  // 與預設條件不同的篩選；進階篩選依生效的條件逐項計算
   function currentFilterDiff() {
-    return UI.changedFilters({ ...query, search: searchText }, { ...defaultQuery(), search: '' });
+    const diff = UI.changedFilters({ ...query, search: searchText }, { ...defaultQuery(), search: '' }).filter((d) => d !== 'advanced');
+    return diff.concat(UI.advancedActive(query).map((a) => `advanced:${a}`));
   }
 
   function updateFilterIndicators() {
@@ -1107,11 +1225,12 @@
       : '清除搜尋與篩選';
     const exactId = UI.parseExactId(searchText);
     filterGrid.classList.toggle('is-bypassed', Boolean(exactId));
+    advGrid.classList.toggle('is-bypassed', Boolean(exactId));
     exactNote.classList.toggle('hidden', !exactId);
     if (exactId) {
       exactNote.textContent = '';
       exactNote.appendChild(icon('info'));
-      exactNote.appendChild(el('span', '', `精確查詢 #${exactId}：暫時不套用專案、類型、狀態與指派篩選（仍依你的 TFS 權限）。原本的篩選條件保留，清除搜尋即恢復。`));
+      exactNote.appendChild(el('span', '', `精確查詢 #${exactId}：暫時不套用專案、類型、狀態、指派與進階篩選（仍依你的 TFS 權限）。原本的篩選條件保留，清除搜尋即恢復。`));
     }
   }
 
@@ -1285,26 +1404,40 @@
       multi: true,
       searchable: filterOptions.types.length > 8,
       placeholder: '搜尋類型',
-      footer: '未勾選時查詢 Task 與 Bug',
-      sections: (q) => [{
-        items: filterOptions.types
-          .filter((t) => !q || t.toLowerCase().includes(q.toLowerCase()))
-          .map((t) => {
-            const ti = typeInfo(t);
-            return { kind: 'check', value: t, label: t, icon: ti.icon, iconCls: ti.cls === 'is-task' ? 't-task' : ti.cls === 'is-bug' ? 't-bug' : '', checked: query.types.includes(t) };
-          })
-      }],
+      minWidth: 240,
+      footer: filterOptions.partial
+        ? `類型取自 ${filterOptions.typeProjects || 0}/${filterOptions.projectCount} 個專案；未勾選＝全部類型（不含測試計畫等隱藏類型）`
+        : '依查詢的專案向 TFS 取得；未勾選＝全部類型（不含測試計畫等隱藏類型）',
+      sections: (q) => {
+        const k = q.toLowerCase();
+        const list = filterOptions.types.slice();
+        for (const n of query.types) if (!list.some((t) => t.name === n)) list.push({ name: n, color: '', projects: 0 });
+        const multi = filterOptions.projectCount > 1;
+        return [{
+          items: list
+            .filter((t) => !k || t.name.toLowerCase().includes(k))
+            .map((t) => {
+              const ti = typeInfo(t.name);
+              return {
+                kind: 'check', value: t.name, label: t.name, icon: ti.icon, iconCls: `t-${ti.kind}`, iconColor: ti.color,
+                sub: !t.projects ? '目前查詢的專案沒有此類型' : multi ? `${t.projects} 個專案` : '',
+                checked: query.types.includes(t.name)
+              };
+            }),
+          note: filterOptions.key ? '沒有可選的類型' : '正在向 TFS 取得工項類型…'
+        }];
+      },
       onPick: (it) => {
         query.types = query.types.includes(it.value) ? query.types.filter((t) => t !== it.value) : [...query.types, it.value];
         queryChanged();
       },
       count: () => {
         const s = typeSummary();
-        return { text: s.state === 'none' ? '未限制：Task、Bug（預設）' : s.state === 'all' ? `全部 ${filterOptions.types.length} 種類型` : `已選 ${query.types.length} 種`, set: s.state !== 'none' };
+        return { text: s.state === 'none' ? '未限制：全部類型' : `已選 ${query.types.length} 種`, set: s.state !== 'none' };
       },
       actions: [
-        { label: '全選', title: '勾選所有類型', run: () => { query.types = filterOptions.types.slice(); queryChanged(); } },
-        { label: '清除', title: '取消勾選，恢復 Task 與 Bug', disabled: () => !query.types.length, run: () => { query.types = []; queryChanged(); } }
+        { label: '全選', title: '勾選所有類型', disabled: () => !filterOptions.types.length, run: () => { query.types = filterOptions.types.map((t) => t.name); queryChanged(); } },
+        { label: '清除', title: '取消勾選，查詢全部類型', disabled: () => !query.types.length, run: () => { query.types = []; queryChanged(); } }
       ]
     });
   }
@@ -1335,7 +1468,7 @@
               value: `s:${s.name}`,
               name: s.name,
               label: s.name,
-              sub: s.closed ? '已結案' : '',
+              sub: [s.closed ? '已結案' : '', s.types && s.types.length ? (s.types.length <= 3 ? s.types.join('、') : `${s.types.length} 種類型`) : ''].filter(Boolean).join(' · '),
               checked: query.states.includes(s.name)
             })),
             note: '查詢後會列出可選的狀態'
@@ -1362,48 +1495,390 @@
     });
   }
 
-  function openAssigneePicker() {
+  // ---- 人員（指派對象、建立者）：多選，輸入姓名／帳號／Email 直接搜尋 TFS ----
+  const peopleSearch = { text: '', results: [], loading: false, error: '', source: '', seq: 0, timer: null };
+
+  function resetPeopleSearch() {
+    clearTimeout(peopleSearch.timer);
+    peopleSearch.seq++;
+    Object.assign(peopleSearch, { text: '', results: [], loading: false, error: '', source: '' });
+  }
+
+  // 搜尋字變更：250ms 後才查詢；只採用最後一次的結果
+  function runPeopleSearch(q) {
+    if (q === peopleSearch.text) return;
+    clearTimeout(peopleSearch.timer);
+    const seq = ++peopleSearch.seq;
+    peopleSearch.text = q;
+    peopleSearch.results = [];
+    peopleSearch.error = '';
+    peopleSearch.loading = q.length >= 2;
+    Picker.refresh();
+    if (q.length < 2) return;
+    peopleSearch.timer = setTimeout(() => {
+      callWorker('tfs.searchPeople', { text: q })
+        .then((res) => {
+          if (seq !== peopleSearch.seq) return;
+          peopleSearch.results = Array.isArray(res?.people) ? res.people.map(UI.normalizePerson).filter(Boolean) : [];
+          peopleSearch.source = res?.source || '';
+        })
+        .catch((err) => {
+          if (seq !== peopleSearch.seq) return;
+          peopleSearch.error = err.message || String(err);
+        })
+        .finally(() => {
+          if (seq !== peopleSearch.seq) return;
+          peopleSearch.loading = false;
+          Picker.refresh();
+        });
+    }, 250);
+  }
+
+  function ensureMe() {
+    if (meInfo) return;
+    meInfo = { name: '', account: '' };
+    callWorker('tfs.getMe', {})
+      .then((res) => { if (res) meInfo = res; Picker.refresh(); })
+      .catch(() => { /* 只影響顯示名稱 */ });
+  }
+
+  function personItem(p, checked) {
+    const sub = [p.account, p.mail && p.mail.toLowerCase() !== String(p.account).toLowerCase() ? p.mail : ''].filter(Boolean).join(' · ');
+    return { kind: 'check', value: `p:${UI.personKey(p)}`, person: p, label: p.name, sub, icon: 'user', checked, title: sub ? `${p.name}（${sub}）` : p.name };
+  }
+
+  const emptyPeople = () => ({ me: false, none: false, people: [] });
+
+  function openPeoplePicker({ anchor, field, title, allowNone, meLabel, allLabel }) {
+    ensureMe();
+    resetPeopleSearch();
+    const sel = () => query[field];
     Picker.open({
-      anchor: pkAssignee,
-      title: '指派對象',
-      multi: false,
-      searchable: knownPeople.size > 6,
-      placeholder: '搜尋人員',
-      minWidth: 230,
+      anchor,
+      title,
+      multi: true,
+      searchable: true,
+      minWidth: 270,
+      maxHeight: 420,
+      placeholder: '搜尋姓名、帳號或 Email',
+      footer: '依姓名、帳號或 Email 搜尋 TFS 人員；同名者以帳號區分',
+      onSearch: runPeopleSearch,
       sections: (q) => {
-        const people = [...knownPeople.entries()]
-          .map(([id, name]) => ({ id, name }))
-          .filter((p) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || p.id.toLowerCase().includes(q.toLowerCase()))
-          .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'))
-          .slice(0, 100);
-        return [
-          !q && {
-            items: ['mine', 'all', 'unassigned'].map((v) => ({ kind: 'radio', value: v, label: ASSIGNEE_LABEL[v], checked: query.assignee === v }))
-          },
-          {
-            title: '指定人員',
-            items: people.map((p) => ({
-              kind: 'radio',
-              value: 'person',
-              person: p,
-              label: p.name,
-              sub: p.id && p.id !== p.name ? p.id : '',
-              icon: 'user',
-              checked: query.assignee === 'person' && query.person && (query.person.id || query.person.name) === (p.id || p.name)
-            })),
-            note: '清單載入後，可從出現過的人員中選擇'
-          }
-        ];
+        const k = q.toLowerCase();
+        const match = (p) => !k || [p.name, p.account, p.mail].some((v) => String(v || '').toLowerCase().includes(k));
+        const s = sel();
+        const keys = new Set(s.people.map(UI.personKey));
+        const secs = [];
+        const quick = [];
+        if (!q) quick.push({ kind: 'radio', value: 'all', label: allLabel, sub: '不限人員', checked: !s.me && !s.none && !s.people.length });
+        const meSub = meInfo && meInfo.name ? `${meInfo.name}${meInfo.account ? `（${meInfo.account}）` : ''}` : '目前的 TFS 登入帳號';
+        if (!k || meLabel.toLowerCase().includes(k) || '目前登入者'.includes(k) || (meInfo && match(meInfo))) {
+          quick.push({ kind: 'check', value: 'me', label: meLabel, sub: meSub, icon: 'user', checked: s.me });
+        }
+        if (allowNone && (!k || '未指派'.includes(k))) quick.push({ kind: 'check', value: 'none', label: '未指派', sub: '沒有指派對象的工項', icon: 'inbox', checked: s.none });
+        if (quick.length) secs.push({ items: quick });
+        const chosen = s.people.filter(match);
+        if (chosen.length) secs.push({ title: `已選取（${s.people.length} 位）`, items: chosen.map((p) => personItem(p, true)) });
+        if (q.length >= 2) {
+          const ready = peopleSearch.text === q && !peopleSearch.loading;
+          const found = ready ? peopleSearch.results.filter((p) => !keys.has(UI.personKey(p))) : [];
+          const note = !ready ? '正在搜尋 TFS 人員…'
+            : peopleSearch.error ? `無法搜尋人員：${peopleSearch.error}`
+              : peopleSearch.results.length ? '符合的人員都已選取' : '找不到符合的人員';
+          secs.push({ title: '搜尋結果（TFS）', items: found, note });
+          if (found.length) secs[secs.length - 1].items = found.map((p) => personItem(p, false));
+        } else if (q) {
+          secs.push({ items: [], note: '再輸入至少 2 個字，即可搜尋 TFS 人員' });
+        }
+        const shown = new Set([...keys, ...(q.length >= 2 ? peopleSearch.results.map(UI.personKey) : [])]);
+        const recent = prefs.recentPeople.filter((p) => match(p) && !shown.has(UI.personKey(p)));
+        recent.forEach((p) => shown.add(UI.personKey(p)));
+        if (recent.length) secs.push({ title: '最近選過', items: recent.map((p) => personItem(p, false)) });
+        if (meInfo && meInfo.account) shown.add(UI.personKey(meInfo)); // 目前登入者已在上方
+        const inList = [...knownPeople.values()].filter((p) => match(p) && !shown.has(UI.personKey(p)))
+          .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
+        if (inList.length) {
+          secs.push({ title: '目前清單中的人員', items: inList.slice(0, 40).map((p) => personItem(p, false)), more: inList.length > 40 ? `還有 ${inList.length - 40} 位，請輸入關鍵字` : '' });
+        }
+        if (!q) secs.push({ items: [], note: '輸入姓名、帳號或 Email 可搜尋其他人員' });
+        return secs;
       },
       onPick: (it) => {
-        if (it.value === 'person') {
-          query.assignee = 'person';
-          query.person = { name: it.person.name, id: it.person.id };
+        const s = { ...sel(), people: sel().people.slice() };
+        if (it.value === 'all') {
+          query[field] = emptyPeople();
+        } else if (it.value === 'me') {
+          query[field] = { ...s, me: !s.me };
+        } else if (it.value === 'none') {
+          query[field] = { ...s, none: !s.none };
         } else {
-          query.assignee = it.value;
-          query.person = null;
+          const k = UI.personKey(it.person);
+          if (s.people.some((p) => UI.personKey(p) === k)) s.people = s.people.filter((p) => UI.personKey(p) !== k);
+          else {
+            s.people.push(it.person);
+            prefs.recentPeople = UI.pushRecentPerson(prefs.recentPeople, it.person);
+          }
+          query[field] = s;
         }
         queryChanged();
+      },
+      count: () => {
+        const s = sel();
+        const n = (s.me ? 1 : 0) + (s.none ? 1 : 0) + s.people.length;
+        return { text: n ? `已選 ${n} 項（其中人員 ${s.people.length} 位）` : `${allLabel}（不限）`, set: n > 0 };
+      },
+      actions: [
+        {
+          label: '清除',
+          title: `取消所有選取，改為${allLabel}`,
+          disabled: () => { const s = sel(); return !s.me && !s.none && !s.people.length; },
+          run: () => { query[field] = emptyPeople(); queryChanged(); }
+        }
+      ]
+    });
+  }
+
+  function openAssigneePicker() {
+    openPeoplePicker({ anchor: pkAssignee, field: 'assignees', title: '指派對象', allowNone: true, meLabel: '指派給我', allLabel: '全部人員' });
+  }
+
+  function openCreatorPicker() {
+    openPeoplePicker({ anchor: pkCreator, field: 'creators', title: '建立者', allowNone: false, meLabel: '我建立的', allLabel: '全部建立者' });
+  }
+
+  // ---- 進階：優先權 ----
+  function openPriorityPicker() {
+    Picker.open({
+      anchor: pkPriority,
+      title: '優先權',
+      multi: true,
+      minWidth: 200,
+      footer: '未勾選＝不限優先權',
+      sections: () => [{
+        items: UI.PRIORITIES.map((n) => ({ kind: 'check', value: n, label: PRIORITY_LABEL[n], icon: 'flag', checked: query.priorities.includes(n) }))
+      }],
+      onPick: (it) => {
+        query.priorities = query.priorities.includes(it.value) ? query.priorities.filter((n) => n !== it.value) : [...query.priorities, it.value];
+        queryChanged();
+      },
+      count: () => ({ text: query.priorities.length ? `已選 ${query.priorities.length} 種` : '不限優先權', set: query.priorities.length > 0 }),
+      actions: [{ label: '清除', title: '不限優先權', disabled: () => !query.priorities.length, run: () => { query.priorities = []; queryChanged(); } }]
+    });
+  }
+
+  // ---- 進階：Iteration／Area 路徑、標籤選項（依查詢的專案向 TFS 讀取，開啟選單時才載入） ----
+  const optionCache = new Map(); // key -> { state: loading|ready|error, data, error }
+
+  function scopeProjects() {
+    const r = resolveRange();
+    return r.blocked ? [] : (r.projects || []);
+  }
+
+  function loadOption(method, input, key) {
+    const hit = optionCache.get(key);
+    if (hit && hit.state !== 'error') return hit;
+    const entry = { state: 'loading', data: null, error: '' };
+    optionCache.set(key, entry);
+    callWorker(method, input)
+      .then((res) => { entry.state = 'ready'; entry.data = res; })
+      .catch((err) => { entry.state = 'error'; entry.error = err.message || String(err); })
+      .finally(() => Picker.refresh());
+    return entry;
+  }
+
+  function fmtShortDate(v) {
+    const d = v ? new Date(v) : null;
+    return d && !Number.isNaN(d.getTime()) ? `${d.getUTCMonth() + 1}/${d.getUTCDate()}` : '';
+  }
+
+  function openPathPicker(kind) {
+    const field = kind === 'areas' ? 'areas' : 'iterations';
+    const anchor = kind === 'areas' ? pkArea : pkIteration;
+    const label = kind === 'areas' ? 'Area' : 'Iteration';
+    const projs = scopeProjects();
+    const entry = loadOption('tfs.listPaths', { kind, projects: projs }, `paths|${kind}|${projs.slice().sort().join('|')}`);
+    const now = Date.now();
+    Picker.open({
+      anchor,
+      title: `${label} Path`,
+      multi: true,
+      searchable: true,
+      minWidth: 280,
+      maxHeight: 420,
+      placeholder: `搜尋 ${label} 路徑`,
+      footer: '勾選的路徑包含其下所有子路徑',
+      sections: (q) => {
+        const k = q.toLowerCase();
+        const secs = [];
+        const selected = query[field];
+        const known = new Set();
+        if (entry.state === 'loading') secs.push({ items: [], note: `正在向 TFS 讀取 ${label} 路徑…` });
+        if (entry.state === 'error') secs.push({ items: [], note: `無法讀取 ${label} 路徑：${entry.error}` });
+        const data = entry.data;
+        let shownRows = 0;
+        for (const proj of (data && data.projects) || []) {
+          proj.paths.forEach((pp) => known.add(pp.path));
+          const rows = proj.paths.filter((pp) => !k || pp.path.toLowerCase().includes(k));
+          if (!rows.length) continue;
+          const room = Math.max(0, 400 - shownRows);
+          const items = rows.slice(0, room).map((pp) => {
+            const rel = pp.depth === 0 ? `整個專案（${pp.name}）` : pp.path.split('\\').slice(1).join(' \\ ');
+            const st = Date.parse(pp.start);
+            const fin = Date.parse(pp.finish);
+            const current = Number.isFinite(st) && Number.isFinite(fin) && st <= now && now <= fin + 86400000;
+            const dates = pp.start && pp.finish ? `${fmtShortDate(pp.start)}–${fmtShortDate(pp.finish)}${current ? ' · 目前' : ''}` : '';
+            return { kind: 'check', value: pp.path, label: rel, sub: dates, title: pp.path, checked: selected.includes(pp.path) };
+          });
+          shownRows += items.length;
+          const p = findProjectByName(proj.project);
+          secs.push({ title: p ? projectDisplayText(p) : proj.project, items, more: rows.length > items.length ? `還有 ${rows.length - items.length} 個，請輸入關鍵字縮小範圍` : '' });
+        }
+        const orphan = selected.filter((x) => !known.has(x) && (!k || x.toLowerCase().includes(k)));
+        if (orphan.length && entry.state !== 'loading') {
+          secs.unshift({ title: '已選取（不在目前查詢的專案中）', items: orphan.map((x) => ({ kind: 'check', value: x, label: x, checked: true })) });
+        }
+        if (data && data.partial) secs.push({ items: [], note: `專案較多，只列出前 ${data.projects.length} 個專案的路徑；可先縮小專案範圍` });
+        if (data && data.errors && data.errors.length) secs.push({ items: [], note: `${data.errors.length} 個專案讀取失敗：${data.errors[0].message}` });
+        if (entry.state === 'ready' && !secs.length) secs.push({ items: [], note: q ? '找不到符合的路徑' : '沒有可選的路徑' });
+        return secs;
+      },
+      onPick: (it) => {
+        query[field] = query[field].includes(it.value) ? query[field].filter((x) => x !== it.value) : [...query[field], it.value];
+        queryChanged();
+      },
+      count: () => ({ text: query[field].length ? `已選 ${query[field].length} 個路徑` : `不限 ${label}`, set: query[field].length > 0 }),
+      actions: [{ label: '清除', title: `不限 ${label}`, disabled: () => !query[field].length, run: () => { query[field] = []; queryChanged(); } }]
+    });
+  }
+
+  // ---- 進階：標籤 ----
+  function openTagsPicker() {
+    const projs = scopeProjects();
+    const entry = loadOption('tfs.listTags', { projects: projs }, `tags|${projs.slice().sort().join('|')}`);
+    const fromItems = () => {
+      const m = new Map();
+      for (const it of allItems) for (const t of it.tags || []) if (!m.has(t.toLowerCase())) m.set(t.toLowerCase(), t);
+      return [...m.values()].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+    };
+    const has = (t) => query.tags.some((x) => x.toLowerCase() === String(t).toLowerCase());
+    Picker.open({
+      anchor: pkTags,
+      title: '標籤',
+      multi: true,
+      searchable: true,
+      minWidth: 250,
+      maxHeight: 420,
+      placeholder: '搜尋或輸入標籤',
+      extra: (box) => {
+        box.appendChild(el('span', 'pk-extra-title', '選了多個標籤時'));
+        const seg = el('div', 'pk-seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', '標籤比對方式');
+        for (const [v, text] of [['any', '符合任一'], ['all', '全部符合']]) {
+          const b = el('button', '', text);
+          b.type = 'button';
+          b.dataset.mode = v;
+          b.setAttribute('aria-pressed', String(query.tagMode === v));
+          b.addEventListener('click', () => {
+            query.tagMode = v;
+            seg.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.mode === v)));
+            queryChanged();
+          });
+          seg.appendChild(b);
+        }
+        box.appendChild(seg);
+      },
+      sections: (q) => {
+        const k = q.toLowerCase();
+        const secs = [];
+        const chosen = query.tags.filter((t) => !k || t.toLowerCase().includes(k));
+        if (chosen.length) secs.push({ title: `已選取（${query.tags.length}）`, items: chosen.map((t) => ({ kind: 'check', value: t, label: t, icon: 'tag', checked: true })) });
+        const data = entry.data;
+        const supported = !data || data.supported !== false;
+        const pool = supported && data ? data.tags : fromItems();
+        if (q && !has(q) && !pool.some((t) => t.toLowerCase() === k)) {
+          secs.push({ items: [{ kind: 'plain', value: q, label: `加入標籤「${q}」`, icon: 'plus' }] });
+        }
+        if (entry.state === 'loading') secs.push({ items: [], note: '正在向 TFS 讀取標籤…' });
+        else if (entry.state === 'error') secs.push({ items: [], note: `無法讀取標籤：${entry.error}；可直接輸入標籤名稱` });
+        const rest = pool.filter((t) => !has(t) && (!k || t.toLowerCase().includes(k)));
+        if (rest.length) {
+          secs.push({
+            title: supported ? '標籤' : '目前清單中出現的標籤',
+            items: rest.slice(0, 200).map((t) => ({ kind: 'check', value: t, label: t, icon: 'tag', checked: false })),
+            more: rest.length > 200 ? `還有 ${rest.length - 200} 個，請輸入關鍵字` : ''
+          });
+        }
+        if (data && !supported) secs.push({ items: [], note: '此 TFS 版本沒有提供標籤清單 API；可直接輸入標籤名稱查詢' });
+        else if (entry.state === 'ready' && !rest.length && !chosen.length && !q) secs.push({ items: [], note: '目前查詢的專案沒有標籤' });
+        return secs;
+      },
+      onPick: (it) => {
+        const v = String(it.value).trim();
+        query.tags = has(v) ? query.tags.filter((t) => t.toLowerCase() !== v.toLowerCase()) : [...query.tags, v];
+        queryChanged();
+        return 'keep';
+      },
+      count: () => ({ text: query.tags.length ? `已選 ${query.tags.length} 個標籤` : '不限標籤', set: query.tags.length > 0 }),
+      actions: [{ label: '清除', title: '不限標籤', disabled: () => !query.tags.length, run: () => { query.tags = []; queryChanged(); } }]
+    });
+  }
+
+  // ---- 進階：建立時間／最後更新時間 ----
+  function openDatePicker(field) {
+    const anchor = field === 'created' ? pkCreated : pkChanged;
+    const label = field === 'created' ? '建立時間' : '最後更新時間';
+    let fromEl = null;
+    let toEl = null;
+    const applyCustom = () => {
+      query[field] = UI.normalizeDateRange({ preset: 'custom', from: fromEl.value, to: toEl.value });
+      queryChanged();
+      Picker.refresh();
+    };
+    Picker.open({
+      anchor,
+      title: label,
+      multi: false,
+      minWidth: 250,
+      footer: '日期依 TFS 伺服器時區判斷，含結束當天',
+      extra: (box) => {
+        box.appendChild(el('span', 'pk-extra-title', '自訂區間'));
+        const row = el('div', 'pk-dates');
+        fromEl = el('input', 'control');
+        toEl = el('input', 'control');
+        for (const [inp, name] of [[fromEl, '開始日期'], [toEl, '結束日期']]) {
+          inp.type = 'date';
+          inp.setAttribute('aria-label', `${label}${name}`);
+          inp.addEventListener('change', applyCustom);
+        }
+        const cur = query[field];
+        if (cur && cur.preset === 'custom') { fromEl.value = cur.from || ''; toEl.value = cur.to || ''; }
+        row.append(fromEl, el('span', '', '至'), toEl);
+        box.appendChild(row);
+      },
+      sections: () => {
+        const cur = query[field];
+        return [{
+          items: [
+            { kind: 'radio', value: '', label: '不限', checked: !cur },
+            ...UI.DATE_PRESETS.map((d) => ({ kind: 'radio', value: d.value, label: d.label, checked: Boolean(cur && cur.preset === d.value) })),
+            {
+              kind: 'radio', value: 'custom', label: '自訂區間',
+              sub: cur && cur.preset === 'custom' ? UI.dateRangeText(cur) : '在下方選擇開始或結束日期',
+              checked: Boolean(cur && cur.preset === 'custom')
+            }
+          ]
+        }];
+      },
+      onPick: (it) => {
+        if (it.value === 'custom') {
+          if (fromEl) fromEl.focus();
+          return 'keep';
+        }
+        query[field] = it.value ? { preset: it.value } : null;
+        if (fromEl) { fromEl.value = ''; toEl.value = ''; }
+        queryChanged();
+        return null;
       }
     });
   }
@@ -1510,7 +1985,8 @@
   // ---- 篩選選項（類型、狀態分類），依查詢的專案與類型取得 ----
   function loadFilterOptions() {
     const r = resolveRange();
-    const projs = (r.projects || []).slice(0, 3);
+    if (r.blocked) return;
+    const projs = (r.projects || []).slice().sort();
     const key = JSON.stringify([projs, query.types.slice().sort()]);
     if (key === filterOptions.key) return;
     const seq = ++filterOptionsSeq;
@@ -1518,12 +1994,16 @@
       .then((res) => {
         if (seq !== filterOptionsSeq) return;
         filterOptions = {
-          types: Array.isArray(res?.types) && res.types.length ? res.types : ['Task', 'Bug'],
+          types: Array.isArray(res?.types) ? res.types.filter((t) => t && t.name) : [],
           states: Array.isArray(res?.states) ? res.states : [],
+          projectCount: res?.projectCount || 0,
+          typeProjects: res?.typeProjects || 0,
+          partial: Boolean(res?.partial),
           key
         };
         updateFilterButtons();
         Picker.refresh();
+        if (currentView === 'list' && listState === 'ready') renderList(); // 自訂類型的顏色
       })
       .catch(() => { /* 取不到時沿用既有選項 */ });
   }
@@ -1566,7 +2046,7 @@
     else if (currentView === 'list') renderList();
   }
 
-  // 清除篩選：恢復預設查詢條件（預設專案或自動關聯、Task 與 Bug、未結案、指派給我、無關鍵字）；排序保留
+  // 清除篩選：恢復預設查詢條件（預設專案或自動關聯、全部類型、未結案、指派給我、無進階條件與關鍵字）；排序保留
   function clearFilters() {
     query = defaultQuery();
     searchText = '';
@@ -1599,8 +2079,15 @@
         types: query.types.slice(),
         stateMode: query.stateMode,
         states: query.states.slice(),
-        assignee: query.assignee,
-        person: query.person,
+        assignees: JSON.parse(JSON.stringify(query.assignees)),
+        creators: JSON.parse(JSON.stringify(query.creators)),
+        priorities: query.priorities.slice(),
+        iterations: query.iterations.slice(),
+        areas: query.areas.slice(),
+        tags: query.tags.slice(),
+        tagMode: query.tagMode,
+        created: query.created ? { ...query.created } : null,
+        changed: query.changed ? { ...query.changed } : null,
         sort: { ...query.sort },
         search: searchText.trim()
       }
@@ -1655,7 +2142,9 @@
       if (res.projects) populateProjectsUI(res.projects);
       let list = res.items || [];
       for (const it of list) {
-        if (it.assignedTo) knownPeople.set(it.assignedToId || it.assignedTo, it.assignedTo);
+        for (const [name, account] of [[it.assignedTo, it.assignedToId], [it.createdBy, it.createdById]]) {
+          if (name && account) knownPeople.set(account.toLowerCase(), { name, account });
+        }
       }
       if (ensureItem && !exactInfo && !list.some((i) => i.id === ensureItem.id)) list = [ensureItem, ...list];
       allItems = list;
@@ -1692,6 +2181,7 @@
     card.dataset.id = String(item.id);
 
     const typeIcon = el('span', `wi-type ${t.cls}`);
+    applyTypeColor(typeIcon, t);
     typeIcon.title = item.type || '工項';
     typeIcon.setAttribute('role', 'img');
     typeIcon.setAttribute('aria-label', item.type || '工項');
@@ -1936,7 +2426,7 @@
     currentGroupKeys = [];
 
     if (listState === 'loading' && items.length === 0) {
-      viewList.appendChild(renderEmpty({ spinner: true, title: '正在載入工項…', text: '向 Azure DevOps 查詢符合條件的 Task / Bug。' }));
+      viewList.appendChild(renderEmpty({ spinner: true, title: '正在載入工項…', text: '向 Azure DevOps 查詢符合條件的工項。' }));
       updateListBar();
       return;
     }
@@ -2146,6 +2636,7 @@
     // 標題區：類型、編號、狀態
     detailBadges.innerHTML = '';
     const typeBadge = el('span', `type-badge ${t.cls}`);
+    applyTypeColor(typeBadge, t);
     typeBadge.appendChild(icon(t.icon));
     typeBadge.appendChild(document.createTextNode(item.type || '工項'));
     const idBtn = el('button', 'detail-id', `#${item.id}`);
@@ -2178,8 +2669,23 @@
     if (item.createdDate) {
       addInfoItem('建立時間', 'clock', UI.formatDateTime(item.createdDate));
     }
+    addInfoItem('建立者', 'user', item.createdBy, { tip: item.createdById || '' });
     addInfoItem('Iteration', 'iteration', item.iterationPath, { wide: true });
-    addInfoItem('Area', 'folder', item.areaPath, { wide: true });
+    addInfoItem('Area', 'area', item.areaPath, { wide: true });
+    if (item.tags && item.tags.length) {
+      const wrap = el('div', 'info-item is-wide');
+      const dt = el('dt');
+      dt.appendChild(icon('tag'));
+      dt.appendChild(document.createTextNode('標籤'));
+      const dd = el('dd', 'tag-list');
+      for (const tag of item.tags) {
+        const chip = el('span', 'tag-chip', tag);
+        chip.title = tag;
+        dd.appendChild(chip);
+      }
+      wrap.append(dt, dd);
+      detailInfo.appendChild(wrap);
+    }
 
     const isBug = item.type === 'Bug';
     const bodyText = stripHtml(isBug ? (item.reproSteps || item.description) : (item.description || item.reproSteps));
@@ -2508,12 +3014,26 @@
     pkType.addEventListener('click', openTypePicker);
     pkState.addEventListener('click', openStatePicker);
     pkAssignee.addEventListener('click', openAssigneePicker);
+    pkCreator.addEventListener('click', openCreatorPicker);
+    pkPriority.addEventListener('click', openPriorityPicker);
+    pkIteration.addEventListener('click', () => openPathPicker('iterations'));
+    pkArea.addEventListener('click', () => openPathPicker('areas'));
+    pkTags.addEventListener('click', openTagsPicker);
+    pkCreated.addEventListener('click', () => openDatePicker('created'));
+    pkChanged.addEventListener('click', () => openDatePicker('changed'));
+    btnAdv.addEventListener('click', () => {
+      prefs.advOpen = !prefs.advOpen;
+      savePrefs();
+      if (!prefs.advOpen && advGrid.contains(document.activeElement)) btnAdv.focus();
+      Picker.close();
+      updateAdvanced();
+    });
     btnSort.addEventListener('click', openSortPicker);
     btnSortDir.addEventListener('click', () => {
       query.sort = { ...query.sort, dir: query.sort.dir === 'asc' ? 'desc' : 'asc' };
       queryChanged({ immediate: true });
     });
-    for (const b of [pkProject, pkType, pkState, pkAssignee, btnSort]) {
+    for (const b of [pkProject, pkType, pkState, pkAssignee, pkCreator, pkPriority, pkIteration, pkArea, pkTags, pkCreated, pkChanged, btnSort]) {
       b.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowDown' && !Picker.isOpen(b)) {
           e.preventDefault();
@@ -2650,10 +3170,15 @@
           query.projects = [created.projectName];
         }
         if (query.types.length && !query.types.includes(created.type)) query.types = [];
-        if (query.assignee !== 'all' && !(query.assignee === 'mine' && createAssignMe.checked)) {
-          query.assignee = 'all';
-          query.person = null;
-        }
+        const a = query.assignees;
+        const visibleByAssignee = (!a.me && !a.none && !a.people.length) || (a.me && createAssignMe.checked) || (a.none && !createAssignMe.checked);
+        if (!visibleByAssignee) query.assignees = { me: false, none: false, people: [] };
+        // 進階條件可能讓新工項看不到：清除可能擋住它的條件（建立者是自己、時間是現在）
+        if (query.creators.people.length) query.creators = { me: false, none: false, people: [] };
+        if (query.priorities.length && !query.priorities.includes(Number(created.priority))) query.priorities = [];
+        if (query.iterations.length || query.areas.length || query.tags.length) { query.iterations = []; query.areas = []; query.tags = []; }
+        if (query.created && query.created.preset === 'custom' && query.created.to) query.created = null;
+        if (query.changed && query.changed.preset === 'custom' && query.changed.to) query.changed = null;
         // 新建工項的狀態不在目前條件內時，回到「未結案」
         if (query.stateMode === 'closed' || (query.states.length && !query.states.includes(created.state))) {
           query.stateMode = 'open';

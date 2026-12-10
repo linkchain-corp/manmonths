@@ -79,7 +79,9 @@
     { value: 'priority', label: '優先權', defaultDir: 'asc' },
     { value: 'title', label: '工項標題', defaultDir: 'asc' }
   ];
+  const PRIORITIES = [1, 2, 3, 4];
   const MAX_RECENT = 10;
+  const MAX_RECENT_PEOPLE = 15;
   const MAX_FAVORITES = 200;
   const MAX_SEARCH_CHARS = 100;
 
@@ -93,32 +95,142 @@
     return { field: field.value, dir };
   }
 
+  const clip = (v, n = 200) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f]/g, '').trim().slice(0, n) : '');
+
+  /** 人員：name 顯示名稱、account 網域帳號（WIQL 以「名稱 <帳號>」區分同名的人）、id、mail */
   function normalizePerson(raw) {
     if (!raw || typeof raw !== 'object') return null;
-    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
-    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 200) : '';
-    return name || id ? { name: name || id, id } : null;
+    const name = clip(raw.name);
+    const account = clip(raw.account);
+    const id = clip(raw.id);
+    const mail = clip(raw.mail);
+    if (!name && !account) return null;
+    return { name: name || account, account, id, mail };
   }
 
-  /** 查詢條件（可持久化）；缺少或錯誤的欄位回到預設值 */
+  const personKey = (p) => String((p && (p.account || p.id || p.name)) || '').toLowerCase();
+
+  /** 人員選擇 { me, none, people }；全部都沒有 = 不限（全部人員） */
+  function normalizePeople(raw, { allowNone = true } = {}) {
+    const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const seen = new Set();
+    const people = [];
+    for (const x of Array.isArray(r.people) ? r.people : []) {
+      const pp = normalizePerson(x);
+      if (!pp || seen.has(personKey(pp))) continue;
+      seen.add(personKey(pp));
+      people.push(pp);
+      if (people.length >= 50) break;
+    }
+    return { me: r.me === true, none: allowNone && r.none === true, people };
+  }
+
+  const peopleEmpty = (s) => !s || (!s.me && !s.none && !(s.people || []).length);
+
+  const DATE_PRESETS = [
+    { value: 'today', label: '今天' },
+    { value: '7d', label: '近 7 天' },
+    { value: '30d', label: '近 30 天' },
+    { value: '90d', label: '近 90 天' }
+  ];
+
+  function validDate(v) {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return '';
+    const d = new Date(`${v}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v ? v : '';
+  }
+
+  /** 時間區間：{ preset } 或 { preset:'custom', from, to }；沒有條件回傳 null */
+  function normalizeDateRange(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (DATE_PRESETS.some((d) => d.value === raw.preset)) return { preset: raw.preset };
+    let from = validDate(raw.from);
+    let to = validDate(raw.to);
+    if (!from && !to) return null;
+    if (from && to && from > to) [from, to] = [to, from];
+    return { preset: 'custom', from, to };
+  }
+
+  function dateRangeText(r) {
+    if (!r) return '不限';
+    const preset = DATE_PRESETS.find((d) => d.value === r.preset);
+    if (preset) return preset.label;
+    const fmt = (s) => s.replace(/-/g, '/');
+    if (r.from && r.to) return r.from === r.to ? fmt(r.from) : `${fmt(r.from)}–${fmt(r.to)}`;
+    return r.from ? `${fmt(r.from)} 起` : `${fmt(r.to)} 前`;
+  }
+
+  const paths = (v) => strList(v, 50).map((x) => x.slice(0, 400));
+
+  /** 查詢條件（可持久化）；缺少或錯誤的欄位回到預設值。第二階段初版的單選指派（assignee / person）會轉成多選格式 */
   function normalizeQuery(raw) {
     const q = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const projects = strList(q.projects, 200);
     let range = RANGES.includes(q.range) ? q.range : projects.length ? 'manual' : 'all';
     if (range === 'manual' && projects.length === 0) range = 'all';
-    const assignee = ASSIGNEES.includes(q.assignee) ? q.assignee : 'mine';
-    const person = normalizePerson(q.person);
+    let assignees;
+    if (q.assignees && typeof q.assignees === 'object') assignees = normalizePeople(q.assignees);
+    else {
+      const a = ASSIGNEES.includes(q.assignee) ? q.assignee : 'mine';
+      const legacy = q.person && typeof q.person === 'object'
+        ? normalizePerson({ name: q.person.name, account: q.person.account || q.person.id })
+        : null;
+      assignees = a === 'person' && legacy
+        ? { me: false, none: false, people: [legacy] }
+        : { me: a === 'mine' || a === 'person', none: a === 'unassigned', people: [] };
+    }
+    const priorities = [...new Set((Array.isArray(q.priorities) ? q.priorities : []).map(Number))]
+      .filter((n) => PRIORITIES.includes(n))
+      .sort();
     return {
       range,
       projects: range === 'manual' ? projects : [],
-      types: strList(q.types, 50),
+      types: strList(q.types, 100),
       stateMode: STATE_MODES.includes(q.stateMode) ? q.stateMode : 'open',
       states: strList(q.states, 100),
-      assignee: assignee === 'person' && !person ? 'mine' : assignee,
-      person: assignee === 'person' ? person : null,
+      assignees,
+      creators: normalizePeople(q.creators, { allowNone: false }),
+      priorities,
+      iterations: paths(q.iterations),
+      areas: paths(q.areas),
+      tags: strList(q.tags, 30).map((t) => t.slice(0, 100)),
+      tagMode: q.tagMode === 'all' ? 'all' : 'any',
+      created: normalizeDateRange(q.created),
+      changed: normalizeDateRange(q.changed),
       sort: normalizeSort(q.sort)
     };
   }
+
+  /** 生效中的進階條件（名稱），收合時也要能提示數量 */
+  function advancedActive(q) {
+    const x = q || {};
+    const out = [];
+    if (!peopleEmpty(x.creators)) out.push('creator');
+    if ((x.priorities || []).length) out.push('priority');
+    if ((x.iterations || []).length) out.push('iteration');
+    if ((x.areas || []).length) out.push('area');
+    if ((x.tags || []).length) out.push('tags');
+    if (x.created) out.push('created');
+    if (x.changed) out.push('changed');
+    return out;
+  }
+
+  /** 人員選擇的摘要文字 */
+  function summarizePeople(sel, { meText = '目前登入者', noneText = '未指派', allText = '全部人員', maxNames = 2 } = {}) {
+    if (peopleEmpty(sel)) return { text: allText, state: 'none', count: 0 };
+    const names = [];
+    if (sel.me) names.push(meText);
+    if (sel.none) names.push(noneText);
+    for (const p of sel.people) names.push(p.name);
+    const count = names.length;
+    if (count <= maxNames) return { text: names.join('、'), state: 'some', count };
+    return { text: `${names.slice(0, maxNames - 1).join('、')} 等 ${count} 項`, state: 'some', count };
+  }
+
+  const peopleSelKey = (s) => {
+    const x = s || {};
+    return `${x.me ? 'me|' : ''}${x.none ? 'none|' : ''}${(x.people || []).map(personKey).sort().join(',')}`;
+  };
 
   /** 從儲存讀回的偏好設定：不認得或格式錯誤的欄位都回到預設值。v1（第一階段）的資料會保留。 */
   function normalizePrefs(raw) {
@@ -142,7 +254,10 @@
       recentSearches: strList(p.recentSearches, MAX_RECENT).map((s) => s.slice(0, MAX_SEARCH_CHARS)),
       // 沒有儲存過查詢條件（第一階段升級上來）時為 null，由面板依「預設專案」設定決定
       query: p.query && typeof p.query === 'object' ? normalizeQuery(p.query) : null,
-      autoLink: p.autoLink !== false
+      autoLink: p.autoLink !== false,
+      advOpen: p.advOpen === true, // 進階篩選區預設收合
+      // 最近選過的人員（只存名稱、帳號、Email，方便下次一鍵選取）
+      recentPeople: (Array.isArray(p.recentPeople) ? p.recentPeople : []).map(normalizePerson).filter(Boolean).slice(0, MAX_RECENT_PEOPLE)
     };
   }
 
@@ -251,16 +366,31 @@
   function queryKey(input) {
     const q = input || {};
     const sorted = (a) => (a ? [...a].map(String).sort() : null);
+    const range = (r) => (r ? `${r.preset}|${r.from || ''}|${r.to || ''}` : '');
     return JSON.stringify({
       p: q.projects === null || q.projects === undefined ? null : sorted(q.projects),
       t: sorted(q.types || []),
       m: q.stateMode || 'open',
       s: sorted(q.states || []),
-      a: q.assignee || 'mine',
-      who: q.assignee === 'person' && q.person ? q.person.id || q.person.name : '',
+      a: peopleSelKey(q.assignees),
+      c: peopleSelKey(q.creators),
+      pr: sorted(q.priorities || []),
+      it: sorted(q.iterations || []),
+      ar: sorted(q.areas || []),
+      tg: sorted((q.tags || []).map((x) => String(x).toLowerCase())),
+      tm: (q.tags || []).length ? q.tagMode || 'any' : '',
+      cd: range(q.created),
+      ch: range(q.changed),
       o: q.sort ? `${q.sort.field}:${q.sort.dir}` : '',
       q: String(q.search || '').trim()
     });
+  }
+
+  /** 最近選過的人員：新的放最前面、依帳號去重 */
+  function pushRecentPerson(list, person) {
+    const pp = normalizePerson(person);
+    const arr = (Array.isArray(list) ? list : []).filter((x) => personKey(x) !== personKey(pp));
+    return pp ? [pp, ...arr].slice(0, MAX_RECENT_PEOPLE) : arr.slice(0, MAX_RECENT_PEOPLE);
   }
 
   /**
@@ -405,10 +535,14 @@
     // 專案範圍：第二階段以 range + projects 表示；也相容第一階段的單一 project
     const proj = (x) => (x.range ? `${x.range}|${x.range === 'manual' ? set(x.projects) : ''}` : (x.project || '__ALL__'));
     if (proj(c) !== proj(d)) out.push('project');
-    if ((c.scope || c.assignee || 'mine') !== (d.scope || d.assignee || 'mine')) out.push('scope');
-    else if ((c.assignee === 'person') && ((c.person && (c.person.id || c.person.name)) !== (d.person && (d.person.id || d.person.name)))) out.push('scope');
+    // 指派對象：多選格式；也相容第一階段的 scope
+    const who = (x) => (x.assignees ? peopleSelKey(x.assignees) : x.scope === 'all' ? '' : x.scope === 'unassigned' ? 'none|' : 'me|');
+    if (who(c) !== who(d)) out.push('scope');
     if ((c.type || 'All') !== (d.type || 'All') || set(c.types) !== set(d.types)) out.push('type');
     if (set(c.states) !== set(d.states) || (c.stateMode || 'open') !== (d.stateMode || 'open')) out.push('states');
+    const adv = (x) => JSON.stringify([peopleSelKey(x.creators), set((x.priorities || []).map(String)), set(x.iterations), set(x.areas),
+      set(x.tags), (x.tags || []).length ? x.tagMode || 'any' : '', x.created || null, x.changed || null]);
+    if (adv(c) !== adv(d)) out.push('advanced');
     if (String(c.search || '').trim() !== String(d.search || '').trim()) out.push('search');
     return out;
   }
@@ -427,6 +561,16 @@
     SORT_FIELDS,
     normalizeSort,
     normalizeQuery,
+    normalizePerson,
+    normalizePeople,
+    personKey,
+    summarizePeople,
+    pushRecentPerson,
+    advancedActive,
+    DATE_PRESETS,
+    PRIORITIES,
+    normalizeDateRange,
+    dateRangeText,
     toggleFavorite,
     pushRecent,
     removeRecent,

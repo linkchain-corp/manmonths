@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { resolveTargetWorkspace, describeWorkspace, linkedRepoIdsFromRelations } from './workspace-target.mjs';
 import { sendTextToTerminal, findWorkspaceOfTerminal, focusTerminal } from './terminal-input.mjs';
-import { normalizeListInput, buildWiql, isClosedState, DEFAULT_TYPES, HIDDEN_TYPES } from './query.mjs';
+import { normalizeListInput, buildWiql, classifyTypeStates, HIDDEN_TYPES } from './query.mjs';
 import { createOrcaLinks } from './orca-links.mjs';
 
 const SECRET_PAT_KEY = 'tfs_pat';
@@ -59,43 +59,281 @@ async function fetchWorkItemTypeStates(cfg, project, wiType) {
   return (await fetchTypeStateMeta(cfg, project, wiType)).map((s) => s.name);
 }
 
-// 專案的工項類型（排除測試、審查等不在清單範圍的類型）
-const cachedProjectTypes = new Map();
-async function fetchProjectTypes(cfg, project) {
-  const key = `${cfg.tfsUrl}|${project}|${cfg.apiVersion}`;
-  if (cachedProjectTypes.has(key)) return cachedProjectTypes.get(key);
-  const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypes?api-version=${encodeURIComponent(cfg.apiVersion)}`);
-  const names = (res?.value || [])
-    .filter((t) => !t.isDisabled)
-    .map((t) => String(t.name || '').trim())
-    .filter((n) => n && !HIDDEN_TYPES.has(n));
-  cachedProjectTypes.set(key, names);
-  return names;
+// ---- 工項類型、狀態、人員、路徑、標籤：一律向 TFS 動態取得，不寫死清單 ----
+const META_TTL_MS = 10 * 60 * 1000;
+const TYPE_PROJECT_CAP = 60;   // 讀取工項類型的專案數上限（每個專案 1～2 個請求）
+const STATE_PROJECT_CAP = 8;   // 讀取狀態分類的專案數上限（每個專案 × 類型 1 個請求）
+const PATH_PROJECT_CAP = 30;   // Iteration／Area／標籤選項的專案數上限
+const metaCache = new Map();   // key -> { at, value }
+
+async function cached(key, ttl, load) {
+  const hit = metaCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.value;
+  const value = await load();
+  metaCache.set(key, { at: Date.now(), value });
+  return value;
 }
 
-// 用來判斷狀態分類的樣本專案：查詢指定的專案優先，否則用預設專案與專案目錄前幾個
-function sampleProjects(cfg, projects, catalog, max = 4) {
-  const out = [];
-  const add = (n) => { if (n && !out.includes(n) && out.length < max) out.push(n); };
-  for (const p of projects || []) add(p);
-  if (out.length === 0) {
-    add(cfg.project);
+function clearMetaCache() {
+  metaCache.clear();
+  cachedTypeStates.clear();
+}
+
+// TFS 回傳的類型顏色可能是 RRGGBB 或 AARRGGBB（實測地端 TFS 為 FFCC293D）
+const hexColor = (c) => {
+  const v = String(c || '').trim().replace(/^#/, '');
+  if (/^[0-9a-f]{8}$/i.test(v)) return `#${v.slice(2)}`;
+  return /^[0-9a-f]{6}$/i.test(v) ? `#${v}` : '';
+};
+
+/**
+ * 專案的工項類型：workitemtypes（名稱、顏色、是否停用）＋ workitemtypecategories 的 Microsoft.HiddenCategory。
+ * 類別端點取不到時，以常見的隱藏類型名稱判斷。
+ */
+async function fetchProjectTypeMeta(cfg, project) {
+  return cached(`types|${cfg.tfsUrl}|${project}|${cfg.apiVersion}`, META_TTL_MS, async () => {
+    const api = encodeURIComponent(cfg.apiVersion);
+    const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypes?api-version=${api}`);
+    const all = (res?.value || [])
+      .filter((t) => !t.isDisabled)
+      .map((t) => ({ name: String(t.name || '').trim(), color: hexColor(t.color) }))
+      .filter((t) => t.name);
+    let hidden = null;
+    try {
+      const cats = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypecategories?api-version=${api}`);
+      const h = (cats?.value || []).find((c) => c.referenceName === 'Microsoft.HiddenCategory');
+      if (h) hidden = new Set((h.workItemTypes || []).map((t) => String(t.name || '').trim()));
+    } catch {
+      // 舊版或權限不足：改用名稱判斷
+    }
+    const isHidden = (n) => (hidden ? hidden.has(n) : HIDDEN_TYPES.has(n));
+    return { types: all.filter((t) => !isHidden(t.name)), hidden: all.filter((t) => isHidden(t.name)).map((t) => t.name) };
+  });
+}
+
+// 要讀取中繼資料的專案：查詢指定的專案；全部專案時用專案目錄（預設專案優先）。超過上限時標示 partial。
+function metaProjects(cfg, projects, catalog, cap) {
+  const names = [];
+  const add = (n) => { if (n && !names.includes(n)) names.push(n); };
+  if (projects && projects.length) projects.forEach(add);
+  else {
+    if (cfg.project && (catalog || []).some((p) => p.name === cfg.project)) add(cfg.project);
     for (const p of catalog || []) add(p.name);
+  }
+  return { list: names.slice(0, cap), total: names.length, partial: names.length > cap };
+}
+
+/** 多個專案的工項類型合併去重：{ types: [{ name, color, projects }], hidden: string[], byProject: Map } */
+async function collectTypes(cfg, projectNames) {
+  const byProject = new Map();
+  const errors = [];
+  await mapLimit(projectNames, 6, async (p) => {
+    try { byProject.set(p, await fetchProjectTypeMeta(cfg, p)); } catch (e) { errors.push({ project: p, message: e.message }); }
+  });
+  const types = new Map();
+  const hidden = new Set(HIDDEN_TYPES);
+  for (const p of projectNames) {
+    const m = byProject.get(p);
+    if (!m) continue;
+    for (const t of m.types) {
+      const prev = types.get(t.name);
+      if (prev) { prev.projects++; if (!prev.color) prev.color = t.color; } else types.set(t.name, { ...t, projects: 1 });
+    }
+    m.hidden.forEach((n) => hidden.add(n));
+  }
+  // 名稱在某專案是一般類型、在另一專案是隱藏類型時，以一般類型為準（可以查詢）
+  for (const n of types.keys()) hidden.delete(n);
+  return { types: [...types.values()], hidden: [...hidden], byProject, errors };
+}
+
+/**
+ * 各工項類型的狀態分類（跨專案合併）：
+ *   stateInfo: Map<類型, { closed, open }>（給 WIQL）
+ *   states: [{ name, category, closed, types }]（給篩選選單，名稱去重）
+ */
+async function collectStates(cfg, wantedTypes, byProject, projectNames) {
+  const pairs = [];
+  for (const p of projectNames) {
+    const m = byProject.get(p);
+    const visible = m ? m.types.map((t) => t.name) : [];
+    const list = wantedTypes.length ? wantedTypes.filter((t) => !m || visible.includes(t)) : visible;
+    for (const t of list) pairs.push([p, t]);
+  }
+  const stateInfo = new Map();
+  const states = new Map();
+  await mapLimit(pairs, 6, async ([p, t]) => {
+    const meta = await fetchTypeStateMeta(cfg, p, t).catch(() => []);
+    if (!meta.length) return;
+    const info = stateInfo.get(t) || { closed: [], open: [] };
+    for (const st of classifyTypeStates(meta)) {
+      const closed = st.closed;
+      const bucket = closed ? info.closed : info.open;
+      if (!bucket.includes(st.name)) bucket.push(st.name);
+      const prev = states.get(st.name);
+      if (!prev) states.set(st.name, { name: st.name, category: st.category, closed, types: [t] });
+      else {
+        if (closed) prev.closed = true;
+        if (!prev.types.includes(t)) prev.types.push(t);
+      }
+    }
+    stateInfo.set(t, info);
+  });
+  const ORDER = { Proposed: 0, InProgress: 1, Resolved: 2, Completed: 3, Removed: 4 };
+  const list = [...states.values()].sort((a, b) => (ORDER[a.category] ?? 1.5) - (ORDER[b.category] ?? 1.5));
+  return { stateInfo, states: list };
+}
+
+// ---- 人員搜尋：依姓名、帳號、Email 向 TFS 查詢，不一次載入全部人員 ----
+const PEOPLE_MAX = 20;
+const prop = (o, k) => {
+  const v = o?.properties?.[k];
+  return String((v && typeof v === 'object' ? v.$value : v) ?? '').trim();
+};
+
+// Identity Picker（TFS 2017+ 網頁的人員輸入框使用的端點，前綴比對姓名、帳號、Email）
+async function identityPickerSearch(cfg, text) {
+  const res = await tfsRequest(cfg, '_apis/IdentityPicker/Identities?api-version=5.0-preview.1', {
+    method: 'POST',
+    body: {
+      query: text,
+      identityTypes: ['user'],
+      operationScopes: ['ims', 'source'],
+      options: { MinResults: 5, MaxResults: PEOPLE_MAX },
+      properties: ['DisplayName', 'Mail', 'SamAccountName', 'ScopeName', 'SignInAddress', 'Active']
+    }
+  });
+  const out = [];
+  for (const r of res?.results || []) {
+    for (const i of r.identities || []) {
+      if (i.entityType && i.entityType !== 'User') continue;
+      if (i.active === false) continue;
+      const sam = String(i.samAccountName || '').trim();
+      const scope = String(i.scopeName || '').trim();
+      const account = sam && scope && !sam.includes('\\') ? `${scope}\\${sam}` : sam || String(i.signInAddress || i.mail || '').trim();
+      const name = String(i.displayName || account).trim();
+      if (!name) continue;
+      out.push({ name, account, id: String(i.localId || i.originId || '').trim(), mail: String(i.mail || '').trim() });
+    }
   }
   return out;
 }
 
-// 各工項類型的「已結案」狀態（Completed / Removed 分類，舊版 TFS 依名稱）
-async function closedStatesByType(cfg, types, projects) {
-  const map = new Map();
-  await mapLimit(types.flatMap((t) => projects.map((p) => [t, p])), 4, async ([t, p]) => {
-    const meta = await fetchTypeStateMeta(cfg, p, t).catch(() => []);
-    if (!meta.length) return;
-    const list = map.get(t) || [];
-    for (const st of meta) if (isClosedState(st) && !list.includes(st.name)) list.push(st.name);
-    map.set(t, list);
+// Identities（PR 外掛已驗證的身分端點）：searchFilter=General 比對顯示名稱、帳號或 Email（AD 的模糊名稱解析）
+async function identitiesSearch(cfg, text) {
+  const res = await tfsRequest(
+    cfg,
+    `_apis/identities?searchFilter=General&filterValue=${encodeURIComponent(text)}&queryMembership=None&api-version=5.0`
+  );
+  const out = [];
+  for (const i of res?.value || []) {
+    if (i.isContainer || i.isActive === false) continue;
+    const acc = prop(i, 'Account');
+    const dom = prop(i, 'Domain');
+    const account = acc && dom && !acc.includes('\\') && !acc.includes('@') ? `${dom}\\${acc}` : acc;
+    const name = String(i.providerDisplayName || i.customDisplayName || account).trim();
+    if (!name) continue;
+    out.push({ name, account, id: String(i.id || '').trim(), mail: prop(i, 'Mail') });
+  }
+  return out;
+}
+
+// Identity Picker 的 scopeName 可能是 DNS 網域，與 WIQL 使用的「網域\帳號」不同：以身分 id 向 identities 端點確認帳號
+async function resolveAccounts(cfg, people) {
+  const ids = [...new Set(people.map((p) => p.id).filter((id) => /^[\w-]{1,64}$/.test(id)))];
+  if (!ids.length) return people;
+  const accounts = new Map();
+  try {
+    const res = await tfsRequest(cfg, `_apis/identities?identityIds=${ids.map(encodeURIComponent).join(',')}&queryMembership=None&api-version=5.0`);
+    for (const i of res?.value || []) {
+      const acc = prop(i, 'Account');
+      const dom = prop(i, 'Domain');
+      if (acc) accounts.set(String(i.id), acc && dom && !acc.includes('\\') && !acc.includes('@') ? `${dom}\\${acc}` : acc);
+    }
+  } catch {
+    // 確認不到時沿用 Identity Picker 的帳號
+  }
+  return people.map((p) => (accounts.has(p.id) ? { ...p, account: accounts.get(p.id) } : p));
+}
+
+async function searchPeople(cfg, rawText) {
+  const text = String(rawText || '').trim().slice(0, 100);
+  if (text.length < 2) return { people: [], source: 'none', text };
+  return cached(`people|${cfg.tfsUrl}|${text.toLowerCase()}`, 5 * 60 * 1000, async () => {
+    const errors = [];
+    let people = [];
+    let source = '';
+    // 1) identities（General：比對顯示名稱、帳號、Email；回傳 WIQL 可用的「網域\帳號」）
+    try {
+      people = await identitiesSearch(cfg, text);
+      source = 'identities';
+    } catch (e) {
+      errors.push(e.message);
+    }
+    // 2) 找不到或端點不可用時，改用 Identity Picker（網頁人員輸入框使用的前綴搜尋）
+    if (!people.length) {
+      try {
+        const r = await identityPickerSearch(cfg, text);
+        if (r.length || !source) { people = await resolveAccounts(cfg, r); source = 'identityPicker'; }
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+    if (!source) throw makeError(`無法搜尋 TFS 人員：${errors[0] || '伺服器不支援人員搜尋'}`, 'unsupported');
+    const seen = new Set();
+    people = people.filter((p) => {
+      const k = (p.account || p.id || p.name).toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return { people: people.slice(0, PEOPLE_MAX), source, text };
   });
-  return map;
+}
+
+// 目前登入者。connectionData 在 TFS 上只有預覽版 API，帶 api-version=5.0 會被拒絕（HTTP 400）；
+// 與 PR 外掛相同，不帶 api-version 呼叫
+function fetchConnectionData(cfg) {
+  return tfsRequest(cfg, '_apis/connectionData?connectOptions=1&lastChangeId=-1&lastChangeId64=-1');
+}
+
+// ---- Iteration／Area 路徑（classificationnodes）----
+async function fetchPaths(cfg, project, kind) {
+  const group = kind === 'areas' ? 'Areas' : 'Iterations';
+  return cached(`paths|${cfg.tfsUrl}|${project}|${group}`, META_TTL_MS, async () => {
+    const res = await tfsRequest(
+      cfg,
+      `${encodeURIComponent(project)}/_apis/wit/classificationnodes/${group}?$depth=10&api-version=${encodeURIComponent(cfg.apiVersion)}`
+    );
+    const out = [];
+    const walk = (node, prefix, depth) => {
+      if (!node || !node.name) return;
+      const path = prefix ? `${prefix}\\${node.name}` : String(node.name);
+      out.push({
+        path,
+        name: String(node.name),
+        depth,
+        start: node.attributes?.startDate || '',
+        finish: node.attributes?.finishDate || ''
+      });
+      for (const c of node.children || []) walk(c, path, depth + 1);
+    };
+    walk(res, '', 0);
+    return out;
+  });
+}
+
+// ---- 標籤：wit/tags（Azure DevOps Server 2019+）；舊版改用 tagging 端點 ----
+async function fetchTags(cfg, project, projectId) {
+  return cached(`tags|${cfg.tfsUrl}|${project}`, META_TTL_MS, async () => {
+    try {
+      const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/tags?api-version=5.0-preview.1`);
+      return { source: 'wit', tags: (res?.value || []).map((t) => String(t.name || '').trim()).filter(Boolean) };
+    } catch (e) {
+      if (!projectId || !/HTTP (400|404)/.test(e.message || '')) throw e;
+    }
+    const res = await tfsRequest(cfg, `_apis/tagging/scopes/${encodeURIComponent(projectId)}/tags?api-version=1.0`);
+    return { source: 'tagging', tags: (res?.value || []).filter((t) => t.active !== false).map((t) => String(t.name || '').trim()).filter(Boolean) };
+  });
 }
 
 // 往上追溯父項，直到「需求」層（或沒有父項 / 達到上限）為止
@@ -354,8 +592,14 @@ async function fetchProjectsCatalog(cfg, forceRefresh = false) {
 
 function formatAssignedTo(raw) {
   if (!raw) return '';
-  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'string') return raw.replace(/\s*<[^<>]+>\s*$/, '') || raw;
   return raw.displayName || raw.uniqueName || '';
+}
+
+function identityAccount(raw) {
+  if (raw && typeof raw === 'object') return String(raw.uniqueName || '');
+  const m = /<([^<>]+)>\s*$/.exec(String(raw || '')); // 舊版 API 回傳「名稱 <網域\帳號>」字串
+  return m ? m[1].trim() : '';
 }
 
 function buildWorkItemWebUrl(config, projectName, id) {
@@ -381,7 +625,10 @@ function normalizeWorkItem(config, item, projectMap) {
     title: f['System.Title'] || '',
     state: f['System.State'] || '',
     assignedTo: formatAssignedTo(f['System.AssignedTo']),
-    assignedToId: typeof f['System.AssignedTo'] === 'object' && f['System.AssignedTo'] ? String(f['System.AssignedTo'].uniqueName || '') : '',
+    assignedToId: identityAccount(f['System.AssignedTo']),
+    createdBy: formatAssignedTo(f['System.CreatedBy']),
+    createdById: identityAccount(f['System.CreatedBy']),
+    tags: String(f['System.Tags'] || '').split(';').map((t) => t.trim()).filter(Boolean),
     priority: f['Microsoft.VSTS.Common.Priority'] ?? null,
     areaPath: f['System.AreaPath'] || '',
     iterationPath: f['System.IterationPath'] || '',
@@ -420,6 +667,8 @@ const WORK_ITEM_FIELDS = [
   'System.CreatedDate',
   'System.ChangedDate',
   'Microsoft.VSTS.Common.Priority',
+  'System.CreatedBy',
+  'System.Tags',
   'System.Description',
   'Microsoft.VSTS.TCM.ReproSteps'
 ].join(',');
@@ -508,6 +757,7 @@ export default function activate(orca) {
     }
     windowsAuthFailedAt.clear();
     cachedProjectKey = '';
+    clearMetaCache();
     links.invalidate();
     const cfg = await loadConfig(orca);
     return {
@@ -564,30 +814,95 @@ export default function activate(orca) {
     return { ancestors };
   });
 
-  // 篩選選項：工項類型與狀態（含是否為已結案），依查詢的專案與類型取得
+  // 篩選選項：依查詢的專案動態取得工項類型與狀態（跨專案合併、去重），不寫死類型
   orca.panels.handle('tfs.listFilterOptions', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
     const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
-    const samples = sampleProjects(cfg, wanted, projects, 3);
-    const typeSet = new Set(DEFAULT_TYPES);
-    for (const p of samples) {
-      for (const t of await fetchProjectTypes(cfg, p).catch(() => [])) typeSet.add(t);
-    }
-    const types = [...typeSet];
-    const selTypes = Array.isArray(input.types) && input.types.length ? input.types.map(String) : DEFAULT_TYPES;
-    const ORDER = { Proposed: 0, InProgress: 1, Resolved: 2, Completed: 3, Removed: 4 };
-    const states = [];
-    await mapLimit(selTypes.flatMap((t) => samples.map((p) => [t, p])), 4, async ([t, p]) => {
-      for (const st of await fetchTypeStateMeta(cfg, p, t).catch(() => [])) {
-        const prev = states.find((x) => x.name === st.name);
-        const closed = isClosedState(st);
-        if (!prev) states.push({ name: st.name, category: st.category, closed });
-        else if (closed && !prev.closed) prev.closed = true;
+    const typeScope = metaProjects(cfg, wanted, projects, TYPE_PROJECT_CAP);
+    const t = await collectTypes(cfg, typeScope.list);
+    const selTypes = Array.isArray(input.types) ? input.types.map(String).filter(Boolean) : [];
+    const stateScope = metaProjects(cfg, typeScope.list, projects, STATE_PROJECT_CAP);
+    const st = await collectStates(cfg, selTypes, t.byProject, stateScope.list);
+    t.types.sort((a, b) => b.projects - a.projects || a.name.localeCompare(b.name, 'zh-Hant'));
+    return {
+      types: t.types,
+      states: st.states,
+      hiddenTypes: t.hidden,
+      projectCount: typeScope.total,
+      typeProjects: typeScope.list.length,
+      stateProjects: stateScope.list,
+      partial: typeScope.partial || typeScope.list.length > stateScope.list.length,
+      errors: t.errors
+    };
+  });
+
+  // 人員搜尋（指派對象、建立者）：輸入至少 2 個字才向 TFS 查詢，最多 20 筆
+  orca.panels.handle('tfs.searchPeople', async (input = {}) => {
+    const cfg = await loadConfig(orca);
+    return searchPeople(cfg, input.text);
+  });
+
+  // 目前登入者（顯示用；查詢條件一律用 WIQL 的 @Me）
+  orca.panels.handle('tfs.getMe', async () => {
+    const cfg = await loadConfig(orca);
+    return cached(`me|${cfg.tfsUrl}|${cfg.authMode}`, META_TTL_MS, async () => {
+      const conn = await fetchConnectionData(cfg);
+      const u = conn?.authenticatedUser || {};
+      const raw = prop(u, 'Account');
+      const dom = prop(u, 'Domain');
+      // 與人員搜尋相同格式（網域\帳號），面板才能辨識搜尋結果中的本人
+      const acc = raw && dom && !raw.includes('\\') && !raw.includes('@') ? `${dom}\\${raw}` : raw;
+      const me = { name: String(u.providerDisplayName || u.customDisplayName || acc || '').trim(), account: acc, id: String(u.id || '') };
+      // 內部部署 TFS 的 connectionData 常不帶 Domain；以 identities 依 ID 補齊網域帳號
+      if (me.id && me.account && !me.account.includes('\\') && !me.account.includes('@')) {
+        const [resolved] = await resolveAccounts(cfg, [me]);
+        return resolved;
+      }
+      return me;
+    });
+  });
+
+  // Iteration／Area 路徑選項
+  orca.panels.handle('tfs.listPaths', async (input = {}) => {
+    const cfg = await loadConfig(orca);
+    const kind = input.kind === 'areas' ? 'areas' : 'iterations';
+    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
+    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
+    const scope = metaProjects(cfg, wanted, projects, PATH_PROJECT_CAP);
+    const out = [];
+    const errors = [];
+    await mapLimit(scope.list, 6, async (p) => {
+      try { out.push({ project: p, paths: await fetchPaths(cfg, p, kind) }); } catch (e) { errors.push({ project: p, message: e.message }); }
+    });
+    out.sort((a, b) => scope.list.indexOf(a.project) - scope.list.indexOf(b.project));
+    return { kind, projects: out, partial: scope.partial, projectCount: scope.total, errors };
+  });
+
+  // 標籤選項；伺服器不提供標籤清單時回傳 supported:false（面板改為直接輸入標籤）
+  orca.panels.handle('tfs.listTags', async (input = {}) => {
+    const cfg = await loadConfig(orca);
+    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
+    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
+    const scope = metaProjects(cfg, wanted, projects, PATH_PROJECT_CAP);
+    const tags = new Map();
+    const errors = [];
+    let ok = 0;
+    await mapLimit(scope.list, 6, async (p) => {
+      try {
+        const r = await fetchTags(cfg, p, projects.find((x) => x.name === p)?.id);
+        ok++;
+        for (const t of r.tags) if (!tags.has(t.toLowerCase())) tags.set(t.toLowerCase(), t);
+      } catch (e) {
+        errors.push({ project: p, message: e.message });
       }
     });
-    states.sort((a, b) => (ORDER[a.category] ?? 1.5) - (ORDER[b.category] ?? 1.5));
-    return { types, states, sampledProjects: samples };
+    return {
+      supported: ok > 0 || scope.list.length === 0,
+      tags: [...tags.values()].sort((a, b) => a.localeCompare(b, 'zh-Hant')),
+      partial: scope.partial,
+      errors
+    };
   });
 
   orca.panels.handle('tfs.listWorkItems', async (input = {}) => {
@@ -619,12 +934,15 @@ export default function activate(orca) {
       return { items: found, projects, total: found.length, loaded: found.length, truncated: false, exactId: targetId, notFound };
     }
 
-    // 只選了互相矛盾的條件（例如已結案模式卻沒有狀態），WIQL 仍可處理，不需特判
-    const types = q.types.length ? q.types : DEFAULT_TYPES;
-    const closedByType = q.states.length || q.stateMode === 'all'
-      ? new Map()
-      : await closedStatesByType(cfg, types, sampleProjects(cfg, q.projects, projects));
-    const query = buildWiql(q, closedByType);
+    // 類型與狀態分類依查詢的專案動態取得（類型不限時排除各專案的隱藏類型）
+    const typeScope = metaProjects(cfg, q.projects, projects, TYPE_PROJECT_CAP);
+    const typeMeta = await collectTypes(cfg, typeScope.list);
+    let stateInfo = new Map();
+    if (!q.states.length && q.stateMode !== 'all') {
+      const stateScope = metaProjects(cfg, typeScope.list, projects, STATE_PROJECT_CAP);
+      stateInfo = (await collectStates(cfg, q.types, typeMeta.byProject, stateScope.list)).stateInfo;
+    }
+    const query = buildWiql(q, stateInfo, { hiddenTypes: typeMeta.hidden });
 
     // 單一專案用專案層級端點；多個或全部專案用 Collection 層級端點
     const wiqlPath = q.projects.length === 1
@@ -641,7 +959,7 @@ export default function activate(orca) {
     const total = ids.length;
     // 恰好等於查詢上限，代表實際可能更多（伺服器已在上限截斷）
     const queryLimitReached = total >= WIQL_MAX_IDS;
-    const base = { projects, sort: q.sort, stateMode: q.stateMode, sortedBy: 'server' };
+    const base = { projects, sort: q.sort, stateMode: q.stateMode, sortedBy: 'server', filteredBy: 'server' };
     if (total === 0) {
       return { ...base, items: [], total: 0, loaded: 0, truncated: false };
     }
@@ -753,7 +1071,7 @@ export default function activate(orca) {
 
     if (input.assignToMe) {
       try {
-        const conn = await tfsRequest(cfg, `_apis/connectionData?api-version=${encodeURIComponent(cfg.apiVersion)}`);
+        const conn = await fetchConnectionData(cfg);
         const userName = conn?.authenticatedUser?.providerDisplayName || conn?.authenticatedUser?.customDisplayName;
         if (userName) {
           patch.push({ op: 'add', path: '/fields/System.AssignedTo', value: userName });

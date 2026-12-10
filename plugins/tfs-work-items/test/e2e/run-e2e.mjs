@@ -14,11 +14,14 @@ const results = [];
 let h;
 let browser;
 let page;
+let trace = ''; // 最後一個動作，逾時時用來定位
 
 async function step(name, fn) {
   const t = Date.now();
   try {
-    await fn();
+    let timer;
+    await Promise.race([fn(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`步驟逾時（90 秒）：${trace}`)), 90000); })]);
+    clearTimeout(timer);
     results.push({ name, ok: true, ms: Date.now() - t });
     console.log(`✔ ${name}`);
   } catch (err) {
@@ -40,7 +43,7 @@ const settle = async () => {
 const popRows = () => page.eval(`return [...document.querySelectorAll('#pk-pop .pk-row')].map((r) => ({ text: r.querySelector('.pk-main').textContent, checked: r.classList.contains('checked'), sec: r.previousElementSibling && r.previousElementSibling.classList.contains('pk-sec') ? r.previousElementSibling.textContent : null }));`);
 const clickRow = (label) => page.eval(`const r = [...document.querySelectorAll('#pk-pop .pk-row')].find((x) => x.querySelector('.pk-main').textContent === ${JSON.stringify(label)}); if (!r) throw new Error('找不到選項 ' + ${JSON.stringify(label)}); r.click();`);
 const closePop = () => page.eval(`document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); document.querySelector('#content').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));`);
-const shot = (name) => page.screenshot(path.join(OUT, `${name}.png`));
+const shot = (name) => { trace = `截圖 ${name}`; return page.screenshot(path.join(OUT, `${name}.png`)); };
 const noHScroll = async (label) => {
   const [sw, cw] = await page.eval(`return [document.documentElement.scrollWidth, document.documentElement.clientWidth];`);
   assert.ok(sw <= cw, `${label}：出現水平捲軸（${sw} > ${cw}）`);
@@ -70,7 +73,9 @@ try {
     assert.match(await text('#pk-project'), /Orca：shop-web/);
     assert.match(lastWiql().path, /\/WebShop\/_apis\/wit\/wiql/);
     const ids = await listIds();
-    const expected = h.tfs.items.filter((i) => i.project === 'WebShop' && i.state !== '已關閉' && ['Task', 'Bug'].includes(i.type) && i.assignedTo?.uniqueName === 'CORP\\me');
+    // 類型不再寫死 Task、Bug：預設查全部類型
+    const expected = h.tfs.items.filter((i) => i.project === 'WebShop' && i.state !== '已關閉' && i.assignedTo?.uniqueName === 'CORP\\me');
+    assert.ok(!/'Task', 'Bug'/.test(lastWiql().query), 'WIQL 不寫死 Task、Bug');
     assert.equal(ids.length, expected.length);
     await shot('01-main-auto-link');
   });
@@ -223,7 +228,7 @@ try {
   });
 
   await step('排序：五種欄位與升降冪，結果與全部符合工項排序後一致、穩定', async () => {
-    // 先擴大範圍：全部專案、全部人員、全部狀態、Task＋Bug
+    // 先擴大範圍：全部專案、全部人員、全部狀態、全部類型
     await page.click('#pk-project');
     await clickRow('全部專案');
     await page.click('#pk-type');
@@ -233,7 +238,7 @@ try {
     await clickRow('全部狀態');
     await closePop();
     await settle();
-    const all = h.tfs.items.filter((i) => ['Task', 'Bug'].includes(i.type));
+    const all = h.tfs.items.slice(); // 類型不限
     const cmp = {
       changed: (a, b) => a.changed.localeCompare(b.changed) || a.id - b.id,
       created: (a, b) => a.created.localeCompare(b.created) || a.id - b.id,
@@ -278,6 +283,49 @@ try {
     await settle();
   });
 
+  await step('動態工項類型：依 TFS 回傳列出各專案類型（跨專案去重），自訂類型的圖示與顏色、詳情頁都正確', async () => {
+    await page.click('#pk-type');
+    await page.waitFor(`document.querySelectorAll('#pk-pop .pk-row').length >= 10`, { label: '類型選項' });
+    const names = (await popRows()).map((r) => r.text);
+    for (const n of ['Epic', 'Feature', 'User Story', 'Product Backlog Item', '需求', 'Task', 'Bug', 'Issue', 'Impediment', 'Test Case', '維運工單']) {
+      assert.ok(names.includes(n), `類型選單要有 ${n}`);
+    }
+    assert.equal(names.length, new Set(names).size, '類型名稱不重複');
+    const taskSub = await page.eval(`return [...document.querySelectorAll('#pk-pop .pk-row')].find((x) => x.querySelector('.pk-main').textContent === 'Task').querySelector('.pk-sub').textContent;`);
+    assert.equal(taskSub, '6 個專案');
+    await popInViewport();
+    await shot('17-type-dynamic');
+    for (const n of ['Epic', 'User Story', 'Test Case', '維運工單']) await clickRow(n);
+    await closePop();
+    await settle();
+    const want = ['Epic', 'User Story', 'Test Case', '維運工單'];
+    const expected = h.tfs.items.filter((i) => want.includes(i.type)).map((i) => i.id).sort((a, b) => a - b);
+    assert.deepEqual((await listIds()).sort((a, b) => a - b), expected);
+    assert.match(lastWiql().query, /\[System\.WorkItemType\] IN \('Epic', 'User Story', 'Test Case', '維運工單'\)/);
+    const icons = await page.eval(`return Object.fromEntries([...document.querySelectorAll('.wi .wi-type')].map((e) => [e.title, [e.className, e.style.getPropertyValue('--type-c')]]));`);
+    assert.match(icons.Epic[0], /is-epic/);
+    assert.match(icons['User Story'][0], /is-story/);
+    assert.match(icons['Test Case'][0], /is-test/);
+    assert.match(icons['維運工單'][0], /is-custom/);
+    assert.equal(icons['維運工單'][1], '#339933', '自訂類型使用 TFS 回傳的顏色');
+    await page.click('[data-view="detailed"]');
+    await shot('18-type-list');
+    await page.click('[data-view="compact"]');
+    // 各種類型的詳情頁都能正常開啟
+    for (const t of ['Test Case', '維運工單']) {
+      await page.eval(`[...document.querySelectorAll('.wi')].find((e) => e.querySelector('.wi-type').title === ${JSON.stringify(t)}).click();`);
+      await page.waitFor(`!document.querySelector('#view-detail').classList.contains('hidden')`);
+      assert.match(await text('#detail-badges'), new RegExp(t));
+      assert.ok((await text('#detail-title')).length > 0);
+      await page.click('#btn-close-detail');
+    }
+    await page.click('#pk-type');
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '清除').click();`);
+    await closePop();
+    await settle();
+    assert.equal(await text('#pk-type .pk-label'), '全部類型');
+  });
+
   await step('查詢競態：快速切換條件時，只採用最後一次查詢結果', async () => {
     // 讓「Bug」查詢延遲 1.2 秒，之後的「Task」查詢立即回應
     h.state.delay = (req, url, body) => (url.pathname.endsWith('/wiql') && /WorkItemType\] = 'Bug'/.test(body) ? 1200 : 0);
@@ -295,17 +343,39 @@ try {
     h.state.delay = null;
   });
 
-  await step('指派對象：未指派與指定人員', async () => {
+  await step('人員搜尋：依姓名、Email 搜尋 TFS 人員，同名以帳號區分，指派對象多人選取', async () => {
     await page.click('#pk-assignee');
+    await clickRow('全部人員');
     await clickRow('未指派');
+    const typeIn = (v) => page.eval(`const i = document.querySelector('#pk-pop .pk-search input'); i.value = ${JSON.stringify(v)}; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    await typeIn('王小');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-sub')].some((e) => e.textContent.includes('ming.wang@corp.example'))`, { label: '人員搜尋結果' });
+    const found = await page.eval(`return [...document.querySelectorAll('#pk-pop .pk-row')].filter((r) => r.querySelector('.pk-main').textContent === '王小明').map((r) => r.querySelector('.pk-sub').textContent);`);
+    assert.deepEqual(found, ['CORP\\ming · ming@corp.example', 'CORP\\ming2 · ming.wang@corp.example'], '同名人員以帳號與 Email 區分');
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-row')].find((r) => (r.querySelector('.pk-sub')?.textContent || '').startsWith('CORP\\\\ming2')).click();`);
+    await popInViewport();
+    await shot('19-people-search');
+    await typeIn('mei.chen');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-main')].some((e) => e.textContent === '陳美華')`, { label: '以 Email 搜尋' });
+    await clickRow('陳美華');
+    assert.match(await text('#pk-pop .pk-count'), /已選 3 項（其中人員 2 位）/);
+    await typeIn('');
+    const sections = await page.eval(`return [...document.querySelectorAll('#pk-pop .pk-sec')].map((s) => s.textContent);`);
+    assert.ok(sections.includes('已選取（2 位）'), `已選取區：${sections}`);
+    await closePop();
     await settle();
-    assert.match(lastWiql().query, /\[System\.AssignedTo\] = ''/);
-    await page.click('#pk-assignee');
-    await clickRow('王小明');
-    await settle();
-    assert.match(lastWiql().query, /\[System\.AssignedTo\] = '王小明 <CORP\\ming>'/);
-    const who = await page.eval(`return [...new Set(${'[...document.querySelectorAll(".wi")]'}.map((e) => e.dataset.id))].length;`);
-    assert.ok(who > 0);
+    assert.match(lastWiql().query, /\(\[System\.AssignedTo\] = '' OR \[System\.AssignedTo\] IN \('王小明 <CORP\\ming2>', '陳美華 <CORP\\mei>'\)\)/);
+    const types = await page.eval(`return document.querySelector('#pk-type .pk-label').textContent;`);
+    const ids = (await listIds()).sort((a, b) => a - b);
+    const expected = h.tfs.items
+      .filter((i) => (types === '全部類型' || i.type === types) && (!i.assignedTo || ['CORP\\ming2', 'CORP\\mei'].includes(i.assignedTo.uniqueName)))
+      .map((i) => i.id).sort((a, b) => a - b);
+    assert.deepEqual(ids, expected);
+    assert.ok(!(await listIds()).some((id) => h.tfs.items.find((i) => i.id === id).assignedTo?.uniqueName === 'CORP\\ming'), '另一位同名的王小明不會混入');
+    assert.equal(await text('#pk-assignee .pk-label'), '未指派 等 3 項');
+    await sleep(400);
+    const recent = h.state.storage.get('panelPrefs.v2').recentPeople.map((p) => p.account);
+    assert.deepEqual(recent.slice(0, 2), ['CORP\\mei', 'CORP\\ming2'], '最近選過的人員已保存');
   });
 
   await step('Orca 專案切換：有關聯自動帶入、其他條件保留；未關聯不切換', async () => {
@@ -487,12 +557,113 @@ try {
     assert.deepEqual(groups2, groups, '配色不變');
   });
 
+  await step('進階篩選：預設收合；建立者、優先權、Iteration、Area、標籤、建立與更新時間可組合，由伺服器端篩選', async () => {
+    assert.ok(await page.eval(`return document.querySelector('#adv-grid').classList.contains('hidden');`), '預設收合');
+    assert.ok(await page.eval(`return document.querySelector('#adv-count').classList.contains('hidden');`));
+    await page.click('#pk-type');
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '清除').click();`);
+    await closePop();
+    await page.click('#btn-adv');
+    assert.equal(await page.eval(`return document.querySelector('#btn-adv').getAttribute('aria-expanded');`), 'true');
+    const typeIn = (v) => page.eval(`const i = document.querySelector('#pk-pop .pk-search input'); i.value = ${JSON.stringify(v)}; i.dispatchEvent(new InputEvent('input', { bubbles: true }));`);
+    // 建立者：我建立的 ＋ 搜尋帳號 yating
+    await page.click('#pk-creator');
+    await clickRow('我建立的');
+    await typeIn('yating');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-main')].some((e) => e.textContent === 'Lin Ya-Ting')`, { label: '以帳號搜尋' });
+    await clickRow('Lin Ya-Ting');
+    await closePop();
+    // 優先權 1、2
+    await page.click('#pk-priority');
+    await clickRow('1（最高）');
+    await clickRow('2');
+    await closePop();
+    // Iteration：三個專案的 Release 1
+    await page.click('#pk-iteration');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-main')].some((e) => e.textContent === 'Release 1')`, { label: 'Iteration 路徑' });
+    const clickIn = (sec, label) => page.eval(`
+      let cur = null; let hit = null;
+      for (const n of document.querySelectorAll('#pk-pop .pk-list > *')) {
+        if (n.classList.contains('pk-sec')) cur = n.textContent;
+        else if (cur === ${JSON.stringify(sec)} && n.classList.contains('pk-row') && n.querySelector('.pk-main').textContent === ${JSON.stringify(label)}) { hit = n; break; }
+      }
+      if (!hit) throw new Error('找不到 ' + ${JSON.stringify(sec + ' / ' + label)});
+      hit.click();`);
+    for (const sec of ['電商前台網站', '行動 App', '帳務與發票']) await clickIn(sec, 'Release 1');
+    assert.match(await text('#pk-pop .pk-count'), /已選 3 個路徑/);
+    await popInViewport();
+    await shot('20-iteration-picker');
+    await closePop();
+    // Area：選單列出各專案的 Area 路徑（此步驟不加入條件）
+    await page.click('#pk-area');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-main')].some((e) => e.textContent === '前端')`, { label: 'Area 路徑' });
+    await closePop();
+    // 標籤：緊急、UI（符合任一）
+    await page.click('#pk-tags');
+    await page.waitFor(`[...document.querySelectorAll('#pk-pop .pk-main')].some((e) => e.textContent === '緊急')`, { label: '標籤選項' });
+    await clickRow('緊急');
+    await clickRow('UI');
+    await closePop();
+    // 建立時間：自訂區間；最後更新：近 7 天
+    await page.click('#pk-created');
+    await clickRow('自訂區間');
+    await page.eval(`const [a, b] = document.querySelectorAll('#pk-pop .pk-dates input'); a.value = '2026-10-01'; a.dispatchEvent(new Event('change', { bubbles: true })); b.value = '2026-11-30'; b.dispatchEvent(new Event('change', { bubbles: true }));`);
+    assert.match(await page.eval(`return [...document.querySelectorAll('#pk-pop .pk-sub')].map((e) => e.textContent).join('|');`), /2026\/10\/01–2026\/11\/30/);
+    await closePop();
+    await page.click('#pk-changed');
+    await clickRow('近 7 天');
+    await settle();
+    await shot('21-advanced-open');
+    const q = lastWiql().query;
+    assert.match(q, /\(\[System\.CreatedBy\] = @Me OR \[System\.CreatedBy\] = 'Lin Ya-Ting <CORP\\yating>'\)/);
+    assert.match(q, /\[Microsoft\.VSTS\.Common\.Priority\] IN \(1, 2\)/);
+    assert.match(q, /\[System\.IterationPath\] UNDER 'WebShop\\Release 1'/);
+    assert.match(q, /\(\[System\.Tags\] CONTAINS '緊急' OR \[System\.Tags\] CONTAINS 'UI'\)/);
+    assert.match(q, /\[System\.CreatedDate\] >= '2026-10-01' AND \[System\.CreatedDate\] < '2026-12-01'/);
+    assert.match(q, /\[System\.ChangedDate\] >= @Today - 7/);
+    const tags = (i) => String(i.tags || '').split(';').map((t) => t.trim());
+    const expected = h.tfs.items.filter((i) => ['CORP\\me', 'CORP\\yating'].includes(i.createdBy.uniqueName) && [1, 2].includes(i.priority)
+      && ['WebShop', 'Mobile', 'Billing'].some((p) => i.iteration.startsWith(`${p}\\Release 1\\`)) && (tags(i).includes('緊急') || tags(i).includes('UI'))
+      && i.created >= '2026-10-01' && i.created < '2026-12-01'
+      && Date.parse(i.changed) >= Date.parse('2026-12-03T00:00:00Z')).map((i) => i.id).sort((a, b) => a - b);
+    assert.ok(expected.length > 0, '測試資料要有符合的工項');
+    assert.deepEqual((await listIds()).sort((a, b) => a - b), expected);
+    // 收合後仍顯示生效的條件數
+    await page.click('#btn-adv');
+    assert.ok(await page.eval(`return document.querySelector('#adv-grid').classList.contains('hidden');`));
+    assert.equal(await text('#adv-count'), '6');
+    await sleep(200); // 等箭頭動畫結束再截圖
+    assert.match(await text('#list-scope'), /9 項篩選/, '進階條件逐項計入篩選數');
+    assert.match(await text('#adv-summary'), /建立者：我建立的、Lin Ya-Ting；優先權 1、2；Iteration：Release 1 等 3 個；標籤：緊急、UI（任一）；建立：2026\/10\/01–2026\/11\/30；更新：近 7 天/);
+    await shot('22-advanced-collapsed');
+    // 詳情頁顯示建立者與標籤
+    await page.click('.wi');
+    await page.waitFor(`!document.querySelector('#view-detail').classList.contains('hidden')`);
+    assert.match(await text('#detail-info'), /建立者/);
+    assert.ok(await page.eval(`return document.querySelectorAll('#detail-info .tag-chip').length > 0;`), '顯示標籤');
+    await shot('25-detail-tags');
+    await page.click('#btn-close-detail');
+    // 重新開啟（Worker 重新啟動、清掉 localStorage）：進階條件與收合狀態都恢復
+    await sleep(500);
+    await page.eval(`localStorage.clear();`);
+    await h.restartWorker();
+    await openPanel();
+    assert.equal(await text('#adv-count'), '6', '進階條件保存');
+    assert.ok(await page.eval(`return document.querySelector('#adv-grid').classList.contains('hidden');`), '收合狀態保存');
+    const q2 = lastWiql().query;
+    for (const re of [/CreatedBy\] = 'Lin Ya-Ting <CORP\\yating>'/, /Priority\] IN \(1, 2\)/, /UNDER 'Billing\\Release 1'/, /CONTAINS 'UI'/, /CreatedDate\] < '2026-12-01'/, /ChangedDate\] >= @Today - 7/]) {
+      assert.match(q2, re);
+    }
+  });
+
   await step('清除篩選：恢復預設條件（排序保留）', async () => {
     assert.ok(!(await page.eval(`return document.querySelector('#btn-clear-filters').classList.contains('hidden');`)));
     await page.click('#btn-clear-filters');
     await settle();
     assert.match(await text('#pk-project .pk-label'), /Orca：erp-core/, '自動關聯中：預設範圍是目前 Orca 專案');
-    assert.equal(await text('#pk-type .pk-label'), 'Task、Bug');
+    assert.equal(await text('#pk-type .pk-label'), '全部類型');
+    assert.ok(await page.eval(`return document.querySelector('#adv-count').classList.contains('hidden');`), '進階條件也一併清除');
+    assert.ok(!/Priority|IterationPath|Tags|CreatedBy|CreatedDate\] >=/.test(lastWiql().query));
     assert.equal(await text('#pk-state .pk-label'), '未結案');
     assert.equal(await text('#pk-assignee .pk-label'), '指派給我');
     assert.equal(await text('#sort-label'), '工項標題', '排序不是篩選條件，保留');
@@ -512,6 +683,15 @@ try {
     await popInViewport();
     await noHScroll('280px 選單開啟');
     await closePop();
+    // 進階篩選展開後仍不出現水平捲軸；人員選單不超出畫面
+    await page.click('#btn-adv');
+    await noHScroll('280px 進階篩選');
+    await page.click('#pk-creator');
+    await popInViewport();
+    await sleep(200);
+    await shot('23-narrow-280-advanced');
+    await closePop();
+    await page.click('#btn-adv');
     // 搜尋欄位於底部附近時，選單往上展開
     await openPanel({ width: 360, height: 760, theme: 'light' });
     await shot('14-light-main');
@@ -519,6 +699,17 @@ try {
     await shot('15-light-project-picker');
     await popInViewport();
     await closePop();
+    await page.click('#btn-adv');
+    await page.click('#pk-priority');
+    await clickRow('1（最高）');
+    await closePop();
+    await settle();
+    await shot('24-light-advanced');
+    await page.click('#pk-priority');
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '清除').click();`);
+    await closePop();
+    await page.click('#btn-adv');
+    await settle();
     await page.click('#btn-settings');
     await page.waitFor(`document.querySelectorAll('#links-list .link-row').length === 3`);
     await page.eval(`document.querySelector('#links-section').scrollIntoView();`);

@@ -47,18 +47,24 @@ test('單一專案仍用專案層級端點（與第一階段相同）', async ()
   assert.ok(tfs.log.some((r) => r.path.endsWith('/ProjB/_apis/wit/wiql')));
 });
 
-test('類型多選：未選 = Task、Bug；選了其他類型就照選擇查詢', async () => {
+test('類型多選：未選 = 不限類型（只排除隱藏類型）；選了就照選擇查詢', async () => {
   const items = makeItems({ perProject: { ProjA: 60 } });
-  items[0].type = '需求';
-  items[0].state = '作用中';
-  const { list } = await boot(items);
-  const none = await list({ assignee: 'all', types: [] });
-  assert.ok(none.items.every((i) => ['Task', 'Bug'].includes(i.type)));
+  Object.assign(items[0], { type: '需求', state: '作用中' });
+  Object.assign(items[1], { type: 'Test Case', state: '作用中' });
+  Object.assign(items[2], { type: 'Shared Steps', state: '作用中' });
+  const { tfs, list } = await boot(items);
+  const none = await list({ assignee: 'all', types: [], stateMode: 'all' });
+  assert.equal(none.total, items.length - 1, '不限類型：含需求與 Test Case，只排除 HiddenCategory 的 Shared Steps');
+  assert.ok(!none.items.some((i) => i.type === 'Shared Steps'));
+  assert.match(JSON.parse(tfs.log.find((r) => r.path.endsWith('/wiql')).body).query, /\[System\.WorkItemType\] NOT IN \([^)]*'Shared Steps'/);
+  assert.ok(!/'Task', 'Bug'/.test(JSON.parse(tfs.log.find((r) => r.path.endsWith('/wiql')).body).query), '不再寫死 Task、Bug');
   const req = await list({ assignee: 'all', types: ['需求'] });
   assert.deepEqual(ids(req), [items[0].id]);
   const bugAndReq = await list({ assignee: 'all', types: ['Bug', '需求'] });
   assert.ok(bugAndReq.items.every((i) => ['Bug', '需求'].includes(i.type)));
   assert.ok(bugAndReq.items.some((i) => i.type === '需求') && bugAndReq.items.some((i) => i.type === 'Bug'));
+  // 明確選了隱藏類型也照查
+  assert.deepEqual(ids(await list({ assignee: 'all', types: ['Shared Steps'] })), [items[2].id]);
 });
 
 test('專案＋類型＋狀態同時多選', async () => {
@@ -105,11 +111,13 @@ test('自訂狀態名稱也能依分類判斷（不靠固定英文名稱）', as
   assert.ok(closed.items.length > 0 && closed.items.every((i) => i.state === '結案歸檔'));
 });
 
-test('篩選選項：回傳類型（排除 Test Case）與狀態分類', async () => {
+test('篩選選項：類型由 TFS 動態取得（含顏色、Test Case，排除隱藏類型）與狀態分類', async () => {
   const { call } = await boot(makeItems());
   const res = await call('tfs.listFilterOptions', { projects: ['ProjA'] });
-  assert.ok(res.types.includes('Task') && res.types.includes('Bug') && res.types.includes('需求'));
-  assert.ok(!res.types.includes('Test Case'));
+  const names = res.types.map((t) => t.name);
+  assert.deepEqual(names.sort(), ['Bug', 'Task', 'Test Case', '需求'].sort());
+  assert.equal(res.types.find((t) => t.name === 'Bug').color, '#CC293D');
+  assert.ok(res.hiddenTypes.includes('Shared Steps'));
   assert.deepEqual(res.states.map((s) => [s.name, s.closed]), [['已提議', false], ['作用中', false], ['已解決', false], ['已關閉', true]]);
 });
 
@@ -163,7 +171,11 @@ test('指派對象：指派給我、未指派、指定人員', async () => {
 
 test('舊參數 scope / type / project / state 仍相容', () => {
   const q = normalizeListInput({ scope: 'all', type: 'Bug', project: 'P1', state: '作用中' });
-  assert.deepEqual([q.assignee, q.types, q.projects, q.states], ['all', ['Bug'], ['P1'], ['作用中']]);
+  assert.deepEqual([q.assignees, q.types, q.projects, q.states], [{ me: false, none: false, people: [] }, ['Bug'], ['P1'], ['作用中']]);
+  assert.deepEqual(normalizeListInput({ type: 'All' }).types, [], '舊參數 All = 不限類型');
+  assert.deepEqual(normalizeListInput({}).assignees, { me: true, none: false, people: [] }, '沒有指定時是指派給我');
+  assert.deepEqual(normalizeListInput({ assignee: 'person', person: { name: '王小明', id: 'CORP\\ming' } }).assignees.people,
+    [{ name: '王小明', account: 'CORP\\ming', id: '', mail: '' }], '第二階段初版的 person.id 是帳號');
   const d = normalizeListInput({ project: '__ALL__' }, { project: 'Def' });
   assert.deepEqual(d.projects, []);
   assert.deepEqual(normalizeListInput({}, { project: 'Def' }).projects, ['Def'], '沒傳 project 時用預設專案（第一階段行為）');

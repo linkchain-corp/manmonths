@@ -33,7 +33,14 @@ export async function launchBrowser() {
     port,
     async newPage() {
       const target = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' }).then((r) => r.json());
-      return connectPage(target.webSocketDebuggerUrl);
+      const page = await connectPage(target.webSocketDebuggerUrl);
+      // 關閉分頁（不只是斷線），否則面板的 SSE 連線會累積，超過瀏覽器每個主機 6 條連線的上限
+      const disconnect = page.close;
+      page.close = () => {
+        disconnect();
+        fetch(`http://127.0.0.1:${port}/json/close/${target.id}`).catch(() => {});
+      };
+      return page;
     },
     async close() {
       proc.kill();
@@ -65,7 +72,9 @@ async function connectPage(wsUrl) {
   };
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     const n = ++id;
-    pending.set(n, { resolve, reject });
+    // 頁面卡住（例如無窮迴圈）時不要讓測試無限等待
+    const timer = setTimeout(() => { pending.delete(n); reject(new Error(`CDP 逾時：${method} ${String(params.expression || '').slice(0, 120)}`)); }, 30000);
+    pending.set(n, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
     ws.send(JSON.stringify({ id: n, method, params }));
   });
   await send('Page.enable');
@@ -81,7 +90,7 @@ async function connectPage(wsUrl) {
     async goto(url) {
       const loaded = new Promise((r) => listeners.push((m) => { if (m.method === 'Page.loadEventFired') r(); }));
       await send('Page.navigate', { url });
-      await loaded;
+      await Promise.race([loaded, sleep(20000).then(() => { throw new Error(`頁面載入逾時：${url}`); })]);
     },
     async eval(expr) {
       const res = await send('Runtime.evaluate', { expression: `(async () => { ${expr} })()`, awaitPromise: true, returnByValue: true });
@@ -97,6 +106,7 @@ async function connectPage(wsUrl) {
       throw new Error(`等待逾時：${label}`);
     },
     async click(selector) {
+      page.lastAction = `click ${selector}`;
       await page.eval(`const e = document.querySelector(${JSON.stringify(selector)}); if (!e) throw new Error('找不到 ' + ${JSON.stringify(selector)}); e.click();`);
     },
     async screenshot(file) {

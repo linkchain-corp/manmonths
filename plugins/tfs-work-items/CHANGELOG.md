@@ -14,6 +14,11 @@
 - 最近搜尋紀錄（最多 10 筆，可刪除、清除）。
 - Orca 專案與 TFS 專案關聯：手動關聯（一對多）、不關聯、Git remote 精確自動偵測、可關閉的自動切換。
 - 查詢條件與偏好存於 `storage:own` 並於重開後還原；新增權限 `storage:own` 與 `workspace.changed` 事件。
+- 移除查詢寫死的 Task、Bug：工項類型與狀態依專案向 TFS 動態取得並跨專案合併去重，支援 Epic、Feature、User Story、PBI、Requirement、Issue、Test Case 與自訂類型；類型不限時排除 HiddenCategory 的隱藏類型。新增工項仍只支援 Task、Bug。
+- 指派對象改為多選（目前登入者、未指派、指定人員），新增建立者篩選；人員依姓名、帳號、Email 向 TFS 搜尋（identities，不支援時改用 Identity Picker），以帳號區分同名者。
+- 新增可收合的進階篩選：建立者、優先權、Iteration Path、Area Path、標籤、建立時間與最後更新時間區間；全部由 WIQL 在伺服器端篩選，收合時仍顯示生效的條件數。
+- 詳情頁新增建立者與標籤；各種工項類型有對應的圖示與顏色。
+- 修正新增工項勾選「指派給我」時，地端 TFS 的 `connectionData` 因帶 api-version 回傳 HTTP 400。
 - 新增 `worker/query.mjs`、`worker/orca-links.mjs` 與對應測試、模擬 Orca Host 的端對端介面測試。
 
 ## 1.4.0
