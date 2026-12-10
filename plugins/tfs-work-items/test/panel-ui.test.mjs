@@ -178,3 +178,40 @@ test('第二階段追加：最近選過的人員依帳號去重、最多 15 位�
   assert.equal(prefs.advOpen, true);
   assert.equal(UI.normalizePrefs({}).advOpen, false, '進階篩選預設收合');
 });
+
+test('個人化專案配色：預設多色＋藍色；無效值回到預設；切換模式不影響專案顏色分配、排序、別名與收藏', () => {
+  const d = UI.normalizePrefs(null);
+  assert.equal(d.colorMode, 'multi', '預設維持多色模式');
+  assert.equal(d.colorHue, 'blue');
+  assert.deepEqual([...UI.COLOR_MODES], ['multi', 'tonal', 'uniform']);
+  assert.deepEqual([...UI.COLOR_HUES], ['blue', 'teal', 'green', 'amber', 'orange', 'rose', 'purple', 'magenta', 'gray']);
+  const bad = UI.normalizePrefs({ colorMode: 'rainbow', colorHue: 'pink' });
+  assert.equal(bad.colorMode, 'multi');
+  assert.equal(bad.colorHue, 'blue');
+  const base = { projectColors: { A: 3, B: 5 }, projectOrder: ['B', 'A'], favorites: ['A'], collapsed: ['B'] };
+  for (const mode of UI.COLOR_MODES) {
+    for (const hue of UI.COLOR_HUES) {
+      const p = UI.normalizePrefs({ ...base, colorMode: mode, colorHue: hue });
+      assert.equal(p.colorMode, mode);
+      assert.equal(p.colorHue, hue);
+      assert.deepEqual({ ...p.projectColors }, { A: 3, B: 5 }, '原本的多色分配要保留，切回多色時恢復');
+      assert.deepEqual([...p.projectOrder], ['B', 'A']);
+      assert.deepEqual([...p.favorites], ['A']);
+      assert.deepEqual([...p.collapsed], ['B']);
+    }
+  }
+});
+
+test('個人化專案配色：CSS 只覆寫專案識別色，不動語意配色；9 個色系都有深淺主題變數', () => {
+  const css = read('panel.css');
+  const rules = css.split('/* 第三階段：個人化專案配色')[1].split('/* 設定頁：專案配色 */')[0];
+  for (const m of rules.matchAll(/\{([^}]*)\}/g)) {
+    for (const decl of m[1].split(';').map((x) => x.trim()).filter(Boolean)) {
+      assert.match(decl, /^--(pc|hue|pc-mix-bg):/, `配色規則只能設定專案色變數：${decl}`);
+    }
+  }
+  for (const h of UI.COLOR_HUES.filter((x) => x !== 'blue')) assert.ok(rules.includes(`[data-pc-hue="${h}"]`), h);
+  assert.equal((css.match(/--p8:/g) || []).length, 2, '灰色色系要有深色與淺色版本');
+  const html = read('index.html');
+  for (const id of ['pc-mode', 'pc-hues', 'pc-preview', 'btn-pc-reset']) assert.ok(html.includes(`id="${id}"`), id);
+});

@@ -132,6 +132,11 @@
   const orderSummary = $('order-summary');
   const orderList = $('order-list');
   const btnOrderReset = $('btn-order-reset');
+  const pcModeSeg = $('pc-mode');
+  const pcHues = $('pc-hues');
+  const pcHueHint = $('pc-hue-hint');
+  const pcPreview = $('pc-preview');
+  const btnPcReset = $('btn-pc-reset');
 
   // 效能與快取（設定頁）
   const cfgCacheEnabled = $('cfg-cache-enabled');
@@ -350,6 +355,99 @@
     return Number.isInteger(idx) ? `pc-${idx}` : 'pc-0';
   }
 
+  // ---- 第三階段追加：個人化專案配色（只改 body 的 data 屬性，由 CSS 套用；不重繪清單、不呼叫 TFS） ----
+  const COLOR_MODE_LABELS = { multi: '多色', tonal: '同色系', uniform: '統一' };
+  const COLOR_HUE_LABELS = {
+    blue: '藍色', teal: '青綠色', green: '綠色', amber: '琥珀色', orange: '橘色',
+    rose: '玫瑰色', purple: '紫色', magenta: '洋紅色', gray: '灰色'
+  };
+  const HUE_VARS = { blue: '--p0', teal: '--p1', green: '--p2', amber: '--p3', orange: '--p4', rose: '--p5', purple: '--p6', magenta: '--p7', gray: '--p8' };
+
+  function applyProjectColorPrefs() {
+    document.body.dataset.pcMode = prefs.colorMode;
+    document.body.dataset.pcHue = prefs.colorHue;
+  }
+
+  function setProjectColorPrefs(patch) {
+    prefs = { ...prefs, ...patch };
+    applyProjectColorPrefs();
+    savePrefs();
+    renderColorSettings();
+  }
+
+  function renderColorSettings() {
+    if (!pcModeSeg) return;
+    pcModeSeg.querySelectorAll('button[data-mode]').forEach((b) => {
+      const on = b.dataset.mode === prefs.colorMode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on ? 0 : -1;
+    });
+    const hueOn = prefs.colorMode !== 'multi';
+    if (!pcHues.childElementCount) {
+      for (const h of UI.COLOR_HUES) {
+        const b = el('button', 'pc-hue');
+        b.type = 'button';
+        b.dataset.hue = h;
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-label', COLOR_HUE_LABELS[h]);
+        b.title = COLOR_HUE_LABELS[h];
+        b.style.setProperty('--sw', `var(${HUE_VARS[h]})`);
+        pcHues.appendChild(b);
+      }
+    }
+    pcHues.querySelectorAll('button[data-hue]').forEach((b) => {
+      const on = b.dataset.hue === prefs.colorHue;
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on && hueOn ? 0 : -1;
+      b.disabled = !hueOn;
+    });
+    pcHues.classList.toggle('is-disabled', !hueOn);
+    pcHues.setAttribute('aria-disabled', String(!hueOn));
+    pcHueHint.textContent = hueOn
+      ? `目前：${COLOR_MODE_LABELS[prefs.colorMode]} · ${COLOR_HUE_LABELS[prefs.colorHue]}`
+      : '多色模式依專案自動分配 8 種色系；改用「同色系」或「統一」時才使用主要色系。';
+    btnPcReset.disabled = prefs.colorMode === 'multi' && prefs.colorHue === 'blue';
+    renderColorPreview();
+  }
+
+  // 預覽：用目前順序的前 4 個專案（沒有專案時用範例名稱），呈現分組標題（展開／收合）與工項卡片
+  function renderColorPreview() {
+    pcPreview.textContent = '';
+    const names = projects.length ? fullProjectOrder().slice(0, 4) : [];
+    const rows = names.length
+      ? names.map((n) => ({ label: projectLabelOf(n), cls: projectColorClass(n) }))
+      : ['專案 A', '專案 B', '專案 C', '專案 D'].map((label, i) => ({ label, cls: `pc-${i}` }));
+    rows.forEach((r, i) => {
+      const collapsed = i > 0;
+      const g = el('div', `pv-group ${r.cls}${collapsed ? ' is-collapsed' : ''}`);
+      g.setAttribute('aria-expanded', String(!collapsed));
+      g.setAttribute('aria-hidden', 'true');
+      g.appendChild(icon('chevron-right', 'chev'));
+      const text = el('span', 'g-text');
+      text.appendChild(el('span', 'g-label', r.label));
+      g.append(text, el('span', 'g-count', String(12 - i * 3)));
+      pcPreview.appendChild(g);
+      if (!collapsed) {
+        const card = el('div', `pv-card ${r.cls}`);
+        card.setAttribute('aria-hidden', 'true');
+        card.append(el('span', 'pdot'), el('span', '', '#1234 工項卡片的專案識別色'));
+        pcPreview.appendChild(card);
+      }
+    });
+  }
+
+  function onColorRadioKey(e, items, pick) {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault();
+    const list = [...items];
+    const cur = list.findIndex((b) => b.getAttribute('aria-checked') === 'true');
+    const step = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 1;
+    const next = list[(cur + step + list.length) % list.length];
+    pick(next);
+    next.focus();
+  }
+
   // 複製文字：Clipboard API → execCommand 備援
   async function copyText(text) {
     try {
@@ -470,6 +568,7 @@
     if (currentView === 'settings') {
       renderAliases();
       renderOrder();
+      renderColorPreview();
     }
   }
 
@@ -3091,7 +3190,7 @@
     prefs.projectOrder = next;
     savePrefs();
     renderList();
-    if (currentView === 'settings') renderOrder();
+    if (currentView === 'settings') { renderOrder(); renderColorPreview(); }
     if (announce) liveRegion.textContent = '已更新專案順序';
     return true;
   }
@@ -3664,6 +3763,7 @@
     showView('settings');
     renderAliases();
     renderOrder();
+    renderColorSettings();
     loadLinks();
     loadCacheStats();
   }
@@ -4112,6 +4212,22 @@
     btnLinksRefresh.addEventListener('click', () => loadLinks(true));
     setupAliasEvents();
     orderSearch.addEventListener('input', renderOrder);
+    pcModeSeg.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-mode]');
+      if (b && b.dataset.mode !== prefs.colorMode) setProjectColorPrefs({ colorMode: b.dataset.mode });
+    });
+    pcModeSeg.addEventListener('keydown', (e) => onColorRadioKey(e, pcModeSeg.querySelectorAll('button[data-mode]'),
+      (b) => setProjectColorPrefs({ colorMode: b.dataset.mode })));
+    pcHues.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-hue]');
+      if (b && !b.disabled && b.dataset.hue !== prefs.colorHue) setProjectColorPrefs({ colorHue: b.dataset.hue });
+    });
+    pcHues.addEventListener('keydown', (e) => onColorRadioKey(e, pcHues.querySelectorAll('button[data-hue]'),
+      (b) => setProjectColorPrefs({ colorHue: b.dataset.hue })));
+    btnPcReset.addEventListener('click', () => {
+      setProjectColorPrefs({ colorMode: 'multi', colorHue: 'blue' });
+      liveRegion.textContent = '已還原預設配色（多色）';
+    });
     btnOrderReset.addEventListener('click', () => {
       prefs.projectOrder = [];
       savePrefs();
@@ -4488,6 +4604,7 @@
     setupEvents();
     subscribeHostEvents();
     await loadPrefs();
+    applyProjectColorPrefs();
     setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
     showView('list');
     updateListBar();

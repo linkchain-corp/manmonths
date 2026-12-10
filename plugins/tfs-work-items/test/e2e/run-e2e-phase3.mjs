@@ -440,6 +440,100 @@ try {
     await page.click('#btn-close-detail');
   });
 
+  await step('個人化專案配色：三種模式即時套用、保存、不呼叫 TFS；不影響排序／別名／收藏／展開；切回多色恢復原色', async () => {
+    await resetQuery();
+    const collapsed = ALL.filter((n) => n !== 'Infra');
+    await rpc('prefs.set', { prefs: { ...(await prefsGet()), projectOrder: ['Infra', 'WebShop'], favorites: ['ERP'], collapsed, colorMode: 'multi', colorHue: 'blue' } });
+    const projects = (await rpc('tfs.listProjects')).projects;
+    const erp = projects.find((p) => p.name === 'ERP');
+    await rpc('aliases.set', { changes: [{ projectId: erp.id, alias: '企業核心' }] });
+    await openPanel();
+    const look = () => page.eval(`return [...document.querySelectorAll('.grp .group')].map((g) => { const c = getComputedStyle(g); return c.boxShadow + '|' + c.backgroundColor + '|' + c.color; });`);
+    const cardLook = () => page.eval(`return [...document.querySelectorAll('.wi.in-group')].slice(0, 3).map((g) => getComputedStyle(g).boxShadow);`);
+    const keys = await groupKeys();
+    const multi = await look();
+    const multiCards = await cardLook();
+    assert.equal(new Set(multi).size, keys.length, '多色：每個專案不同色');
+    const typeColor = await page.eval(`return getComputedStyle(document.querySelector('.wi .wi-type')).color;`);
+    const stateColor = await page.eval(`return getComputedStyle(document.querySelector('.wi .state')).color;`);
+    await page.click('#btn-settings');
+    await page.waitFor(`document.querySelector('#pc-preview .pv-group')`, { label: '配色預覽' });
+    await sleep(800);
+    const stats0 = await rpc('cache.stats');
+    const reqs0 = h.tfs.log.length;
+    await page.click('#pc-mode button[data-mode="tonal"]');
+    assert.equal(await page.eval(`return document.body.dataset.pcMode;`), 'tonal', '立即套用');
+    const pv = await page.eval(`return [...document.querySelectorAll('#pc-preview .pv-group')].map((g) => getComputedStyle(g).boxShadow);`);
+    assert.equal(new Set(pv).size, pv.length, '預覽：同色系仍可區分專案');
+    await page.click('#pc-hues button[data-hue="green"]');
+    await page.click('#pc-mode button[data-mode="uniform"]');
+    const pv2 = await page.eval(`return [...document.querySelectorAll('#pc-preview .pv-group')].map((g) => getComputedStyle(g).boxShadow);`);
+    assert.equal(new Set(pv2).size, 1, '預覽：統一模式同一顏色');
+    await sleep(500);
+    assert.equal(h.tfs.log.length, reqs0, '切換配色不呼叫 TFS');
+    assert.deepEqual(await rpc('cache.stats'), stats0, '切換配色不清除快取');
+    await page.click('#btn-close-settings');
+    await sleep(200);
+    const uni = await look();
+    assert.equal(new Set(uni).size, 1, '統一：所有專案同一色系與樣式');
+    assert.notDeepEqual(uni[0], multi[0]);
+    assert.equal(await page.eval(`return getComputedStyle(document.querySelector('.wi .wi-type')).color;`), typeColor, '工項類型顏色不變');
+    assert.equal(await page.eval(`return getComputedStyle(document.querySelector('.wi .state')).color;`), stateColor, '狀態顏色不變');
+    assert.deepEqual(await groupKeys(), keys, '專案順序不變');
+
+    let pr = await prefsGet();
+    assert.equal(pr.colorMode, 'uniform');
+    assert.equal(pr.colorHue, 'green');
+    assert.deepEqual(pr.projectOrder, ['Infra', 'WebShop']);
+    assert.deepEqual(pr.favorites, ['ERP']);
+    assert.deepEqual([...pr.collapsed].sort(), [...collapsed].sort());
+    assert.equal((await rpc('tfs.listProjects')).projects.find((p) => p.name === 'ERP').alias, '企業核心');
+
+    // 重新開啟：保留配色
+    await h.restartWorker();
+    await openPanel();
+    assert.equal(await page.eval(`return document.body.dataset.pcMode + '/' + document.body.dataset.pcHue;`), 'uniform/green');
+    assert.equal(new Set(await look()).size, 1);
+
+    // 同色系：同一色系但仍可區分
+    await rpc('prefs.set', { prefs: { ...(await prefsGet()), colorMode: 'tonal', colorHue: 'blue' } });
+    await openPanel();
+    const tonal = await look();
+    assert.equal(new Set(tonal).size, keys.length, '同色系：各專案深淺不同');
+
+    // 還原預設：回到多色，各專案恢復原本顏色
+    await page.click('#btn-settings');
+    await page.waitFor(`document.querySelector('#pc-preview .pv-group')`, { label: '配色預覽' });
+    await page.click('#btn-pc-reset');
+    await page.click('#btn-close-settings');
+    await sleep(200);
+    assert.equal(await page.eval(`return document.body.dataset.pcMode;`), 'multi');
+    assert.deepEqual(await look(), multi, '切回多色時恢復原本各專案的色彩');
+    assert.deepEqual(await cardLook(), multiCards, '工項卡片的專案識別色也恢復');
+    pr = await prefsGet();
+    assert.equal(pr.colorMode, 'multi');
+
+    // 截圖：三種模式 × 深色／淺色（清單與設定頁）
+    const modes = [['multi', 'blue'], ['tonal', 'blue'], ['uniform', 'teal']];
+    for (const theme of ['dark', 'light']) {
+      for (const [mode, hue] of modes) {
+        // 只展開一個專案，讓所有專案標題（展開／收合）與工項卡片都在畫面中
+        await rpc('prefs.set', { prefs: { ...(await prefsGet()), colorMode: mode, colorHue: hue, collapsed: ALL.filter((n) => n !== 'Mobile') } });
+        await openPanel({ theme, height: 1000 });
+        await page.eval(`document.querySelector('.wi.in-group')?.classList.add('selected');`);
+        await shot(`p3-10-color-${mode}-${theme}`);
+        await page.click('#btn-settings');
+        await page.waitFor(`document.querySelector('#pc-preview .pv-group')`, { label: '配色預覽' });
+        await page.eval(`document.querySelector('#appearance-section').scrollIntoView();`);
+        await sleep(100);
+        await shot(`p3-11-color-settings-${mode}-${theme}`);
+      }
+    }
+    await rpc('aliases.set', { changes: [{ projectId: erp.id, alias: '' }] });
+    await rpc('prefs.set', { prefs: { ...(await prefsGet()), projectOrder: [], favorites: [], collapsed: [], colorMode: 'multi', colorHue: 'blue' } });
+    await openPanel();
+  });
+
   await step('頁面沒有 JavaScript 錯誤', async () => {
     assert.deepEqual(page.errors, []);
   });

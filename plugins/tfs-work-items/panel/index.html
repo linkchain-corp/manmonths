@@ -313,6 +313,30 @@
           </div>
         </div>
 
+        <div id="appearance-section" class="form-section">
+          <h3 class="form-section-title">顯示偏好</h3>
+          <div class="field">
+            <span class="label" id="pc-mode-label">專案配色</span>
+            <div id="pc-mode" class="seg" role="radiogroup" aria-labelledby="pc-mode-label">
+              <button type="button" role="radio" data-mode="multi" aria-checked="true" title="每個專案使用不同色系（8 色輪循）">多色</button>
+              <button type="button" role="radio" data-mode="tonal" aria-checked="false" title="同一色系，以深淺與背景濃淡區分專案">同色系</button>
+              <button type="button" role="radio" data-mode="uniform" aria-checked="false" title="所有專案使用相同色系與樣式">統一</button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="label" id="pc-hue-label">主要色系</span>
+            <div id="pc-hues" class="pc-hues" role="radiogroup" aria-labelledby="pc-hue-label"></div>
+            <div id="pc-hue-hint" class="hint"></div>
+          </div>
+          <div id="pc-preview" class="pc-preview" aria-label="配色預覽"></div>
+          <div class="pc-tools">
+            <span class="hint">變更後立即套用並保存在這台電腦，不需按「儲存設定」；不影響工項類型、狀態等語意顏色。</span>
+            <button id="btn-pc-reset" class="btn btn-sm btn-ghost" type="button" title="改回多色模式（各專案恢復原本的顏色）">
+              <svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>還原預設配色</span>
+            </button>
+          </div>
+        </div>
+
         <div id="order-section" class="form-section">
           <h3 class="form-section-title">專案顯示順序</h3>
           <div class="hint">清單依專案分組時的專案順序，與工項排序分開保存。可拖曳左側把手或用 ↑↓ 調整，也可在清單中拖曳專案標題的把手（或選取標題後按 Alt+↑／↓）。這裡包含目前沒有工項的專案；新專案加在最後，暫時看不到的專案保留原位置；自訂名稱與收藏不影響順序。</div>

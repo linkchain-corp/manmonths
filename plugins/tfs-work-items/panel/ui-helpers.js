@@ -8,6 +8,9 @@
   const VIEW_MODES = ['compact', 'detailed'];
   const MAX_COLLAPSED = 500;
   const MAX_COLORS = 1000;
+  // 專案配色模式：多色（8 色輪循）、同色系（同一色系的深淺）、統一（所有專案同色）
+  const COLOR_MODES = ['multi', 'tonal', 'uniform'];
+  const COLOR_HUES = ['blue', 'teal', 'green', 'amber', 'orange', 'rose', 'purple', 'magenta', 'gray'];
 
   // 字串雜湊（FNV-1a），用來給新專案一個穩定的起始色系
   function hashString(text) {
@@ -260,7 +263,10 @@
       recentPeople: (Array.isArray(p.recentPeople) ? p.recentPeople : []).map(normalizePerson).filter(Boolean).slice(0, MAX_RECENT_PEOPLE),
       // 第三階段：專案自訂順序（完整順序，含目前沒有顯示的專案；空陣列＝預設依名稱排序）與分組方式
       projectOrder: strList(p.projectOrder, MAX_ORDER),
-      groupBy: p.groupBy === 'none' ? 'none' : 'project'
+      groupBy: p.groupBy === 'none' ? 'none' : 'project',
+      // 第三階段追加：個人化專案配色（只影響畫面；預設維持多色，升級後畫面不變）
+      colorMode: COLOR_MODES.includes(p.colorMode) ? p.colorMode : 'multi',
+      colorHue: COLOR_HUES.includes(p.colorHue) ? p.colorHue : 'blue'
     };
   }
 
@@ -607,6 +613,8 @@
     PREFS_VERSION,
     hashString,
     assignProjectColors,
+    COLOR_MODES,
+    COLOR_HUES,
     normalizePrefs,
     stateTone,
     formatDateTime,
