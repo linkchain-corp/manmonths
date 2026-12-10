@@ -1212,3 +1212,19 @@ body[data-pc-mode="tonal"] .pc-7 { --pc: color-mix(in srgb, color-mix(in srgb, v
 .tag-list { display: flex; flex-wrap: wrap; gap: 4px; }
 .tag-chip { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 9px; font-size: 11px; color: var(--sub); background: var(--hover); border: 1px solid var(--line-soft); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .field > .seg { align-self: flex-start; }
+
+/* 設定頁：區塊依標題展開／收合 */
+.form-section-title .fs-toggle {
+  display: flex; align-items: center; gap: 6px; width: calc(100% + 12px);
+  margin: -4px -6px; padding: 4px 6px; border: 0; border-radius: var(--radius);
+  background: transparent; color: inherit; font: inherit; letter-spacing: inherit;
+  text-align: left; cursor: pointer;
+}
+.form-section-title .fs-toggle:hover { background: var(--hover); color: var(--fg); }
+.form-section-title .fs-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.fs-toggle .chev { width: 12px; height: 12px; flex: none; transition: transform 0.12s; }
+.fs-toggle[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.fs-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fs-body[hidden] { display: none; }
+.form-section.is-collapsed { padding-bottom: 8px; }
+@media (prefers-reduced-motion: reduce) { .fs-toggle .chev { transition: none; } }

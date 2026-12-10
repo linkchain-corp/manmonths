@@ -448,6 +448,51 @@
     next.focus();
   }
 
+  // ---- 設定頁：區塊依標題展開／收合（記住狀態；預設全部展開） ----
+  const settingsSections = new Map(); // id → { sec, btn, body }
+
+  function setupSettingsSections() {
+    document.querySelectorAll('#view-settings .form-section').forEach((sec) => {
+      const title = sec.querySelector(':scope > .form-section-title');
+      if (!sec.id || !title) return;
+      const body = el('div', 'fs-body');
+      body.id = `${sec.id}-body`;
+      while (title.nextSibling) body.appendChild(title.nextSibling);
+      sec.appendChild(body);
+      const label = title.textContent.trim();
+      const btn = el('button', 'fs-toggle');
+      btn.type = 'button';
+      btn.setAttribute('aria-controls', body.id);
+      btn.append(icon('chevron-right', 'chev'), el('span', '', label));
+      title.textContent = '';
+      title.appendChild(btn);
+      btn.addEventListener('click', () => setSectionCollapsed(sec.id, btn.getAttribute('aria-expanded') === 'true'));
+      settingsSections.set(sec.id, { sec, btn, body, label });
+    });
+    applySettingsSections();
+  }
+
+  function applySettingsSections() {
+    for (const [id, s] of settingsSections) {
+      const collapsed = prefs.settingsCollapsed.includes(id);
+      s.sec.classList.toggle('is-collapsed', collapsed);
+      s.body.hidden = collapsed;
+      s.btn.setAttribute('aria-expanded', String(!collapsed));
+      s.btn.title = `${collapsed ? '展開' : '收合'}「${s.label}」`;
+    }
+  }
+
+  function setSectionCollapsed(id, collapsed) {
+    const has = prefs.settingsCollapsed.includes(id);
+    if (has === collapsed) return;
+    prefs.settingsCollapsed = collapsed ? [...prefs.settingsCollapsed, id] : prefs.settingsCollapsed.filter((x) => x !== id);
+    applySettingsSections();
+    savePrefs();
+  }
+
+  // 從其他地方跳到設定頁的某個區塊時，先展開它
+  function expandSection(id) { setSectionCollapsed(id, false); }
+
   // 複製文字：Clipboard API → execCommand 備援
   async function copyText(text) {
     try {
@@ -3376,6 +3421,7 @@
 
   async function openOrderSettings() {
     await openSettings();
+    expandSection('order-section');
     orderSection.scrollIntoView({ block: 'start' });
   }
 
@@ -3803,6 +3849,7 @@
 
   async function openLinksSettings() {
     await openSettings();
+    expandSection('links-section');
     linksSection.scrollIntoView({ block: 'start' });
   }
 
@@ -4126,6 +4173,7 @@
       syncAliasFilter();
     }
     renderAliases();
+    expandSection('alias-section');
     aliasSection.scrollIntoView({ block: 'start' });
     const first = aliasList.querySelector('.ar-input');
     if (focusName && first) first.focus();
@@ -4339,6 +4387,7 @@
         showView('list');
         await refreshWorkItems({ force: true });
       } catch (err) {
+        expandSection('conn-section'); // 儲存錯誤多半與連線設定有關
         showBanner(err.message || String(err), 'error');
       } finally {
         btnSaveSettings.disabled = false;
@@ -4605,6 +4654,7 @@
     subscribeHostEvents();
     await loadPrefs();
     applyProjectColorPrefs();
+    setupSettingsSections();
     setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
     showView('list');
     updateListBar();
@@ -4614,6 +4664,7 @@
       const needsPat = cfg.authMode !== 'windows' && !cfg.hasPat;
       if (!cfg.tfsUrl || needsPat) {
         setStatus('unconfigured', '尚未設定 Azure DevOps 連線');
+        expandSection('conn-section');
         showView('settings');
         showBanner('尚未設定連線。請填入 TFS Collection 網址並選擇認證方式（PAT 或 Windows 整合驗證）；預設專案可留空以檢視所有專案。', 'info');
       } else {
@@ -4626,6 +4677,7 @@
       }
     } catch (err) {
       setStatus('error', `連線失敗：${err.message || err}`);
+      expandSection('conn-section');
       showView('settings');
       showBanner(err.message || String(err), 'error');
     }

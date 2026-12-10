@@ -534,6 +534,45 @@ try {
     await openPanel();
   });
 
+  await step('設定頁：依標題展開／收合區塊，重新開啟後保留；從其他入口跳到區塊時自動展開', async () => {
+    await openPanel();
+    await page.click('#btn-settings');
+    await page.waitFor(`document.querySelector('#perf-section .fs-toggle')`, { label: '區塊標題' });
+    const expanded = (id) => page.eval(`const b = document.getElementById(${JSON.stringify(id + '-body')}); return document.querySelector('#' + ${JSON.stringify(id)} + ' .fs-toggle').getAttribute('aria-expanded') === 'true' && !b.hidden && b.offsetHeight > 0;`);
+    const ids = await page.eval(`return [...document.querySelectorAll('#view-settings .form-section .fs-toggle')].map((b) => b.closest('.form-section').id);`);
+    assert.deepEqual(ids, ['conn-section', 'alias-section', 'links-section', 'list-section', 'appearance-section', 'order-section', 'perf-section']);
+    for (const id of ids) assert.ok(await expanded(id), `${id} 預設展開`);
+    for (const id of ['alias-section', 'links-section', 'perf-section', 'order-section']) await page.click(`#${id} .fs-toggle`);
+    assert.ok(!(await expanded('perf-section')));
+    assert.ok(await expanded('conn-section'));
+    await shot('p3-12-settings-collapsed');
+    // 鍵盤也可操作（按鈕）
+    await page.eval(`document.querySelector('#perf-section .fs-toggle').focus();`);
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await sleep(100);
+    assert.ok(await expanded('perf-section'), 'Enter 展開');
+    assert.deepEqual([...(await prefsGet()).settingsCollapsed].sort(), ['alias-section', 'links-section', 'order-section']);
+    // 重新開啟後保留
+    await h.restartWorker();
+    await openPanel();
+    await page.click('#btn-settings');
+    await sleep(200);
+    assert.ok(!(await expanded('alias-section')));
+    assert.ok(await expanded('perf-section'));
+    // 從專案選單的「排序管理」進入：自動展開專案顯示順序
+    await page.click('#btn-close-settings');
+    await page.click('#pk-project');
+    await sleep(150);
+    await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '排序管理').click();`);
+    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden')`, { label: '排序管理' });
+    await sleep(200);
+    assert.ok(await expanded('order-section'), '排序管理入口自動展開');
+    // 恢復全部展開
+    for (const id of ['alias-section', 'links-section']) await page.click(`#${id} .fs-toggle`);
+    assert.deepEqual([...(await prefsGet()).settingsCollapsed], []);
+  });
+
   await step('頁面沒有 JavaScript 錯誤', async () => {
     assert.deepEqual(page.errors, []);
   });

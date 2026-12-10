@@ -266,7 +266,9 @@
       groupBy: p.groupBy === 'none' ? 'none' : 'project',
       // 第三階段追加：個人化專案配色（只影響畫面；預設維持多色，升級後畫面不變）
       colorMode: COLOR_MODES.includes(p.colorMode) ? p.colorMode : 'multi',
-      colorHue: COLOR_HUES.includes(p.colorHue) ? p.colorHue : 'blue'
+      colorHue: COLOR_HUES.includes(p.colorHue) ? p.colorHue : 'blue',
+      // 設定頁收合的區塊（區塊 id）；預設全部展開
+      settingsCollapsed: strList(p.settingsCollapsed, 30)
     };
   }
 
