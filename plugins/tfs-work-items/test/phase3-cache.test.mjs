@@ -114,7 +114,7 @@ test('查詢條件正規化：陣列順序、大小寫不同視為同一個查�
 });
 
 // ---------------------------------------------------------------- SWR／持久化
-test('重新開啟後立即取得快取（不呼叫 TFS），且查詢條件順序不同也能命中', async () => {
+test('重新開啟後先確認身分再取得快取（只呼叫 connectionData，不查詢工項），且查詢條件順序不同也能命中', async () => {
   const w = await boot();
   const q = Q({ projects: ['ProjA', 'ProjB'], types: ['Task', 'Bug'] });
   const res = await w.list({ ...q, pageSize: 100 });
@@ -124,7 +124,8 @@ test('重新開啟後立即取得快取（不呼叫 TFS），且查詢條件順�
   const before = w.tfs.log.length;
   const hit = await w.peek({ ...q, projects: ['ProjB', 'ProjA'], types: ['Bug', 'Task'] });
   assert.equal(hit.hit, true);
-  assert.equal(w.tfs.log.length, before, '只讀快取，不呼叫 TFS');
+  // 第四階段：重新啟動後先以 connectionData 確認目前身分，確認一致才讀快取；不呼叫工項查詢
+  assert.deepEqual(w.tfs.log.slice(before).map((r) => r.path.replace(/^.*?\/_apis/, '/_apis')), ['/_apis/connectionData'], '只確認身分，不查詢工項');
   assert.deepEqual(hit.items.map((i) => i.id), res.items.map((i) => i.id));
   assert.equal(hit.total, res.total);
   assert.ok(hit.cachedAt > 0 && hit.ageMs >= 0);

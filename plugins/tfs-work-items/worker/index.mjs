@@ -8,6 +8,8 @@ import { normalizeListInput, buildWiql, classifyTypeStates, canonicalQueryKey, H
 import { createOrcaLinks } from './orca-links.mjs';
 import * as Aliases from './project-aliases.mjs';
 import { createCacheStore, defaultCacheDir, sha256 } from './cache-store.mjs';
+import * as Detail from './detail.mjs';
+import { createBlobStore } from './blob-store.mjs';
 
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
@@ -19,6 +21,8 @@ const PREFS_KEY = 'panelPrefs.v2';
 //   - 依 TFS 網址、Collection ID、登入身分隔離（命名空間 ns，見 resolveNs）；認證資訊不寫入快取。
 // ---------------------------------------------------------------------------
 let store = null;                     // createCacheStore()；activate 時建立
+let blobs = createBlobStore();        // 圖片與附件的短期暫存（只在記憶體）
+const blobJobs = new Map();           // 下載工作（進度查詢用）
 const mem = new Map();                // `${scope}|${kind}|${key}` -> { value, at }（記憶體層，LRU）
 const MEM_MAX = 4000;
 const inflight = new Map();           // 同一份資料同時只向 TFS 要一次
@@ -643,7 +647,8 @@ async function tfsRequestRaw(config, relativePath, options = {}) {
   return res;
 }
 
-function tfsRequestPat(config, relativePath, { method = 'GET', body = null, contentType = 'application/json' } = {}) {
+function tfsRequestPat(config, relativePath, { method = 'GET', body = null, contentType = 'application/json', responseType = 'json', maxBytes = 0, onProgress = null } = {}) {
+  const binary = responseType === 'binary';
   return new Promise((resolve, reject) => {
     if (!config.tfsUrl) {
       reject(makeError('尚未設定 TFS Collection 網址，請先在面板設定中填寫。', 'invalid_params'));
@@ -669,9 +674,14 @@ function tfsRequestPat(config, relativePath, { method = 'GET', body = null, cont
     const authToken = Buffer.from(`:${config.pat}`, 'utf8').toString('base64');
 
     const payload = body !== null ? JSON.stringify(body) : null;
+    // 認證標頭只送往設定的 Collection 網址（同源）；目標網址一律由 Collection 網址與相對路徑組成
+    if (targetUrl.origin !== new URL(config.tfsUrl + '/').origin || targetUrl.username || targetUrl.password) {
+      reject(makeError('請求必須與 Collection 網址同源。', 'invalid_params'));
+      return;
+    }
     const headers = {
       Authorization: `Basic ${authToken}`,
-      Accept: 'application/json',
+      Accept: binary ? '*/*' : 'application/json',
       'User-Agent': 'Orca-TFS-WorkItems/1.1.0'
     };
 
@@ -686,7 +696,7 @@ function tfsRequestPat(config, relativePath, { method = 'GET', body = null, cont
       port: targetUrl.port || (isHttps ? 443 : 80),
       path: targetUrl.pathname + targetUrl.search,
       headers,
-      timeout: 20000
+      timeout: binary ? 60000 : 20000
     };
 
     if (isHttps && config.allowInsecureTls) {
@@ -695,8 +705,41 @@ function tfsRequestPat(config, relativePath, { method = 'GET', body = null, cont
 
     const req = transport.request(reqOptions, (res) => {
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
+      let received = 0;
+      const total = Number(res.headers['content-length']) || 0;
+      const ok = res.statusCode >= 200 && res.statusCode < 300;
+      const limit = binary ? (maxBytes || 64 * 1024 * 1024) : 40 * 1024 * 1024;
+      if (ok && total > limit) {
+        req.destroy();
+        reject(makeError(binary ? '檔案超過可下載的大小上限。' : 'TFS 回應過大，請縮小查詢範圍。', 'too_large'));
+        return;
+      }
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        if (received > limit) {
+          req.destroy();
+          reject(makeError(binary ? '檔案超過可下載的大小上限。' : 'TFS 回應過大，請縮小查詢範圍。', 'too_large'));
+          return;
+        }
+        chunks.push(chunk);
+        if (binary && ok && onProgress) { try { onProgress(received, total); } catch { /* ignore */ } }
+      });
       res.on('end', () => {
+        if (binary && ok) {
+          // 收到 HTML（例如被導向登入頁）時不當作檔案
+          if (/text\/html/i.test(String(res.headers['content-type'] || ''))) {
+            reject(makeError('TFS 未回傳檔案內容，可能收到登入頁；請確認驗證設定。', 'not_permitted'));
+            return;
+          }
+          const buffer = Buffer.concat(chunks);
+          resolve({ buffer, contentType: String(res.headers['content-type'] || ''), size: buffer.length });
+          return;
+        }
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          // 不跟隨重新導向：避免認證資訊送往其他伺服器
+          reject(makeError(`TFS 回傳重新導向 (HTTP ${res.statusCode})：請改用最終的 Collection 網址。`, 'invalid_params'));
+          return;
+        }
         const raw = Buffer.concat(chunks).toString('utf8');
         let parsed = null;
         try {
@@ -908,6 +951,11 @@ function windowsUser() {
   try { const u = os.userInfo(); return `${os.hostname()}\\${u.username}`.toLowerCase(); } catch { return ''; }
 }
 
+// Worker 停止時釋放圖片與附件暫存（Orca 最多等待 2 秒）
+export function deactivate() {
+  try { blobs.clear(); blobJobs.clear(); } catch { /* ignore */ }
+}
+
 export default function activate(orca) {
   orca.log('TFS Work Items worker activated.');
 
@@ -917,6 +965,8 @@ export default function activate(orca) {
 
   // 持久化快取：設定在每次讀取設定時套用（啟用、有效期限、容量）
   store = createCacheStore({ dir: defaultCacheDir(), log: (m) => orca.log(m) });
+  blobs = createBlobStore();
+  blobJobs.clear();
   let metaTimer = null;
   const metaKinds = new Set();
   notifyMeta = (kind) => {
@@ -939,48 +989,59 @@ export default function activate(orca) {
     }
     return cfg.credKey;
   }
-  const verified = new Map(); // 認證指紋 -> { ns, collectionId, userId, at }
+  const verified = new Map(); // 認證指紋 -> { ns, idKey, collectionId, userId, at }
   const VERIFY_MS = 30 * 60 * 1000;
 
-  // 以 connectionData 確認目前身分（使用者 ID 與 Collection ID），得到命名空間
+  // 以 connectionData 確認目前身分（使用者 ID 與 Collection ID）。
+  //   idKey：身分識別（圖片與附件暫存綁定這個值，換帳號或換 Collection 後讀不到前一身分的內容）
+  //   ns：持久化快取的命名空間（停用快取時為空）
   async function verifyIdentity(cfg) {
     const key = await credKeyOf(cfg);
-    return once(`verify|${key}`, async () => {
+    return once(`verify|${key}|${cfg.cacheEnabled ? 1 : 0}`, async () => {
       const conn = await fetchConnectionData(cfg);
       const userId = String(conn?.authenticatedUser?.id || '').toLowerCase();
       const collectionId = String(conn?.instanceId || '').toLowerCase();
-      if (!userId) return { ns: '', collectionId, userId: '' };
-      const ns = await store.hash(['ns', urlKey(cfg.tfsUrl), collectionId, userId].join('|'));
-      const prev = await store.getSession(key);
-      verified.set(key, { ns, collectionId, userId, at: Date.now() });
-      if (!prev || prev.ns !== ns || prev.collectionId !== collectionId) {
-        store.setSession(key, ns, { collectionId }).catch(() => {});
-        if (prev && prev.ns !== ns) post('tfs.cacheReset', { reason: 'identity-changed' }); // 同一組設定登入成不同身分
+      if (!userId) return { ns: '', idKey: '', collectionId, userId: '' };
+      const idKey = sha256(['id', urlKey(cfg.tfsUrl), collectionId, userId].join('|')).slice(0, 32);
+      const ns = cfg.cacheEnabled ? await store.hash(['ns', urlKey(cfg.tfsUrl), collectionId, userId].join('|')) : '';
+      const v = { ns, idKey, collectionId, userId, at: Date.now() };
+      verified.set(key, v);
+      if (ns) {
+        const prev = await store.getSession(key);
+        if (!prev || prev.ns !== ns || prev.collectionId !== collectionId) {
+          store.setSession(key, ns, { collectionId }).catch(() => {});
+          if (prev && prev.ns !== ns) post('tfs.cacheReset', { reason: 'identity-changed' }); // 同一組設定登入成不同身分
+        }
       }
-      return { ns, collectionId, userId };
+      return v;
     });
   }
 
   /**
-   * 目前設定對應的快取命名空間。
-   * network=false（只讀快取）：用上次確認過的對應，不呼叫 TFS；沒有就不讀快取。
-   * network=true：沒有確認過就先呼叫 connectionData；已有對應時直接使用並在背景重新確認。
+   * 目前設定對應的快取命名空間（第四階段資安補強）。
+   * 一律先確認「目前登入的身分」（connectionData，同一個 Worker 30 分鐘內沿用確認結果），
+   * 確認後才使用該身分的快取；不再只依上次登入的對應就讀取快取（重新啟動、換帳號、換 Server／Collection 都會重新確認）。
+   *   network=false：只用這次 Worker 執行期間已確認的結果，不呼叫 TFS；沒有確認過就不讀快取。
+   *   確認失敗（離線等）時不讀取任何快取；認證失敗（401）時丟出錯誤。
    */
   async function resolveNs(cfg, { network = true } = {}) {
     cfg.ns = '';
+    cfg.idKey = '';
     const key = await credKeyOf(cfg); // 記憶體快取也依認證指紋分開（停用磁碟快取時同樣不混用不同身分的資料）
-    if (!cfg.cacheEnabled || !cfg.tfsUrl || (cfg.authMode !== 'windows' && !cfg.pat)) return '';
-    const v = verified.get(key);
-    if (v && Date.now() - v.at < VERIFY_MS) return (cfg.ns = v.ns);
-    const s = await store.getSession(key);
-    if (!network) return (cfg.ns = s ? s.ns : '');
-    if (s) {
-      verifyIdentity(cfg).catch(() => {});
-      return (cfg.ns = s.ns);
+    if (!cfg.tfsUrl || (cfg.authMode !== 'windows' && !cfg.pat)) return '';
+    let v = verified.get(key);
+    if (!v || Date.now() - v.at >= VERIFY_MS || (cfg.cacheEnabled && !v.ns && v.userId)) {
+      if (!network) return '';
+      try {
+        v = await verifyIdentity(cfg);
+      } catch (e) {
+        if (isAuthFailure(e)) throw e;
+        return ''; // 無法確認身分：不讀快取（查詢本身仍會照常向 TFS 送出並回報錯誤）
+      }
     }
-    // 第一次使用這組認證：與查詢同時確認身分（不多等一次往返）；確認前不讀快取，確認後才寫入
-    cfg.nsReady = verifyIdentity(cfg).then((r) => r.ns || '', () => '');
-    return '';
+    cfg.idKey = v.idKey || '';
+    cfg.identity = v;
+    return (cfg.ns = cfg.cacheEnabled ? v.ns || '' : '');
   }
 
   async function ctx({ network = true } = {}) {
@@ -989,13 +1050,27 @@ export default function activate(orca) {
     return cfg;
   }
 
-  // 認證失敗：解除這組認證與快取的對應，之後必須重新確認身分才會再讀取快取（不同身分不會讀到）
+  // 圖片與附件需要確認過的身分（暫存綁定身分）
+  async function ctxWithIdentity() {
+    const cfg = await ctx();
+    if (!cfg.idKey) {
+      const v = await verifyIdentity(cfg);
+      cfg.idKey = v.idKey || '';
+    }
+    if (!cfg.idKey) throw makeError('無法確認目前登入的 TFS 身分，暫不載入圖片與附件。', 'not_permitted');
+    return cfg;
+  }
+
+  // 認證失敗：解除這組認證與快取的對應、釋放圖片與附件暫存，之後必須重新確認身分才會再讀取快取
   onAuthFailure = async (cfg) => {
     if (!cfg?.tfsUrl) return;
     const key = await credKeyOf(cfg);
+    const v = verified.get(key);
     verified.delete(key);
     await store.deleteSession(key);
     for (const k of [...mem.keys()]) if (k.startsWith(`${scopeOf(cfg)}|`)) mem.delete(k);
+    if (v?.idKey) blobs.clearNs(v.idKey); else blobs.clear();
+    blobJobs.clear();
     post('tfs.cacheReset', { reason: 'auth-failed' });
   };
 
@@ -1027,7 +1102,6 @@ export default function activate(orca) {
 
   handle('tfs.saveConfig', async (input = {}) => {
     const before = await config();
-    await resolveNs(before, { network: false }).catch(() => '');
     if (typeof input.tfsUrl === 'string') {
       await orca.settings.set('tfsUrl', normalizeBaseUrl(input.tfsUrl));
     }
@@ -1060,6 +1134,8 @@ export default function activate(orca) {
     windowsAuthFailedAt.clear();
     clearMetaCache();
     verified.clear();
+    blobs.clear();
+    blobJobs.clear();
     links.invalidate();
     const cfg = await config();
     if (!cfg.cacheEnabled && before.cacheEnabled) await store.clear(); // 停用快取時一併刪除已存的資料
@@ -1072,9 +1148,13 @@ export default function activate(orca) {
   // 清除 PAT（登出）：刪除這個身分的快取，不再顯示前一身分的資料
   handle('tfs.clearPat', async () => {
     const cfg = await config();
-    const ns = await resolveNs(cfg, { network: false }).catch(() => '');
-    if (ns) await store.dropNamespace(ns);
-    if (cfg.credKey) { verified.delete(cfg.credKey); await store.deleteSession(cfg.credKey); }
+    const key = await credKeyOf(cfg).catch(() => '');
+    // 刪除這組認證對應的快取（不需要先確認身分：刪除不會顯示任何資料）
+    const nsList = new Set([verified.get(key)?.ns, (await store.getSession(key).catch(() => null))?.ns].filter(Boolean));
+    for (const ns of nsList) await store.dropNamespace(ns);
+    if (key) { verified.delete(key); await store.deleteSession(key); }
+    blobs.clear();
+    blobJobs.clear();
     clearMetaCache();
     await orca.secrets.delete(SECRET_PAT_KEY);
     post('tfs.cacheReset', { reason: 'logout' });
@@ -1416,10 +1496,14 @@ export default function activate(orca) {
       ? `${encodeURIComponent(q.projects[0])}/_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`
       : `_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`;
 
-    const wiqlRes = await tfsRequest(cfg, wiqlPath, {
-      method: 'POST',
-      body: { query }
-    });
+    let wiqlRes;
+    try {
+      wiqlRes = await tfsRequest(cfg, wiqlPath, { method: 'POST', body: { query } });
+    } catch (e) {
+      // 403：失去這個範圍的權限 → 刪除這個查詢的快取，面板也會停止顯示
+      if (/HTTP 403/.test(e.message || '') && cfg.ns) await store.delete(cfg.ns, 'list', key).catch(() => {});
+      throw e;
+    }
 
     // WIQL 在伺服器端依選擇的欄位排序，所以只載入前 N 筆時，留下的是「全部符合工項」排序後的前 N 筆
     const ids = (wiqlRes?.workItems || []).map((w) => w.id);
@@ -1453,8 +1537,10 @@ export default function activate(orca) {
 
   // 只讀快取：立即回傳相同查詢條件上次的結果（不呼叫 TFS），沒有就回傳 hit:false
   handle('cache.peekList', async (input = {}) => {
-    const cfg = await ctx({ network: false });
-    if (!cfg.ns) return { hit: false, reason: cfg.cacheEnabled ? 'no-session' : 'disabled' };
+    // 先確認目前登入的身分，確認後才讀取該身分的快取（不呼叫工項查詢）
+    let cfg;
+    try { cfg = await ctx(); } catch (e) { if (isAuthFailure(e)) return { hit: false, reason: 'auth-failed' }; throw e; }
+    if (!cfg.ns) return { hit: false, reason: cfg.cacheEnabled ? 'unverified' : 'disabled' };
     const q = normalizeListInput(input, cfg);
     const key = canonicalQueryKey(q);
     const hit = await store.get(cfg.ns, 'list', key);
@@ -1510,7 +1596,7 @@ export default function activate(orca) {
     const id = Number(input.id);
     if (!Number.isInteger(id) || id <= 0) throw makeError('缺少有效的工項 ID。', 'invalid_params');
     if (input.cacheOnly) {
-      const cfg = await ctx({ network: false });
+      const cfg = await ctx();
       const hit = cfg.ns ? await store.get(cfg.ns, 'item', String(id)) : null;
       return hit ? { item: hit.data, cachedAt: hit.savedAt, fromCache: true } : { item: null };
     }
@@ -1522,11 +1608,327 @@ export default function activate(orca) {
     return { item, cachedAt: Date.now(), fromCache: false };
   });
 
+  // ======================================================================
+  // 第四階段：工項詳情、關聯、留言、圖片與附件
+  // ======================================================================
+  const DETAIL_V = 1;
+  // 詳情快取的「權限風險」控制：只確認了登入身分不代表仍有這筆工項的權限。
+  // 快取超過這個時間就不先顯示，等 TFS 重新確認（有權限）後才顯示；顯示快取後一律在背景重新向 TFS 取得。
+  const DETAIL_TRUST_MS = 12 * 60 * 60 * 1000;
+  const MAX_BLOB = 60 * 1024 * 1024;       // 單一附件（Orca 的另存新檔上限為 64 MiB）
+  const MAX_ZIP = 60 * 1024 * 1024;        // 批次下載的 ZIP 總大小
+  const blobLimit = createLimiter(3);
+  const isForbidden = (e) => /HTTP 403/.test(e?.message || '');
+  const isNotFound = (e) => /HTTP 404/.test(e?.message || '');
+
+  // 欄位定義（名稱與型別）：用來判斷哪些欄位是 HTML、取得自訂欄位的顯示名稱
+  async function fetchFieldMeta(cfg) {
+    return meta(cfg, 'fields', 'all', async () => {
+      const res = await tfsRequest(cfg, `_apis/wit/fields?api-version=${encodeURIComponent(cfg.apiVersion)}`);
+      const out = {};
+      for (const f of res?.value || []) {
+        if (f?.referenceName) out[f.referenceName] = { name: String(f.name || ''), type: String(f.type || '') };
+      }
+      return out;
+    }, { fresh: 12 * 60 * 60 * 1000 });
+  }
+
+  function normalizeDetail(cfg, raw, projectMap, fieldMeta) {
+    const base = normalizeWorkItem(cfg, raw, projectMap);
+    const f = raw.fields || {};
+    const { rich, extra } = Detail.splitFields(f, fieldMeta);
+    const rel = Detail.splitRelations(raw.relations, cfg.tfsUrl);
+    return {
+      ...base,
+      detailV: DETAIL_V,
+      reason: String(f['System.Reason'] || ''),
+      changedBy: formatAssignedTo(f['System.ChangedBy']),
+      rich,
+      extra,
+      relations: rel.groups,
+      relationCount: rel.groups.reduce((n, g) => n + g.ids.length, 0),
+      attachments: rel.attachments.map((a) => ({ ...a, webUrl: a.valid ? Detail.attachmentWebUrl(cfg.tfsUrl, a.id, a.name) : '' })),
+      links: rel.links,
+      artifacts: rel.artifacts,
+      commentCount: Number.isFinite(Number(f['System.CommentCount'])) ? Number(f['System.CommentCount']) : null,
+      descriptionLoaded: true
+    };
+  }
+
+  // 工項被刪除或失去權限（404／403）：移除這筆工項在快取中的所有資料，並通知面板不要再顯示
+  async function purgeItem(cfg, id, reason) {
+    const ns = cfg.ns;
+    if (ns) {
+      await store.delete(ns, 'detail', String(id)).catch(() => {});
+      await store.delete(ns, 'item', String(id)).catch(() => {});
+      const o = await readOverlay(cfg).catch(() => null);
+      if (o?.items?.[id]) {
+        const items = { ...o.items };
+        delete items[id];
+        await store.set(ns, 'overlay', 'recent', { ...o, items }).catch(() => {});
+      }
+      for (const hash of await store.hashes(ns, 'list').catch(() => [])) {
+        const hit = await store.getByHash(ns, 'list', hash).catch(() => null);
+        if (!hit?.data || !Array.isArray(hit.data.items)) continue;
+        if (!hit.data.items.some((i) => i.id === id) && !(hit.data.ids || []).includes(id)) continue;
+        const items = hit.data.items.filter((i) => i.id !== id);
+        const ids = (hit.data.ids || []).filter((x) => x !== id);
+        const total = Math.max(0, (hit.data.total || 0) - 1);
+        await store.set(ns, 'list', hit.key, { ...hit.data, items, ids, loaded: items.length, total }, { savedAt: hit.savedAt }).catch(() => {});
+      }
+    }
+    post('tfs.itemRevoked', { id, reason });
+  }
+
+  // 工項詳情（說明、重現步驟、驗收條件、系統資訊、其他欄位、關聯、附件）
+  //   cacheOnly：先確認目前身分，再讀取該身分的詳情快取（太舊的不顯示）；否則向 TFS 取得並更新快取
+  handle('tfs.getWorkItemDetail', async (input = {}) => {
+    const id = Number(input.id);
+    if (!Number.isInteger(id) || id <= 0) throw makeError('缺少有效的工項 ID。', 'invalid_params');
+    if (input.cacheOnly) {
+      let cfg;
+      try { cfg = await ctx(); } catch (e) { if (isAuthFailure(e)) return { item: null, reason: 'auth-failed' }; throw e; }
+      if (!cfg.ns) return { item: null, reason: cfg.cacheEnabled ? 'unverified' : 'disabled' };
+      const hit = await store.get(cfg.ns, 'detail', String(id));
+      if (!hit || hit.data?.detailV !== DETAIL_V) return { item: null, reason: 'miss' };
+      if (hit.ageMs > DETAIL_TRUST_MS) return { item: null, reason: 'stale' };
+      return { item: hit.data, cachedAt: hit.savedAt, fromCache: true };
+    }
+    const cfg = await ctx();
+    const { projectMap } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projectMap: cachedProjectMap }; });
+    const fieldMeta = await fetchFieldMeta(cfg).catch((e) => { if (isAuthFailure(e)) throw e; return null; });
+    let raw;
+    try {
+      raw = await tfsRequest(cfg, `_apis/wit/workitems/${id}?$expand=all&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+    } catch (e) {
+      if (isForbidden(e) || isNotFound(e)) {
+        await purgeItem(cfg, id, isForbidden(e) ? 'forbidden' : 'not-found');
+        e.code = isForbidden(e) ? 'not_permitted' : 'invalid_params';
+        e.message = isForbidden(e)
+          ? `沒有權限讀取工項 #${id}（HTTP 403），已移除這筆工項的本機快取。`
+          : `找不到工項 #${id}（HTTP 404），可能已刪除或沒有權限，已移除這筆工項的本機快取。`;
+      }
+      throw e;
+    }
+    const item = normalizeDetail(cfg, raw, projectMap, fieldMeta);
+    if (cfg.ns) {
+      store.set(cfg.ns, 'detail', String(id), item).catch(() => {});
+      store.set(cfg.ns, 'item', String(id), { ...normalizeWorkItem(cfg, raw, projectMap) }).catch(() => {});
+    }
+    return { item, cachedAt: Date.now(), fromCache: false };
+  });
+
+  // 關聯工項的摘要（編號、類型、標題、狀態、指派對象）：只查詢目前這一層，一次最多 200 筆（批次 API）
+  const RELATED_FIELDS = 'System.Id,System.TeamProject,System.Title,System.WorkItemType,System.State,System.AssignedTo';
+  handle('tfs.getRelatedItems', async (input = {}) => {
+    const ids = [...new Set((Array.isArray(input.ids) ? input.ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 400);
+    if (!ids.length) return { items: [], missing: [] };
+    const cfg = await ctx();
+    const { projectMap } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projectMap: cachedProjectMap }; });
+    const found = new Map();
+    const brief = (it) => {
+      const n = normalizeWorkItem(cfg, it, projectMap);
+      return { id: n.id, type: n.type, title: n.title, state: n.state, assignedTo: n.assignedTo, projectName: n.projectName, projectLabel: n.projectLabel, webUrl: n.webUrl };
+    };
+    const single = async (wid) => {
+      try {
+        const it = await tfsRequest(cfg, `_apis/wit/workitems/${wid}?fields=${encodeURIComponent(RELATED_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+        if (it?.id) found.set(it.id, brief(it));
+      } catch (e) {
+        if (isAuthFailure(e) || !(isForbidden(e) || isNotFound(e))) throw e;
+      }
+    };
+    for (let i = 0; i < ids.length; i += WORK_ITEMS_BATCH) {
+      const chunk = ids.slice(i, i + WORK_ITEMS_BATCH);
+      try {
+        // errorPolicy=omit：沒有權限或已刪除的工項回傳 null，不讓整批失敗
+        const res = await tfsRequest(cfg, `_apis/wit/workitems?ids=${chunk.join(',')}&fields=${encodeURIComponent(RELATED_FIELDS)}&errorPolicy=omit&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+        for (const it of res?.value || []) if (it && it.id) found.set(it.id, brief(it));
+      } catch (e) {
+        if (isAuthFailure(e)) throw e;
+        // 舊版不支援 errorPolicy、或其中一筆沒有權限時整批失敗：改為逐筆讀取（限制並行數）
+        await mapLimit(chunk, 4, single);
+      }
+    }
+    return { items: ids.filter((i) => found.has(i)).map((i) => found.get(i)), missing: ids.filter((i) => !found.has(i)) };
+  });
+
+  // 討論與留言（唯讀）：
+  //   1. 留言 API（Azure DevOps Server 2019 起，5.0-preview.2）：留言者、時間、內容、編輯時間，以 continuationToken 分頁
+  //   2. 舊版伺服器沒有留言 API 時，改用工項更新紀錄（updates）中的「討論」（System.History）；這個來源沒有編輯時間
+  handle('tfs.getComments', async (input = {}) => {
+    const id = Number(input.id);
+    if (!Number.isInteger(id) || id <= 0) throw makeError('缺少有效的工項 ID。', 'invalid_params');
+    const cfg = await ctx();
+    const project = String(input.project || '').trim();
+    const top = clampInt(input.top, 1, 200, 50);
+    const order = input.order === 'asc' ? 'asc' : 'desc';
+    if (input.source !== 'updates' && project) {
+      try {
+        const q = new URLSearchParams({ $top: String(top), order, 'api-version': '5.0-preview.2' });
+        if (input.continuationToken) q.set('continuationToken', String(input.continuationToken).slice(0, 500));
+        const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workItems/${id}/comments?${q}`);
+        if (res && Array.isArray(res.comments)) {
+          return {
+            source: 'comments',
+            comments: Detail.normalizeComments(res),
+            totalCount: Number.isFinite(Number(res.totalCount)) ? Number(res.totalCount) : null,
+            next: res.continuationToken ? { continuationToken: String(res.continuationToken) } : null,
+            editTime: true
+          };
+        }
+      } catch (e) {
+        if (isAuthFailure(e) || isForbidden(e)) throw e;
+        // 404／400：伺服器沒有留言 API（或版本不支援）→ 改用更新紀錄
+      }
+    }
+    const skip = clampInt(input.skip, 0, 100000, 0);
+    const PAGE = 200;
+    const res = await tfsRequest(cfg, `_apis/wit/workitems/${id}/updates?$top=${PAGE}&$skip=${skip}&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+    const list = Detail.commentsFromUpdates(res);
+    const count = Array.isArray(res?.value) ? res.value.length : 0;
+    return {
+      source: 'updates',
+      comments: list,
+      totalCount: null,
+      next: count >= PAGE ? { skip: skip + PAGE } : null,
+      editTime: false,
+      note: '此 TFS 版本沒有留言 API，改由工項歷程中的「討論」紀錄顯示；無法顯示留言的編輯時間。'
+    };
+  });
+
+  // ---- 圖片與附件：驗證來源 → 以 Collection 網址重新組出請求 → 下載到記憶體暫存 → 分段傳給面板 ----
+  function attachmentTarget(cfg, url) {
+    const parsed = Detail.parseAttachmentUrl(cfg.tfsUrl, url);
+    if (!parsed) throw makeError('這個圖片或附件的網址不是來自目前設定的 TFS Collection，基於安全不會以你的身分載入。', 'not_permitted');
+    return parsed;
+  }
+
+  async function downloadAttachment(cfg, parsed, name, job) {
+    const res = await tfsRequest(cfg, Detail.attachmentRequestPath(parsed.id, name || parsed.fileName, cfg.apiVersion), {
+      responseType: 'binary',
+      maxBytes: MAX_BLOB,
+      onProgress: (received, total) => { if (job) { job.received = received; job.total = total; } }
+    });
+    return res.buffer;
+  }
+
+  function newJob(cfg, extra = {}) {
+    for (const [k, j] of blobJobs) if (Date.now() - j.at > 15 * 60 * 1000) blobJobs.delete(k);
+    const id = sha256(`${Date.now()}|${Math.random()}|${blobJobs.size}`).slice(0, 24);
+    const job = { id, idKey: cfg.idKey, state: 'loading', received: 0, total: 0, at: Date.now(), ...extra };
+    blobJobs.set(id, job);
+    return job;
+  }
+  const jobView = (j) => ({
+    job: j.id, state: j.state, received: j.received, total: j.total, error: j.error || '', code: j.code || '',
+    ...(j.result ? { result: j.result } : {}), ...(j.files ? { files: j.files, done: j.done || 0 } : {})
+  });
+  // 第一段直接附在結果中：小圖片只需要一次往返
+  const withFirstChunk = (cfg, meta) => (meta && meta.chunks === 1 ? { ...meta, data: blobs.chunk(cfg.idKey, meta.token, 0)?.data || '' } : meta);
+
+  // 開始下載單一圖片或附件；wait=true 時等下載完成再回傳（圖片），否則回傳工作代號由面板查詢進度（附件）
+  handle('tfs.blobStart', async (input = {}) => {
+    const cfg = await ctxWithIdentity();
+    const parsed = attachmentTarget(cfg, input.url);
+    const purpose = input.purpose === 'image' ? 'image' : 'file';
+    const name = Detail.safeFileName(input.name || parsed.fileName || (purpose === 'image' ? 'image.png' : 'attachment'));
+    const cacheKey = `att:${parsed.id}`;
+    const hit = !input.force && blobs.find(cfg.idKey, cacheKey);
+    if (hit) {
+      if (purpose === 'image' && !String(hit.mime).startsWith('image/')) throw makeError('這個附件不是可顯示的圖片格式。', 'invalid_params');
+      return { job: '', state: 'done', received: hit.size, total: hit.size, result: withFirstChunk(cfg, { ...hit, name }) };
+    }
+    const job = newJob(cfg);
+    const run = blobLimit(async () => {
+      const buf = await downloadAttachment(cfg, parsed, name, job);
+      const sniffed = Detail.sniffImage(buf);
+      if (purpose === 'image' && !sniffed) throw makeError('這個附件不是可顯示的圖片格式（只支援 PNG、JPEG、GIF、WebP、BMP）。', 'invalid_params');
+      const mime = sniffed || Detail.mimeFromName(name);
+      job.result = blobs.put(cfg.idKey, cacheKey, buf, { mime, name });
+      job.received = buf.length;
+      job.total = buf.length;
+      job.state = 'done';
+    }).catch((e) => {
+      job.state = 'error';
+      job.error = e.message || String(e);
+      job.code = e.code || '';
+      if (isForbidden(e) || isNotFound(e)) job.error = `無法下載：${isForbidden(e) ? '沒有權限（HTTP 403）' : '找不到檔案或已刪除（HTTP 404）'}`;
+    });
+    if (input.wait) {
+      await run;
+      if (job.state === 'error') { blobJobs.delete(job.id); throw makeError(job.error, job.code || 'action_failed'); }
+      blobJobs.delete(job.id);
+      return { job: '', state: 'done', received: job.received, total: job.total, result: withFirstChunk(cfg, job.result) };
+    }
+    return jobView(job);
+  });
+
+  handle('tfs.blobStatus', async (input = {}) => {
+    const cfg = await ctxWithIdentity();
+    const j = blobJobs.get(String(input.job || ''));
+    if (!j || j.idKey !== cfg.idKey) throw makeError('下載工作已不存在，請重試。', 'invalid_params');
+    return jobView(j);
+  });
+
+  handle('tfs.blobChunk', async (input = {}) => {
+    const cfg = await ctxWithIdentity();
+    const c = blobs.chunk(cfg.idKey, input.token, input.index);
+    if (!c) throw makeError('暫存內容已過期或屬於其他身分，請重新載入。', 'invalid_params');
+    return c;
+  });
+
+  handle('tfs.blobRelease', async (input = {}) => {
+    for (const t of Array.isArray(input.tokens) ? input.tokens.slice(0, 200) : [input.token]) blobs.release(t);
+    return { ok: true };
+  });
+
+  // 批次下載：依序下載選取的附件，組成一個 ZIP（同名檔案自動加上編號，不會互相覆蓋）
+  handle('tfs.zipStart', async (input = {}) => {
+    const cfg = await ctxWithIdentity();
+    const list = (Array.isArray(input.files) ? input.files : []).slice(0, 100).map((f) => ({ url: String(f?.url || ''), name: Detail.safeFileName(f?.name), size: Number(f?.size) || 0 }));
+    if (!list.length) throw makeError('沒有選取要下載的附件。', 'invalid_params');
+    const parsed = list.map((f) => ({ ...f, target: attachmentTarget(cfg, f.url) }));
+    const expected = parsed.reduce((n, f) => n + (f.size || 0), 0);
+    if (expected > MAX_ZIP) throw makeError(`選取的附件共約 ${Math.round(expected / 1048576)} MB，超過批次下載上限 ${MAX_ZIP / 1048576} MB，請分批下載。`, 'too_large');
+    const zipName = Detail.safeFileName(input.zipName || 'attachments.zip');
+    const job = newJob(cfg, { files: parsed.map((f) => ({ name: f.name, state: 'pending', error: '' })), done: 0, total: expected });
+    (async () => {
+      const ok = [];
+      let bytes = 0;
+      for (let i = 0; i < parsed.length; i++) {
+        const f = parsed[i];
+        const row = job.files[i];
+        row.state = 'loading';
+        try {
+          const hit = blobs.find(cfg.idKey, `att:${f.target.id}`);
+          const buf = hit ? blobs.get(cfg.idKey, hit.token).buf : await blobLimit(() => downloadAttachment(cfg, f.target, f.name, null));
+          bytes += buf.length;
+          if (bytes > MAX_ZIP) throw makeError(`超過批次下載上限 ${MAX_ZIP / 1048576} MB`, 'too_large');
+          ok.push({ name: f.name, data: buf });
+          row.state = 'done';
+          job.received = bytes;
+        } catch (e) {
+          row.state = 'error';
+          row.error = isForbidden(e) ? '沒有權限（HTTP 403）' : isNotFound(e) ? '找不到檔案（HTTP 404）' : (e.message || String(e));
+          if (isAuthFailure(e)) { job.state = 'error'; job.error = e.message; return; }
+        }
+        job.done = i + 1;
+      }
+      if (!ok.length) { job.state = 'error'; job.error = '所有附件都下載失敗。'; return; }
+      const zip = Detail.buildZip(ok);
+      job.result = { ...blobs.put(cfg.idKey, `zip:${job.id}`, zip.buffer, { mime: 'application/zip', name: zipName }), names: zip.names };
+      job.state = 'done';
+    })().catch((e) => { job.state = 'error'; job.error = e.message || String(e); });
+    return jobView(job);
+  });
+
   // ---- 快取管理 ----
-  handle('cache.stats', async () => {
+  handle('cache.stats', async (input = {}) => {
     await config();
+    if (input.checkAcl) await store.checkAcl();
     const st = await store.stats();
-    return { ...st, dir: st.dir };
+    return { ...st, dir: st.dir, temp: blobs.stats() };
   });
 
   // 清除快取：只刪除快取資料；專案別名、收藏、排序與其他偏好存在外掛儲存區，不受影響
@@ -1535,6 +1937,8 @@ export default function activate(orca) {
     clearMetaCache();
     verified.clear();
     listMemo.clear();
+    blobs.clear();
+    blobJobs.clear();
     return { ok: true, stats: await store.stats() };
   });
 

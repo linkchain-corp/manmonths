@@ -4,23 +4,26 @@
 // 放不下數千筆工項的查詢結果。Worker 是受信任的 Node 程序，可以直接使用本機檔案；不需要另外架設服務或開 HTTP 連接埠。
 //
 // 目錄結構（預設 Windows：%USERPROFILE%\AppData\Local\orca-tfs-work-items\cache）：
-//   meta.json                 { format, salt }：格式版本與本機隨機鹽（用來雜湊識別資料，不含任何認證資訊）
+//   meta.json                 { format, salt, key }：格式版本、本機隨機鹽（用來雜湊識別資料）、以 DPAPI 保護的資料金鑰
 //   sessions.json             { 認證指紋: { ns, at } }：同一組設定下次開啟時，在確認身分前就能找到自己的快取
-//   <ns>/<kind>.<hash>.json   { v, kind, key, savedAt, data }
+//   <ns>/<kind>.<hash>.json   AES-256-GCM 加密的 { v, kind, key, savedAt, data }（第四階段起）
 //
 // 安全性：
 // - 不寫入 PAT、密碼或 Authorization 標頭。認證指紋是「本機鹽 + 網址 + 認證方式 + Windows 帳號 + PAT 的 SHA-256」再雜湊，
 //   無法還原 PAT；換 PAT 或換帳號就是不同的指紋，找不到上一個身分的快取。
 // - ns（命名空間）= 鹽 + Collection 網址 + Collection ID + 使用者身分 ID 的雜湊；不同身分永遠不共用資料。
 // - 檔案毀損（JSON 解析失敗、格式不符）時刪除該檔並當作沒有快取，不影響外掛運作。
+// - 第四階段：檔案內容加密（金鑰隨機產生，以 Windows DPAPI CurrentUser 保護，不寫死在程式）；
+//   資料夾權限只保留目前使用者與 SYSTEM（見 secure-store.mjs）。DPAPI 無法使用時只用記憶體，不寫入未加密的資料。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { loadDataKey, encrypt, decrypt, restrictDirectory, inspectDirectory } from './secure-store.mjs';
 
-export const CACHE_FORMAT = 1;
-export const KINDS = ['list', 'item', 'projects', 'types', 'states', 'paths', 'tags', 'people', 'me', 'overlay'];
+export const CACHE_FORMAT = 2; // 2：第四階段起檔案內容加密（舊格式的快取會整個重建）
+export const KINDS = ['list', 'item', 'detail', 'projects', 'types', 'states', 'paths', 'tags', 'people', 'me', 'overlay', 'fields'];
 const KIND_RE = /^[a-z]{1,16}$/;
 const NS_RE = /^[0-9a-f]{32}$/;
 const MAX_SESSIONS = 50;
@@ -42,8 +45,16 @@ export const sha256 = (s) => crypto.createHash('sha256').update(String(s)).diges
  * @param {number} o.ttlMs 有效期限（超過就刪除，不再顯示）
  * @param {boolean} o.enabled 停用時所有讀寫都不動作
  */
-export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 1024 * 1024, ttlMs = 7 * 86400000, enabled = true, now = Date.now, log = () => {} } = {}) {
+export function createCacheStore({
+  dir = defaultCacheDir(), maxBytes = 200 * 1024 * 1024, ttlMs = 7 * 86400000, enabled = true, now = Date.now, log = () => {},
+  // 'auto'：Windows 用 DPAPI、其他平台用金鑰檔；'file'：金鑰檔（自動化測試用，避免每次啟動 PowerShell）；'none'：不加密（只供測試）
+  encryption = process.env.TFS_WORK_ITEMS_CACHE_KEY || 'auto',
+  protectDir = true
+} = {}) {
   let salt = '';
+  let dataKey = null;        // AES-256 金鑰（只在記憶體）
+  let keyMethod = 'none';
+  let acl = { checked: false };
   let ready = null;          // init() 的 Promise
   let broken = '';           // 無法使用檔案快取的原因（例如沒有寫入權限）；此時改為只用記憶體
   let sessions = {};
@@ -58,9 +69,9 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
   const fileOfHash = (ns, kind, hash) => path.join(dir, ns, `${kind}.${hash}.json`);
   const hashOf = (kind, key) => sha256(`${kind}\u0000${key}`).slice(0, 40);
 
-  function remember(file, value, savedAt) {
+  function remember(file, value, savedAt, key) {
     hot.delete(file);
-    hot.set(file, { value, savedAt });
+    hot.set(file, { value, savedAt, key });
     while (hot.size > HOT_MAX) hot.delete(hot.keys().next().value);
   }
 
@@ -73,10 +84,18 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
     total = 0;
   }
 
-  async function writeAtomic(file, text) {
+  // 加密的附加資料：命名空間資料夾＋檔名（檔案被搬到其他身分的資料夾後無法解開）
+  const aadOf = (file) => path.relative(dir, file).split(path.sep).join('/');
+
+  async function writeAtomic(file, text, { secret = false } = {}) {
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     await fsp.mkdir(path.dirname(file), { recursive: true });
-    await fsp.writeFile(tmp, text, 'utf8');
+    if (secret) {
+      if (!dataKey) throw new Error('快取金鑰無法使用');
+      await fsp.writeFile(tmp, encrypt(dataKey, text, aadOf(file)), { mode: 0o600 });
+    } else {
+      await fsp.writeFile(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    }
     try {
       await fsp.rename(tmp, file);
     } catch (e) {
@@ -88,13 +107,31 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
 
   async function init() {
     try {
-      await fsp.mkdir(dir, { recursive: true });
+      await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+      // 限制資料夾權限（只保留目前使用者與 SYSTEM）；失敗不影響運作，設定頁會顯示檢查結果
+      if (protectDir) acl = await restrictDirectory(dir).catch(() => ({ checked: false }));
       let meta = null;
       try { meta = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8')); } catch { meta = null; }
+      let fresh = false;
       if (!meta || meta.format !== CACHE_FORMAT || typeof meta.salt !== 'string' || meta.salt.length < 32) {
-        // 第一次使用、格式升級或 meta 毀損：整個快取重建（快取只是加速，重建不會遺失使用者設定）
+        // 第一次使用、格式升級（含舊版未加密的快取）或 meta 毀損：整個快取重建（快取只是加速，重建不會遺失使用者設定）
         await wipeDir();
         meta = { format: CACHE_FORMAT, salt: crypto.randomBytes(24).toString('hex') };
+        fresh = true;
+      }
+      // 資料金鑰：解不開（換了 Windows 帳號、金鑰毀損）就清空快取並換新的金鑰
+      let k;
+      try {
+        k = await loadDataKey(dir, fresh ? null : meta, { mode: encryption });
+      } catch {
+        if (!fresh) { await wipeDir(); meta = { format: CACHE_FORMAT, salt: crypto.randomBytes(24).toString('hex') }; }
+        k = await loadDataKey(dir, null, { mode: encryption }); // 再失敗就丟出：改為只用記憶體
+        fresh = true;
+      }
+      dataKey = k.key;
+      keyMethod = k.method;
+      if (k.created || fresh) {
+        meta = { ...meta, key: k.metaKey || undefined };
         await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta));
       }
       salt = meta.salt;
@@ -122,6 +159,7 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
       await trim();
     } catch (e) {
       broken = e.message || String(e);
+      dataKey = null;
       log(`TFS 快取無法使用檔案儲存，改為只用記憶體：${broken}`);
     }
   }
@@ -164,10 +202,10 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
     if (!info) return null;
     if (now() - info.at > cfg.ttlMs) { await removeFile(file, info); return null; }
     const h = hot.get(file);
-    if (h) { remember(file, h.value, h.savedAt); return { data: h.value, savedAt: h.savedAt }; }
+    if (h) { remember(file, h.value, h.savedAt, h.key); return { data: h.value, savedAt: h.savedAt, key: h.key }; }
     let parsed;
     try {
-      parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
+      parsed = JSON.parse(decrypt(dataKey, await fsp.readFile(file), aadOf(file)));
     } catch {
       await removeFile(file, info); // 毀損：刪除後重建
       return null;
@@ -176,7 +214,7 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
       await removeFile(file, info);
       return null;
     }
-    remember(file, parsed.data, parsed.savedAt);
+    remember(file, parsed.data, parsed.savedAt, parsed.key);
     return { data: parsed.data, savedAt: parsed.savedAt, key: parsed.key };
   }
 
@@ -249,13 +287,13 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
       const bytes = Buffer.byteLength(text, 'utf8');
       if (bytes > cfg.maxBytes / 2) return false; // 單筆超過容量一半就不存，避免把其他資料全部擠掉
       // 先更新記憶體中的索引與內容：寫入完成前讀取也能取得最新資料
-      remember(file, data, savedAt);
+      remember(file, data, savedAt, key);
       const prev = index.get(file);
       if (prev) total -= prev.bytes;
       index.set(file, { ns, kind, bytes, at: now() });
       total += bytes;
       try {
-        await queued(file, () => writeAtomic(file, text));
+        await queued(file, () => writeAtomic(file, text, { secret: true }));
       } catch (e) {
         hot.delete(file);
         if (index.get(file)?.bytes === bytes) { index.delete(file); total -= bytes; }
@@ -276,6 +314,18 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
     async entries(ns, kind) {
       if (!(await usable())) return [];
       return [...index.entries()].filter(([, i]) => i.ns === ns && i.kind === kind).map(([file, i]) => ({ file, ...i }));
+    },
+
+    /** 某個命名空間中某種資料的檔名雜湊（可用 getByHash 讀取） */
+    async hashes(ns, kind) {
+      if (!(await usable())) return [];
+      const out = [];
+      for (const [file, i] of index) {
+        if (i.ns !== ns || i.kind !== kind) continue;
+        const m = /\.([0-9a-f]{40})\.json$/.exec(file);
+        if (m) out.push(m[1]);
+      }
+      return out;
     },
 
     async deleteKind(ns, kind) {
@@ -301,7 +351,7 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
       if (broken) return;
       for (const file of [...queues.keys()]) await queues.get(file)?.catch(() => {});
       for (const name of await fsp.readdir(dir).catch(() => [])) {
-        if (name === 'meta.json') continue;
+        if (name === 'meta.json' || name === 'cache.key') continue; // 保留鹽值與資料金鑰
         await fsp.rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
       }
       index.clear();
@@ -318,7 +368,14 @@ export function createCacheStore({ dir = defaultCacheDir(), maxBytes = 200 * 102
         k.entries++;
         k.bytes += i.bytes;
       }
-      return { enabled: cfg.enabled, broken, dir, bytes: total, entries: index.size, maxBytes: cfg.maxBytes, ttlMs: cfg.ttlMs, byKind };
+      return { enabled: cfg.enabled, broken, dir, bytes: total, entries: index.size, maxBytes: cfg.maxBytes, ttlMs: cfg.ttlMs, byKind, encryption: broken ? 'none' : keyMethod, acl };
+    },
+
+    /** 重新檢查資料夾權限（設定頁） */
+    async checkAcl() {
+      await ensure();
+      acl = await inspectDirectory(dir).catch(() => ({ checked: false }));
+      return acl;
     },
 
     // 測試用

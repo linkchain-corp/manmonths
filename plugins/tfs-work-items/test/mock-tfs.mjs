@@ -213,9 +213,30 @@ function itemFields(it) {
     'System.IterationPath': it.iteration || it.project,
     'System.AreaPath': it.area || it.project,
     ...(it.tags ? { 'System.Tags': it.tags } : {}),
-    ...(it.description ? { 'System.Description': it.description } : {})
+    ...(it.description ? { 'System.Description': it.description } : {}),
+    // 第四階段：Bug 的重現步驟、驗收條件、系統資訊與其他（含自訂）欄位
+    ...(it.reproSteps ? { 'Microsoft.VSTS.TCM.ReproSteps': it.reproSteps } : {}),
+    ...(it.acceptance ? { 'Microsoft.VSTS.Common.AcceptanceCriteria': it.acceptance } : {}),
+    ...(it.systemInfo ? { 'Microsoft.VSTS.TCM.SystemInfo': it.systemInfo } : {}),
+    ...(it.fields || {})
   };
 }
+
+// 第四階段：欄位定義（_apis/wit/fields），決定哪些欄位是 HTML
+export const FIELD_DEFS = [
+  { referenceName: 'System.Description', name: 'Description', type: 'html' },
+  { referenceName: 'Microsoft.VSTS.TCM.ReproSteps', name: 'Repro Steps', type: 'html' },
+  { referenceName: 'Microsoft.VSTS.Common.AcceptanceCriteria', name: 'Acceptance Criteria', type: 'html' },
+  { referenceName: 'Microsoft.VSTS.TCM.SystemInfo', name: 'System Info', type: 'html' },
+  { referenceName: 'System.History', name: 'History', type: 'history' },
+  { referenceName: 'Custom.BusinessImpact', name: '業務影響說明', type: 'html' },
+  { referenceName: 'Custom.Customer', name: '客戶名稱', type: 'string' },
+  { referenceName: 'Microsoft.VSTS.Common.Severity', name: 'Severity', type: 'string' },
+  { referenceName: 'Microsoft.VSTS.Scheduling.RemainingWork', name: 'Remaining Work', type: 'double' }
+];
+
+// 第四階段：附件內容（GUID -> { name, data: Buffer, contentType }）
+export const attachmentUrl = (base, guid, name) => `${base}/_apis/wit/attachments/${guid}${name ? `?fileName=${encodeURIComponent(name)}` : ''}`;
 
 // 依路徑清單組出 classificationnodes 的樹（根節點名稱 = 專案名稱）
 function pathTree(project, paths) {
@@ -255,7 +276,7 @@ export const DEFAULT_TYPES = [
  *     typesIncludeStates：workitemtypes 回應內含 states（新版 TFS）
  */
 export async function startMockTfs({
-  items = makeItems(), onRequest, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
+  items = makeItems(), onRequest, attachments = new Map(), commentsApi = true, fieldsApi = true, errorPolicyApi = true, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
   hiddenTypes = ['Shared Steps'], categories = true, identityPicker = true, identities = true, tagsApi = 'wit', today = MOCK_TODAY, meAccountNoDomain = false,
   collectionId = '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', control = {}
 } = {}) {
@@ -385,6 +406,48 @@ export async function startMockTfs({
       if (top) rows = rows.slice(0, top);
       return json(200, { workItems: rows.map((r) => ({ id: r.id })) });
     }
+    // ---- 第四階段：欄位定義、附件、留言、更新紀錄 ----
+    if (p === '/_apis/wit/fields') {
+      if (!fieldsApi) return json(404, { message: 'mock：沒有欄位端點' });
+      return json(200, { count: FIELD_DEFS.length, value: FIELD_DEFS });
+    }
+    const att = /^(?:\/[^/]+)?\/_apis\/wit\/attachments\/([0-9a-fA-F-]{36})$/.exec(p);
+    if (att) {
+      const a = attachments.get(att[1].toLowerCase());
+      if (control.attachFail && control.attachFail > 0) { control.attachFail--; return json(500, { message: 'mock：暫時失敗' }); }
+      if (!a) return json(404, { message: 'mock：找不到附件' });
+      if (a.forbidden) return json(403, { message: 'mock：沒有權限' });
+      res.writeHead(200, { 'Content-Type': a.contentType || 'application/octet-stream', 'Content-Length': a.data.length });
+      return res.end(a.data);
+    }
+    const cm = /^\/([^/]+)\/_apis\/wit\/workItems\/(\d+)\/comments$/.exec(p);
+    if (cm) {
+      if (!commentsApi) return json(404, { message: 'mock：此版本沒有留言 API' });
+      const it = items.find((i) => i.id === Number(cm[2]));
+      if (!it) return json(404, { message: 'TF401232: 找不到工項' });
+      if (it.forbidden) return json(403, { message: 'TF237088: 沒有權限讀取工項' });
+      const all = [...(it.comments || [])].sort((a, b) => (url.searchParams.get('order') === 'asc' ? 1 : -1) * (Date.parse(a.createdDate) - Date.parse(b.createdDate)));
+      const top = Number(url.searchParams.get('$top')) || 200;
+      const start = Number(url.searchParams.get('continuationToken')) || 0;
+      const page = all.slice(start, start + top);
+      return json(200, {
+        totalCount: all.length, count: page.length, comments: page,
+        ...(start + top < all.length ? { continuationToken: String(start + top) } : {})
+      });
+    }
+    const upd = /^\/_apis\/wit\/workitems\/(\d+)\/updates$/.exec(p);
+    if (upd) {
+      const it = items.find((i) => i.id === Number(upd[1]));
+      if (!it) return json(404, { message: 'TF401232: 找不到工項' });
+      if (it.forbidden) return json(403, { message: 'TF237088: 沒有權限讀取工項' });
+      const all = (it.comments || []).map((c, i) => ({
+        id: i + 2, rev: i + 2, revisedBy: c.createdBy, revisedDate: c.createdDate,
+        fields: { 'System.History': { newValue: c.text }, 'System.ChangedDate': { newValue: c.createdDate } }
+      }));
+      const top = Number(url.searchParams.get('$top')) || 200;
+      const skip = Number(url.searchParams.get('$skip')) || 0;
+      return json(200, { count: all.length, value: [{ id: 1, rev: 1, fields: {} }, ...all].slice(skip, skip + top) });
+    }
     const single = /^\/_apis\/wit\/workitems\/(\d+)$/.exec(p);
     // 更新工項（JSON Patch）：只支援測試需要的欄位
     if (single && req.method === 'PATCH') {
@@ -412,18 +475,37 @@ export async function startMockTfs({
       const it = items.find((i) => i.id === Number(single[1]));
       if (!it) return json(404, { message: 'TF401232: 找不到工項' });
       if (it.forbidden) return json(403, { message: 'TF237088: 沒有權限讀取工項' });
+      const expand = url.searchParams.get('$expand');
+      if (expand && url.searchParams.get('fields')) return json(400, { message: 'VS403437: 不能同時指定 $expand 與 fields' });
+      if (expand) {
+        const base = `http://${req.headers.host}${COLLECTION}`;
+        return json(200, {
+          id: it.id, rev: 3, fields: Object.fromEntries(Object.entries(itemFields(it)).map(([k, v]) => [k, typeof v === 'string' ? v.replaceAll('{base}', base) : v])),
+          ...(/all|relations/i.test(expand) ? { relations: (it.relations || []).map((r) => ({ ...r, url: r.url.replace('{base}', base) })) } : {}),
+          _links: { html: { href: `${base}/${encodeURIComponent(it.project)}/_workitems/edit/${it.id}` } }
+        });
+      }
       return json(200, { id: it.id, rev: 1, fields: pickFields(itemFields(it), url.searchParams.get('fields')) });
     }
     if (p === '/_apis/wit/workitems') {
       const ids = String(url.searchParams.get('ids') || '').split(',').filter(Boolean).map(Number);
       if (ids.length > 200) return json(400, { message: 'VS403474: 一次最多只能取得 200 筆工項' });
       const byId = new Map(items.map((i) => [i.id, i]));
+      // errorPolicy=omit：找不到或沒有權限的工項回傳 null；沒有指定時，整批失敗（與真實伺服器相同）
+      const omit = url.searchParams.get('errorPolicy') === 'omit';
+      if (omit && !errorPolicyApi) return json(400, { message: 'mock：此版本不支援 errorPolicy' });
+      const bad = ids.find((i) => !byId.has(i) || byId.get(i).forbidden);
+      if (bad && !omit && url.searchParams.get('fields')?.includes('System.AssignedTo') && control.strictBatch) {
+        return json(byId.has(bad) ? 403 : 404, { message: `TF401232: 工項 ${bad} 不存在或沒有權限` });
+      }
       return json(200, {
         count: ids.length,
-        value: ids.filter((i) => byId.has(i)).map((i) => {
-          const it = byId.get(i);
-          return { id: it.id, rev: 1, fields: pickFields(itemFields(it), url.searchParams.get('fields')) };
-        })
+        value: omit
+          ? ids.map((i) => (byId.has(i) && !byId.get(i).forbidden ? { id: i, rev: 1, fields: pickFields(itemFields(byId.get(i)), url.searchParams.get('fields')) } : null))
+          : ids.filter((i) => byId.has(i) && !byId.get(i).forbidden).map((i) => {
+            const it = byId.get(i);
+            return { id: it.id, rev: 1, fields: pickFields(itemFields(it), url.searchParams.get('fields')) };
+          })
       });
     }
     return json(404, { message: `mock 沒有實作：${req.method} ${url.pathname}` });
