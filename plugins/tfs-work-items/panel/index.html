@@ -39,6 +39,14 @@
       <symbol id="i-success" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.6 8.2l1.7 1.7 3.2-3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-tree" viewBox="0 0 16 16"><path d="M3.5 2.5h4v3h-4zM8.5 10.5h4v3h-4zM5.5 5.5V12h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2.5 9 4.3 3.5h7.4L13.5 9v3.5h-11zM2.5 9h3.2l.8 1.6h3l.8-1.6h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-star" viewBox="0 0 16 16"><path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-star-fill" viewBox="0 0 16 16"><path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z" fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-sort" viewBox="0 0 16 16"><path d="M3 4h10M3 8h7M3 12h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 16 16"><path d="M8 3v10M4 9l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-link" viewBox="0 0 16 16"><path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.8 2.8 0 0 1 4 4l-1 1M9 11.5l-1 1a2.8 2.8 0 0 1-4-4l1-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-state" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></symbol>
+      <symbol id="i-history" viewBox="0 0 16 16"><path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7M2.6 2.6v2.6h2.6M8 5v3.2l2 1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     </defs>
   </svg>
 
@@ -70,40 +78,26 @@
       <div class="searchbox">
         <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
         <input id="search-input" class="control" type="search" autocomplete="off" spellcheck="false"
-               aria-label="搜尋標題或工項編號" placeholder="搜尋標題，或輸入 #編號（如 #1234）">
+               aria-label="搜尋標題或工項編號" aria-haspopup="listbox" aria-expanded="false" placeholder="搜尋標題，或輸入 #編號（如 #1234）">
         <button id="search-clear" class="input-clear hidden" type="button" title="清除搜尋" aria-label="清除搜尋">
           <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
         </button>
       </div>
-      <div class="filter-grid">
-        <div id="project-filter-combo" class="combo f-project">
-          <svg class="ic combo-icon" aria-hidden="true"><use href="#i-folder"/></svg>
-          <input id="project-filter" class="control" type="text" autocomplete="off" spellcheck="false"
-                 role="combobox" aria-expanded="false" aria-controls="project-filter-list" aria-label="專案"
-                 placeholder="所有專案" title="依專案篩選，可輸入名稱或描述搜尋">
-          <button id="project-filter-clear" class="combo-clear hidden" type="button" title="清除，顯示所有專案" aria-label="清除專案篩選">
-            <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
-          </button>
-          <div id="project-filter-list" class="combo-list hidden" role="listbox"></div>
-        </div>
-        <div id="state-multi" class="multi f-state">
-          <button id="state-filter-btn" class="control multi-btn" type="button"
-                  aria-haspopup="listbox" aria-expanded="false" title="依工作狀態篩選（可複選）">所有狀態</button>
-          <svg class="ic multi-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
-          <div id="state-filter-pop" class="multi-pop hidden" role="listbox" aria-multiselectable="true"></div>
-        </div>
-        <div class="f-row">
-          <div class="seg" id="scope-pills" role="group" aria-label="指派對象">
-            <button type="button" data-scope="mine" class="active" aria-pressed="true">指派給我</button>
-            <button type="button" data-scope="all" aria-pressed="false">全部人員</button>
-          </div>
-          <div class="seg" id="type-pills" role="group" aria-label="工項類型">
-            <button type="button" data-type="All" class="active" aria-pressed="true">全部類型</button>
-            <button type="button" data-type="Task" aria-pressed="false" title="Task"><svg class="ic t-task" aria-hidden="true"><use href="#i-task"/></svg>Task</button>
-            <button type="button" data-type="Bug" aria-pressed="false" title="Bug"><svg class="ic t-bug" aria-hidden="true"><use href="#i-bug"/></svg>Bug</button>
-          </div>
-        </div>
+      <div id="filter-grid" class="filter-grid">
+        <button id="pk-project" class="control pk-btn f-project" type="button" aria-haspopup="listbox" aria-expanded="false" title="查詢範圍與專案（可複選、可搜尋、可收藏）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="pk-label">所有專案</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-type" class="control pk-btn f-type" type="button" aria-haspopup="listbox" aria-expanded="false" title="工項類型（可複選）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-item"/></svg><span class="pk-label">Task、Bug</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-state" class="control pk-btn f-state" type="button" aria-haspopup="listbox" aria-expanded="false" title="工項狀態：未結案／已結案／全部，可再複選特定狀態">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-state"/></svg><span class="pk-label">未結案</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-assignee" class="control pk-btn f-assignee" type="button" aria-haspopup="listbox" aria-expanded="false" title="指派對象">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-user"/></svg><span class="pk-label">指派給我</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
       </div>
+      <div id="exact-note" class="exact-note hidden" role="status"></div>
     </section>
 
     <!-- 結果列：筆數、清除篩選、展開收合、顯示模式 -->
@@ -113,6 +107,14 @@
         <span id="list-scope" class="muted"></span>
       </div>
       <div class="listbar-tools">
+        <div class="sort-group" role="group" aria-label="排序">
+          <button id="btn-sort" class="btn btn-ghost btn-sm sort-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="排序方式">
+            <svg class="ic" aria-hidden="true"><use href="#i-sort"/></svg><span id="sort-label" class="btn-label">最後更新</span>
+          </button>
+          <button id="btn-sort-dir" class="btn btn-icon btn-sm" type="button" title="降冪（新到舊）" aria-label="切換升冪／降冪">
+            <svg class="ic" aria-hidden="true"><use id="sort-dir-icon" href="#i-arrow-down"/></svg>
+          </button>
+        </div>
         <button id="btn-clear-filters" class="btn btn-ghost btn-sm hidden" type="button" title="清除搜尋與篩選，恢復預設查詢條件">
           <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg><span>清除篩選</span>
         </button>
@@ -191,6 +193,23 @@
               <svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg><span class="btn-label">測試連線並載入專案</span>
             </button>
           </div>
+        </div>
+
+        <div id="links-section" class="form-section">
+          <h3 class="form-section-title">Orca 專案關聯</h3>
+          <label class="check">
+            <input id="cfg-autolink" type="checkbox" checked>
+            <span>切換 Orca 專案或 Workspace 時，自動帶入關聯的 TFS 專案並重新查詢</span>
+          </label>
+          <div class="hint">只調整「專案」條件，其他搜尋條件保留。未建立關聯的 Orca 專案不會自動切換；手動選擇專案後，直到下一次切換 Orca 專案前都不會被覆蓋。開啟外掛時，目前 Orca 專案有關聯就優先使用，否則恢復上次使用的專案。</div>
+          <div id="links-current" class="links-current"></div>
+          <div class="field-row links-tools">
+            <input id="links-search" class="control" type="search" autocomplete="off" spellcheck="false" placeholder="搜尋 Orca 專案" aria-label="搜尋 Orca 專案">
+            <button id="btn-links-refresh" class="btn btn-sm" type="button" title="重新讀取 Orca 專案並偵測 Git remote">
+              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>重新偵測</span>
+            </button>
+          </div>
+          <div id="links-list" class="links-list"></div>
         </div>
 
         <div class="form-section">
@@ -333,6 +352,9 @@
       <section id="view-list" class="list" aria-label="工項清單"></section>
     </main>
   </div>
+
+  <!-- 共用浮動選單（專案、類型、狀態、指派、排序、搜尋紀錄、關聯設定） -->
+  <div id="pk-pop" class="pk-pop hidden" role="dialog" aria-modal="false"></div>
 
   <script src="ui-helpers.js"></script>
   <script src="panel.js"></script>

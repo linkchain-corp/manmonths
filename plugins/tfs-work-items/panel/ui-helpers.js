@@ -4,7 +4,7 @@
   'use strict';
 
   const PALETTE_SIZE = 8;
-  const PREFS_VERSION = 1;
+  const PREFS_VERSION = 2;
   const VIEW_MODES = ['compact', 'detailed'];
   const MAX_COLLAPSED = 500;
   const MAX_COLORS = 1000;
@@ -68,7 +68,59 @@
     return map;
   }
 
-  /** 從儲存讀回的偏好設定：不認得或格式錯誤的欄位都回到預設值。 */
+  // ---- 第二階段：查詢偏好 ----
+  const RANGES = ['all', 'orca', 'favorites', 'manual'];
+  const STATE_MODES = ['open', 'closed', 'all'];
+  const ASSIGNEES = ['mine', 'all', 'unassigned', 'person'];
+  const SORT_FIELDS = [
+    { value: 'changed', label: '最後更新', defaultDir: 'desc' },
+    { value: 'created', label: '建立時間', defaultDir: 'desc' },
+    { value: 'id', label: '工項編號', defaultDir: 'desc' },
+    { value: 'priority', label: '優先權', defaultDir: 'asc' },
+    { value: 'title', label: '工項標題', defaultDir: 'asc' }
+  ];
+  const MAX_RECENT = 10;
+  const MAX_FAVORITES = 200;
+  const MAX_SEARCH_CHARS = 100;
+
+  const strList = (v, max) =>
+    Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))].slice(0, max) : [];
+
+  function normalizeSort(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    const field = SORT_FIELDS.find((f) => f.value === s.field) || SORT_FIELDS[0];
+    const dir = s.dir === 'asc' || s.dir === 'desc' ? s.dir : field.defaultDir;
+    return { field: field.value, dir };
+  }
+
+  function normalizePerson(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 200) : '';
+    return name || id ? { name: name || id, id } : null;
+  }
+
+  /** 查詢條件（可持久化）；缺少或錯誤的欄位回到預設值 */
+  function normalizeQuery(raw) {
+    const q = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const projects = strList(q.projects, 200);
+    let range = RANGES.includes(q.range) ? q.range : projects.length ? 'manual' : 'all';
+    if (range === 'manual' && projects.length === 0) range = 'all';
+    const assignee = ASSIGNEES.includes(q.assignee) ? q.assignee : 'mine';
+    const person = normalizePerson(q.person);
+    return {
+      range,
+      projects: range === 'manual' ? projects : [],
+      types: strList(q.types, 50),
+      stateMode: STATE_MODES.includes(q.stateMode) ? q.stateMode : 'open',
+      states: strList(q.states, 100),
+      assignee: assignee === 'person' && !person ? 'mine' : assignee,
+      person: assignee === 'person' ? person : null,
+      sort: normalizeSort(q.sort)
+    };
+  }
+
+  /** 從儲存讀回的偏好設定：不認得或格式錯誤的欄位都回到預設值。v1（第一階段）的資料會保留。 */
   function normalizePrefs(raw) {
     const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const collapsed = Array.isArray(p.collapsed)
@@ -84,8 +136,209 @@
       version: PREFS_VERSION,
       viewMode: VIEW_MODES.includes(p.viewMode) ? p.viewMode : 'compact',
       collapsed,
-      projectColors
+      projectColors,
+      favorites: strList(p.favorites, MAX_FAVORITES),
+      recentProjects: strList(p.recentProjects, MAX_RECENT),
+      recentSearches: strList(p.recentSearches, MAX_RECENT).map((s) => s.slice(0, MAX_SEARCH_CHARS)),
+      // 沒有儲存過查詢條件（第一階段升級上來）時為 null，由面板依「預設專案」設定決定
+      query: p.query && typeof p.query === 'object' ? normalizeQuery(p.query) : null,
+      autoLink: p.autoLink !== false
     };
+  }
+
+  /** 收藏／取消收藏，回傳新陣列 */
+  function toggleFavorite(list, name) {
+    const arr = Array.isArray(list) ? list.slice() : [];
+    const i = arr.indexOf(name);
+    if (i >= 0) arr.splice(i, 1);
+    else if (name) arr.push(name);
+    return arr.slice(-MAX_FAVORITES);
+  }
+
+  /** 最近使用：新的放最前面、去重（搜尋字不分大小寫）、最多 10 筆 */
+  function pushRecent(list, value, { max = MAX_RECENT, caseInsensitive = false } = {}) {
+    const v = String(value || '').trim().slice(0, MAX_SEARCH_CHARS);
+    const arr = Array.isArray(list) ? list.slice() : [];
+    if (!v) return arr.slice(0, max);
+    const key = (s) => (caseInsensitive ? s.toLowerCase() : s);
+    return [v, ...arr.filter((x) => key(x) !== key(v))].slice(0, max);
+  }
+
+  function removeRecent(list, value) {
+    return (Array.isArray(list) ? list : []).filter((x) => x !== value);
+  }
+
+  /**
+   * 專案選單排序：收藏（依專案顯示順序）→ 最近使用（不含收藏）→ 其他。
+   * @param {{name:string}[]} projects 依顯示順序排列的專案
+   */
+  function orderProjects(projects, favorites, recent) {
+    const fav = new Set(favorites || []);
+    const recentList = (recent || []).filter((n) => !fav.has(n));
+    const recentSet = new Set(recentList);
+    const byName = new Map((projects || []).map((p) => [p.name, p]));
+    return {
+      favorites: (projects || []).filter((p) => fav.has(p.name)),
+      recent: recentList.map((n) => byName.get(n)).filter(Boolean),
+      others: (projects || []).filter((p) => !fav.has(p.name) && !recentSet.has(p.name))
+    };
+  }
+
+  /**
+   * 依查詢範圍決定實際要查的 TFS 專案。
+   * 回傳 { projects: string[] | null（null = 全部專案）, blocked?: 'no-link' | 'no-favorites' | 'unsupported' }
+   * orca：{ supported, tfsProjects } 目前 Orca 專案的關聯
+   */
+  function resolveProjects(query, { favorites = [], orca = null } = {}) {
+    const q = query || {};
+    if (q.range === 'manual') return { projects: (q.projects || []).slice() };
+    if (q.range === 'favorites') {
+      return favorites.length ? { projects: favorites.slice() } : { projects: [], blocked: 'no-favorites' };
+    }
+    if (q.range === 'orca') {
+      if (!orca || orca.supported === false) return { projects: [], blocked: 'unsupported' };
+      const list = (orca.tfsProjects || []).slice();
+      return list.length ? { projects: list } : { projects: [], blocked: 'no-link' };
+    }
+    return { projects: null };
+  }
+
+  /**
+   * 開啟外掛時的查詢範圍優先順序：
+   *   1) 已啟用自動關聯，而且目前 Orca 專案有關聯 → 目前 Orca 專案
+   *   2) 上次保存的查詢條件（含上次手動選的專案）
+   *   3) 設定頁的預設專案；沒有就全部專案
+   * 只回傳專案範圍相關欄位，其餘條件由呼叫端沿用保存值。
+   */
+  function startupRange({ autoLink, orca, saved, defaultProject }) {
+    if (autoLink && orca && orca.supported !== false && (orca.tfsProjects || []).length) {
+      return { range: 'orca', projects: [], reason: 'auto-link' };
+    }
+    if (saved) return { range: saved.range, projects: (saved.projects || []).slice(), reason: 'saved' };
+    if (defaultProject) return { range: 'manual', projects: [defaultProject], reason: 'default-project' };
+    return { range: 'all', projects: [], reason: 'default' };
+  }
+
+  /**
+   * 切換 Orca 專案時是否自動帶入：只在啟用自動關聯、而且新的 Orca 專案有關聯時才改範圍。
+   * 沒有關聯時不猜測，維持目前條件。
+   */
+  function autoLinkDecision({ autoLink, orca, query }) {
+    if (!autoLink || !orca || orca.supported === false) return { apply: false, reason: 'disabled' };
+    if (!(orca.tfsProjects || []).length) return { apply: false, reason: 'no-link' };
+    if (query && query.range === 'orca') return { apply: true, reason: 'follow' };
+    return { apply: true, reason: 'switch-to-orca' };
+  }
+
+  /** 選取摘要：未選取／部分／全部要能清楚區分 */
+  function summarizeSelection(selected, { total = 0, emptyText = '未限制', allText = '', maxNames = 2 } = {}) {
+    const list = (selected || []).filter(Boolean);
+    if (list.length === 0) return { text: emptyText, state: 'none' };
+    if (total > 1 && list.length >= total && allText) return { text: allText.replace('{n}', String(total)), state: 'all' };
+    if (list.length <= maxNames) return { text: list.join('、'), state: 'some' };
+    return { text: `${list.slice(0, maxNames - 1).join('、')} 等 ${list.length} 項`, state: 'some' };
+  }
+
+  /** 搜尋字是否為精確工項編號（#123 或 123） */
+  function parseExactId(text) {
+    const m = String(text || '').trim().match(/^#\s*(\d{1,9})$|^(\d{1,9})$/);
+    if (!m) return null;
+    const n = Number(m[1] || m[2]);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+
+  /** 查詢條件的比對鍵，用來避免條件沒變卻重複查詢 */
+  function queryKey(input) {
+    const q = input || {};
+    const sorted = (a) => (a ? [...a].map(String).sort() : null);
+    return JSON.stringify({
+      p: q.projects === null || q.projects === undefined ? null : sorted(q.projects),
+      t: sorted(q.types || []),
+      m: q.stateMode || 'open',
+      s: sorted(q.states || []),
+      a: q.assignee || 'mine',
+      who: q.assignee === 'person' && q.person ? q.person.id || q.person.name : '',
+      o: q.sort ? `${q.sort.field}:${q.sort.dir}` : '',
+      q: String(q.search || '').trim()
+    });
+  }
+
+  /**
+   * 搜尋輸入排程：debounce，並在中文 IME 組字期間不送出查詢。
+   * timers 可替換，方便測試。
+   */
+  function createSearchScheduler({ delay = 350, run, timers } = {}) {
+    const t = timers || { set: (fn, ms) => setTimeout(fn, ms), clear: (id) => clearTimeout(id) };
+    let timer = null;
+    let composing = false;
+    let pendingText = null;
+    const cancel = () => {
+      if (timer !== null) t.clear(timer);
+      timer = null;
+    };
+    const fire = () => {
+      timer = null;
+      if (composing || pendingText === null) return;
+      const text = pendingText;
+      pendingText = null;
+      run(text);
+    };
+    return {
+      get composing() { return composing; },
+      input(text, isComposing = false) {
+        pendingText = String(text ?? '');
+        if (composing || isComposing) return; // 組字中：等 compositionend
+        cancel();
+        timer = t.set(fire, delay);
+      },
+      compositionStart() {
+        composing = true;
+        cancel();
+      },
+      compositionEnd(text) {
+        composing = false;
+        pendingText = String(text ?? '');
+        cancel();
+        timer = t.set(fire, delay);
+      },
+      // Enter：立即查詢（組字中按 Enter 是選字，不查詢）
+      flush(text, isComposing = false) {
+        if (composing || isComposing) return false;
+        cancel();
+        pendingText = null;
+        run(String(text ?? ''));
+        return true;
+      },
+      cancel() {
+        cancel();
+        pendingText = null;
+      }
+    };
+  }
+
+  /** 依排序欄位比較兩筆工項（相同值時以編號排序，結果穩定） */
+  function compareItems(a, b, sort) {
+    const s = normalizeSort(sort);
+    const dir = s.dir === 'asc' ? 1 : -1;
+    const val = (it) => {
+      switch (s.field) {
+        case 'created': return Date.parse(it.createdDate) || 0;
+        case 'id': return Number(it.id) || 0;
+        case 'priority': return it.priority === null || it.priority === undefined || it.priority === '' ? null : Number(it.priority);
+        case 'title': return String(it.title || '');
+        default: return Date.parse(it.changedDate) || 0;
+      }
+    };
+    const va = val(a);
+    const vb = val(b);
+    let c = 0;
+    if (va === null && vb !== null) return 1; // 沒有值的排最後
+    if (vb === null && va !== null) return -1;
+    if (va !== null && vb !== null) {
+      c = typeof va === 'string' ? va.localeCompare(vb, 'zh-Hant') : va - vb;
+    }
+    if (c !== 0) return c * dir;
+    return ((Number(a.id) || 0) - (Number(b.id) || 0)) * dir;
   }
 
   // 狀態分成幾種語意色調；只影響狀態圓點顏色，文字仍是 TFS 原本的狀態名稱
@@ -148,12 +401,14 @@
     const out = [];
     const c = current || {};
     const d = defaults || {};
-    if ((c.project || '__ALL__') !== (d.project || '__ALL__')) out.push('project');
-    if ((c.scope || 'mine') !== (d.scope || 'mine')) out.push('scope');
-    if ((c.type || 'All') !== (d.type || 'All')) out.push('type');
-    const cs = [...(c.states || [])].sort().join('\u0000');
-    const ds = [...(d.states || [])].sort().join('\u0000');
-    if (cs !== ds) out.push('states');
+    const set = (a) => [...(a || [])].sort().join('\u0000');
+    // 專案範圍：第二階段以 range + projects 表示；也相容第一階段的單一 project
+    const proj = (x) => (x.range ? `${x.range}|${x.range === 'manual' ? set(x.projects) : ''}` : (x.project || '__ALL__'));
+    if (proj(c) !== proj(d)) out.push('project');
+    if ((c.scope || c.assignee || 'mine') !== (d.scope || d.assignee || 'mine')) out.push('scope');
+    else if ((c.assignee === 'person') && ((c.person && (c.person.id || c.person.name)) !== (d.person && (d.person.id || d.person.name)))) out.push('scope');
+    if ((c.type || 'All') !== (d.type || 'All') || set(c.types) !== set(d.types)) out.push('type');
+    if (set(c.states) !== set(d.states) || (c.stateMode || 'open') !== (d.stateMode || 'open')) out.push('states');
     if (String(c.search || '').trim() !== String(d.search || '').trim()) out.push('search');
     return out;
   }
@@ -168,7 +423,22 @@
     formatDateTime,
     relativeTime,
     shortIteration,
-    changedFilters
+    changedFilters,
+    SORT_FIELDS,
+    normalizeSort,
+    normalizeQuery,
+    toggleFavorite,
+    pushRecent,
+    removeRecent,
+    orderProjects,
+    resolveProjects,
+    startupRange,
+    autoLinkDecision,
+    summarizeSelection,
+    parseExactId,
+    queryKey,
+    createSearchScheduler,
+    compareItems
   };
   root.TfsUi = api;
 })(typeof window !== 'undefined' ? window : globalThis);

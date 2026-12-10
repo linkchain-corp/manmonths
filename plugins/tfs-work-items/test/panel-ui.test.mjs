@@ -45,7 +45,14 @@ test('專案配色：忽略無效的既有值', () => {
 });
 
 test('偏好設定：缺少或損壞時回到預設值', () => {
-  assert.deepEqual({ ...UI.normalizePrefs(null), collapsed: [], projectColors: {} }, { version: 1, viewMode: 'compact', collapsed: [], projectColors: {} });
+  const d = UI.normalizePrefs(null);
+  assert.equal(d.version, 2);
+  assert.equal(d.viewMode, 'compact');
+  assert.equal(d.collapsed.length, 0);
+  assert.deepEqual({ ...d.projectColors }, {});
+  assert.equal(d.query, null, '沒有保存過查詢條件時為 null，由預設專案決定');
+  assert.equal(d.autoLink, true);
+  assert.equal(d.favorites.length + d.recentProjects.length + d.recentSearches.length, 0);
   const p = UI.normalizePrefs({ viewMode: 'table', collapsed: 'x', projectColors: { a: 3, b: 12, c: '1' } });
   assert.equal(p.viewMode, 'compact');
   assert.equal(p.collapsed.length, 0);

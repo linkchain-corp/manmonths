@@ -4,7 +4,7 @@
   "id": "tfs-work-items",
   "publisher": "linkchain-corp",
   "name": "Azure DevOps",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Azure DevOps / 地端 TFS 工項互動面板，支援使用 PAT 查詢、新增（Task / Bug）、更新狀態、留言與一鍵派工給 Orca Agent。",
   "icon": "assets/icon.png",
   "author": {
@@ -92,10 +92,14 @@
         "maximum": 5000,
         "placeholder": "1000"
       }
+    ],
+    "events": [
+      { "on": "workspace.changed" }
     ]
   },
   "capabilities": [
     { "kind": "settings:own" },
+    { "kind": "storage:own" },
     { "kind": "secrets:own" },
     { "kind": "workspace:read" },
     { "kind": "workspace:write" },

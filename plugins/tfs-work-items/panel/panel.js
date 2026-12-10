@@ -4,40 +4,35 @@
   const UI = window.TfsUi;
 
   // --- State ---
-  const CLOSED_STATES = new Set([
-    'Closed',
-    'Done',
-    'Removed',
-    '已關閉',
-    '已完成',
-    '完成',
-    '已移除'
-  ]);
-
-  let projectFilter = '__ALL__';
-  let defaultProject = '';        // 設定頁的預設專案，用於「清除篩選」恢復預設查詢條件
-  let scope = 'mine';
-  let typeFilter = 'All';
-  let selectedStates = new Set(); // 狀態複選；空集合 = 所有（未結案）狀態
-  let knownStates = [];           // 目前看過的狀態，用來列出可勾選的選項
+  let defaultProject = '';        // 設定頁的預設專案，用於「清除篩選」與第一次開啟
+  // 查詢條件：range（all / orca / favorites / manual）、projects、types、stateMode、states、assignee、person、sort
+  let query = UI.normalizeQuery(null);
+  let orcaCtx = null;             // 目前 Orca 專案與關聯（orca.links.current）
+  let orcaSupported = false;      // Host 是否支援 Orca 專案關聯
+  let orcaNote = '';              // 自動關聯的提示（例如目前 Orca 專案尚未關聯）
+  let filterOptions = { types: ['Task', 'Bug'], states: [], key: '' };
+  let filterOptionsSeq = 0;
+  const knownPeople = new Map();  // uniqueName -> 顯示名稱（取自已載入的工項）
   let listMeta = { total: 0, loaded: 0, truncated: false }; // 伺服器回報的符合總數與載入數
-  let stateRefreshTimer = null;
+  let queryTimer = null;
   let searchText = '';
   let createType = 'Task';
   let projects = []; // [{ name, description, label }]
-  let catalogOpenStates = [];
   let allItems = [];
   let items = [];
   let selectedItem = null;
-  let searchTimer = null;
   let listSeq = 0;              // 只採用最後一次查詢的結果
-  let listState = 'idle';       // idle | loading | ready | error
+  let inflightKey = '';         // 進行中查詢的條件；條件相同時不重複送出
+  let lastKey = '';             // 目前畫面上結果的查詢條件
+  let listState = 'idle';       // idle | loading | ready | error | blocked
   let listError = '';
+  let blockedReason = '';       // 查詢範圍無法執行的原因（no-link / no-favorites / unsupported）
+  let exactInfo = null;         // { id, notFound } 精確查詢 #ID 的結果
   let listScrollTop = 0;        // 離開清單時的捲動位置
   let currentView = 'list';
   let currentGroupKeys = [];
 
-  // 個人介面偏好：顯示模式、專案收合狀態、專案配色
+  // 個人偏好：顯示模式、專案收合狀態、配色（第一階段），收藏、最近使用、查詢條件、自動關聯（第二階段）
   let prefs = UI.normalizePrefs(null);
   let prefsTimer = null;
   const PREFS_LOCAL_KEY = 'tfs-work-items.ui-prefs';
@@ -71,17 +66,28 @@
   const viewModeSeg = $('view-mode');
 
   // Filters
-  const projectFilterInput = $('project-filter');
-  const projectFilterClear = $('project-filter-clear');
-  const projectFilterList = $('project-filter-list');
-  let filterCombo = null;   // 首頁專案篩選（可搜尋）
   let settingsCombo = null; // 設定頁預設專案（可搜尋）
   const searchInput = $('search-input');
   const searchClear = $('search-clear');
-  const stateBtn = $('state-filter-btn');
-  const statePop = $('state-filter-pop');
-  const scopePills = $('scope-pills');
-  const typePills = $('type-pills');
+  const filterGrid = $('filter-grid');
+  const pkProject = $('pk-project');
+  const pkType = $('pk-type');
+  const pkState = $('pk-state');
+  const pkAssignee = $('pk-assignee');
+  const exactNote = $('exact-note');
+  const btnSort = $('btn-sort');
+  const sortLabel = $('sort-label');
+  const btnSortDir = $('btn-sort-dir');
+  const sortDirIcon = $('sort-dir-icon');
+  const pkPop = $('pk-pop');
+
+  // Orca 專案關聯（設定頁）
+  const cfgAutoLink = $('cfg-autolink');
+  const linksSection = $('links-section');
+  const linksCurrent = $('links-current');
+  const linksSearch = $('links-search');
+  const linksList = $('links-list');
+  const btnLinksRefresh = $('btn-links-refresh');
 
   // Settings
   const cfgUrl = $('cfg-url');
@@ -211,6 +217,7 @@
   }
 
   function showView(name) {
+    Picker.close();
     if (currentView === 'list' && name !== 'list') listScrollTop = content.scrollTop;
     currentView = name;
     const isList = name === 'list';
@@ -239,13 +246,20 @@
     document.body.classList.toggle('dark', !isLight);
   }
 
-  // --- 介面偏好（只存在本機；Host 不支援時退回 localStorage，都失敗則本次有效）---
+  // --- 個人偏好：保存在外掛自己的儲存區（storage:own，只在本機），並鏡像到 localStorage 加快開啟 ---
+  // 讀取順序：外掛儲存區 → localStorage → 第一階段嘗試寫入的設定鍵（只讀，用於升級）
   async function loadPrefs() {
     let raw = null;
     try {
-      const s = window.localStorage.getItem(PREFS_LOCAL_KEY);
-      if (s) raw = JSON.parse(s);
-    } catch { /* 無法使用 localStorage */ }
+      const res = await withTimeout(callWorker('prefs.get'), 5000);
+      if (res && res.prefs && typeof res.prefs === 'object') raw = res.prefs;
+    } catch { /* Worker 尚未就緒或不支援 */ }
+    if (!raw) {
+      try {
+        const s = window.localStorage.getItem(PREFS_LOCAL_KEY);
+        if (s) raw = JSON.parse(s);
+      } catch { /* 無法使用 localStorage */ }
+    }
     if (!raw) {
       try {
         const v = await window.orca?.settings?.get?.(PREFS_SETTINGS_KEY);
@@ -255,16 +269,19 @@
     prefs = UI.normalizePrefs(raw);
   }
 
+  function flushPrefs() {
+    clearTimeout(prefsTimer);
+    prefsTimer = null;
+    try { window.localStorage.setItem(PREFS_LOCAL_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+    callWorker('prefs.set', { prefs }).catch(() => { /* 保留 localStorage 的副本 */ });
+  }
+
   function savePrefs() {
     clearTimeout(prefsTimer);
-    prefsTimer = setTimeout(() => {
-      try { window.localStorage.setItem(PREFS_LOCAL_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
-      try {
-        const p = window.orca?.settings?.set?.(PREFS_SETTINGS_KEY, prefs);
-        if (p && typeof p.catch === 'function') p.catch(() => {});
-      } catch { /* ignore */ }
-    }, 300);
+    prefsTimer = setTimeout(flushPrefs, 300);
   }
+
+  window.addEventListener('pagehide', () => { if (prefsTimer) flushPrefs(); });
 
   // 依專案目錄順序分配顏色；已分配過的專案顏色不變
   function ensureProjectColors(orderedNames) {
@@ -346,27 +363,36 @@
     projects = list;
     ensureProjectColors(projects.map((p) => p.name));
 
-    // 1. 首頁專案篩選：目前選的專案若不在清單中就回到「所有專案」
-    if (projectFilter !== '__ALL__' && !projects.some((p) => p.name === projectFilter)) {
-      projectFilter = '__ALL__';
+    // 1. 手動選的專案若已不存在（刪除或改名）就移除，避免查詢不存在的專案
+    if (query.range === 'manual') {
+      const valid = query.projects.filter((n) => projects.some((p) => p.name === n));
+      if (valid.length !== query.projects.length) {
+        query.projects = valid;
+        if (!valid.length) query.range = 'all';
+        prefs.query = JSON.parse(JSON.stringify(UI.normalizeQuery(query)));
+        savePrefs();
+      }
     }
-    if (filterCombo) filterCombo.setValue(projectFilter === '__ALL__' ? '' : projectFilter);
-    updateFilterIndicators();
+    updateFilterButtons();
+    Picker.refresh();
 
-    // 2. Create form dropdown
+    // 2. Create form dropdown：收藏的專案排在前面
     const prevCreate = createProject.value;
     createProject.innerHTML = '';
-    for (const p of projects) {
+    const favSet = new Set(prefs.favorites);
+    const ordered = [...projects.filter((p) => favSet.has(p.name)), ...projects.filter((p) => !favSet.has(p.name))];
+    for (const p of ordered) {
       const opt = document.createElement('option');
       opt.value = p.name;
-      opt.textContent = p.label && p.label !== p.name ? `${p.label} (${p.name})` : p.name;
+      opt.textContent = `${favSet.has(p.name) ? '★ ' : ''}${p.label && p.label !== p.name ? `${p.label} (${p.name})` : p.name}`;
       opt.title = p.description ? `${p.description} (${p.name})` : p.name;
       createProject.appendChild(opt);
     }
+    const single = resolveRange().projects;
     if (prevCreate && Array.from(createProject.options).some((o) => o.value === prevCreate)) {
       createProject.value = prevCreate;
-    } else if (projectFilter !== '__ALL__' && Array.from(createProject.options).some((o) => o.value === projectFilter)) {
-      createProject.value = projectFilter;
+    } else if (single && single.length === 1 && Array.from(createProject.options).some((o) => o.value === single[0])) {
+      createProject.value = single[0];
     }
 
     // 3. 設定頁預設專案：專案清單更新後，重新顯示目前選擇（標籤可能從名稱變成描述）
@@ -655,133 +681,902 @@
       btnClearPat.classList.add('hidden');
     }
     defaultProject = cfg.project || '';
-    if (cfg.project) {
-      projectFilter = cfg.project;
-      if (filterCombo) filterCombo.setValue(cfg.project);
-    }
-    updateFilterIndicators();
+    orcaSupported = Boolean(cfg.orcaLinksSupported);
+    cfgAutoLink.checked = prefs.autoLink;
+    linksSection.classList.toggle('is-unsupported', !orcaSupported);
     return cfg;
   }
 
-  function getOpenStatesList(list) {
-    const merged = [];
-    const add = (st) => {
-      if (st && !CLOSED_STATES.has(st) && !merged.includes(st)) {
-        merged.push(st);
+  // ---------------------------------------------------------------------------
+  // 共用浮動選單：專案、類型、狀態、指派、排序、搜尋紀錄、關聯設定都用同一套操作方式
+  //   - 可搜尋（searchable）、全選／清除（multi）、顯示已選數量
+  //   - 選取後立即套用（由呼叫端排程查詢，不需要額外的搜尋按鈕）
+  //   - position: fixed，依可視範圍決定往下或往上展開，不會超出畫面
+  // ---------------------------------------------------------------------------
+  const Picker = (() => {
+    let cfg = null;
+    let rows = [];
+    let active = -1;
+    let searchEl = null;
+    let listEl = null;
+    let countEl = null;
+    let actionEls = [];
+    let text = '';
+    let composing = false;
+
+    const isOpen = (anchor) => Boolean(cfg) && (!anchor || cfg.anchor === anchor);
+
+    function close({ refocus = false } = {}) {
+      if (!cfg) return;
+      const c = cfg;
+      cfg = null;
+      rows = [];
+      pkPop.classList.add('hidden');
+      pkPop.textContent = '';
+      c.anchor.setAttribute('aria-expanded', 'false');
+      if (c.onClose) c.onClose();
+      if (refocus && !c.keepFocus) c.anchor.focus({ preventScroll: true });
+    }
+
+    function open(config) {
+      if (cfg && cfg.anchor === config.anchor) {
+        close({ refocus: true });
+        return;
       }
+      close();
+      cfg = config;
+      text = '';
+      active = -1;
+      config.anchor.setAttribute('aria-expanded', 'true');
+      pkPop.classList.remove('hidden');
+      pkPop.setAttribute('aria-label', config.title || '選單');
+      build();
+      position();
+      if (config.keepFocus) return;
+      if (searchEl) searchEl.focus({ preventScroll: true });
+      else pkPop.focus({ preventScroll: true });
+    }
+
+    function build() {
+      pkPop.textContent = '';
+      searchEl = null;
+      countEl = null;
+      actionEls = [];
+      if (cfg.searchable) {
+        const wrap = el('div', 'pk-search');
+        searchEl = el('input', 'control');
+        searchEl.type = 'search';
+        searchEl.autocomplete = 'off';
+        searchEl.spellcheck = false;
+        searchEl.placeholder = cfg.placeholder || '搜尋…';
+        searchEl.setAttribute('aria-label', cfg.placeholder || '搜尋選項');
+        searchEl.addEventListener('compositionstart', () => { composing = true; });
+        searchEl.addEventListener('compositionend', () => {
+          composing = false;
+          text = searchEl.value;
+          active = 0;
+          render();
+        });
+        searchEl.addEventListener('input', (e) => {
+          if (composing || e.isComposing) return; // 中文組字完成後才篩選
+          text = searchEl.value;
+          active = 0;
+          render();
+        });
+        wrap.appendChild(searchEl);
+        pkPop.appendChild(wrap);
+      }
+      const makeActs = (container) => {
+        for (const a of cfg.actions || []) {
+          const b = el('button', 'pk-act', a.label);
+          b.type = 'button';
+          if (a.title) b.title = a.title;
+          b.addEventListener('mousedown', (e) => e.preventDefault());
+          b.addEventListener('click', () => {
+            a.run(text.trim());
+            if (!cfg) return;
+            if (a.close) close({ refocus: true });
+            else { render(); position(); }
+          });
+          actionEls.push({ b, a });
+          container.appendChild(b);
+        }
+      };
+      if (cfg.multi) {
+        const bar = el('div', 'pk-bar');
+        countEl = el('span', 'pk-count');
+        countEl.setAttribute('aria-live', 'polite');
+        bar.appendChild(countEl);
+        makeActs(bar);
+        pkPop.appendChild(bar);
+      }
+      listEl = el('div', 'pk-list');
+      listEl.setAttribute('role', 'listbox');
+      if (cfg.multi) listEl.setAttribute('aria-multiselectable', 'true');
+      pkPop.appendChild(listEl);
+      if (cfg.footer || (!cfg.multi && (cfg.actions || []).length)) {
+        const foot = el('div', 'pk-foot');
+        foot.appendChild(el('span', '', cfg.footer || ''));
+        if (!cfg.multi) makeActs(foot);
+        pkPop.appendChild(foot);
+      }
+      render();
+    }
+
+    function render() {
+      if (!cfg) return;
+      const q = text.trim();
+      const sections = cfg.sections(q) || [];
+      listEl.textContent = '';
+      rows = [];
+      for (const sec of sections) {
+        if (!sec) continue;
+        const list = sec.items || [];
+        if (!list.length && !sec.note) continue;
+        if (sec.title) listEl.appendChild(el('div', 'pk-sec', sec.title));
+        if (!list.length) {
+          listEl.appendChild(el('div', 'pk-note', sec.note));
+          continue;
+        }
+        for (const it of list) rows.push(makeRow(it, q));
+        if (sec.more) listEl.appendChild(el('div', 'pk-note', sec.more));
+      }
+      if (!rows.length && !listEl.childElementCount) listEl.appendChild(el('div', 'pk-note', cfg.emptyText || '沒有符合的項目'));
+      if (countEl && cfg.count) {
+        const c = cfg.count();
+        countEl.textContent = c.text;
+        countEl.classList.toggle('is-set', Boolean(c.set));
+      }
+      for (const { b, a } of actionEls) b.disabled = Boolean(a.disabled && a.disabled(q));
+      if (active >= rows.length) active = rows.length - 1;
+      if (active < 0) active = Math.max(0, rows.findIndex((r) => r.item.checked));
+      setActive(active, false);
+    }
+
+    function makeRow(it, q) {
+      const kind = it.kind === 'radio' ? 'is-radio' : it.kind === 'plain' ? 'is-plain' : 'is-check';
+      const row = el('div', `pk-row ${kind}${it.checked ? ' checked' : ''}${it.disabled ? ' is-disabled' : ''}`);
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(Boolean(it.checked)));
+      if (it.disabled) row.setAttribute('aria-disabled', 'true');
+      row.id = `pk-opt-${rows.length}`;
+      if (it.title) row.title = it.title;
+      row.appendChild(el('span', 'pk-mark'));
+      if (it.color) row.appendChild(el('span', `pk-dot ${it.color}`));
+      if (it.icon) row.appendChild(icon(it.icon, it.iconCls || ''));
+      const textEl = el('span', 'pk-text');
+      const main = el('span', 'pk-main');
+      highlightInto(main, it.label, q);
+      textEl.appendChild(main);
+      if (it.sub) {
+        const sub = el('span', 'pk-sub');
+        highlightInto(sub, it.sub, q);
+        textEl.appendChild(sub);
+      }
+      row.appendChild(textEl);
+      if (it.side) {
+        const b = el('button', `pk-side${it.side.on ? ' is-on' : ''}`);
+        b.type = 'button';
+        b.tabIndex = -1;
+        b.title = it.side.title;
+        b.setAttribute('aria-label', it.side.title);
+        if (it.side.on !== undefined) b.setAttribute('aria-pressed', String(Boolean(it.side.on)));
+        b.appendChild(icon(it.side.icon));
+        b.addEventListener('mousedown', (e) => e.preventDefault());
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          it.side.onClick();
+          if (cfg) { render(); position(); }
+        });
+        row.appendChild(b);
+      }
+      row.addEventListener('mousedown', (e) => e.preventDefault()); // 保持輸入框焦點
+      row.addEventListener('click', () => pick(it));
+      const index = rows.length;
+      row.addEventListener('mousemove', () => { if (active !== index) setActive(index, false); });
+      listEl.appendChild(row);
+      return { el: row, item: it };
+    }
+
+    function setActive(idx, scroll = true) {
+      rows.forEach((r, i) => r.el.classList.toggle('active', i === idx));
+      active = idx;
+      const target = searchEl || (cfg && cfg.keepFocus ? cfg.anchor : pkPop);
+      if (rows[idx]) {
+        target.setAttribute('aria-activedescendant', rows[idx].el.id);
+        if (scroll) rows[idx].el.scrollIntoView({ block: 'nearest' });
+      } else target.removeAttribute('aria-activedescendant');
+    }
+
+    function move(step) {
+      if (!rows.length) return;
+      let i = active;
+      for (let n = 0; n < rows.length; n++) {
+        i = (i + step + rows.length) % rows.length;
+        if (!rows[i].item.disabled) break;
+      }
+      setActive(i);
+    }
+
+    function pick(it) {
+      if (!cfg || !it || it.disabled) return;
+      const res = cfg.onPick(it);
+      if (!cfg) return;
+      if (!cfg.multi || res === 'close') close({ refocus: true });
+      else { render(); position(); }
+    }
+
+    // 鍵盤：↑↓ 移動、Enter／空白鍵選取、Esc 關閉；組字中不處理
+    function handleKey(e) {
+      if (!cfg || e.isComposing || composing) return false;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        move(e.key === 'ArrowDown' ? 1 : -1);
+        return true;
+      }
+      if (e.key === 'Enter' || (e.key === ' ' && document.activeElement === pkPop)) {
+        if (rows[active]) {
+          e.preventDefault();
+          pick(rows[active].item);
+          return true;
+        }
+        return false;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close({ refocus: true });
+        return true;
+      }
+      if (e.key === 'Tab') close();
+      return false;
+    }
+
+    function position() {
+      if (!cfg) return;
+      const r = cfg.anchor.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth;
+      const vh = document.documentElement.clientHeight;
+      const width = Math.min(Math.max(r.width, cfg.minWidth || 230), vw - 16);
+      const left = Math.min(Math.max(8, cfg.alignRight ? r.right - width : r.left), Math.max(8, vw - width - 8));
+      const below = vh - r.bottom - 8;
+      const above = r.top - 8;
+      const placeBelow = below >= 200 || below >= above;
+      const maxH = Math.max(110, Math.min(cfg.maxHeight || 380, (placeBelow ? below : above) - 4));
+      pkPop.style.width = `${width}px`;
+      pkPop.style.left = `${left}px`;
+      pkPop.style.maxHeight = `${maxH}px`;
+      if (placeBelow) {
+        pkPop.style.top = `${Math.round(r.bottom + 4)}px`;
+        pkPop.style.bottom = 'auto';
+      } else {
+        pkPop.style.top = 'auto';
+        pkPop.style.bottom = `${Math.round(vh - r.top + 4)}px`;
+      }
+    }
+
+    pkPop.tabIndex = -1;
+    pkPop.addEventListener('keydown', (e) => {
+      if (handleKey(e)) e.stopPropagation();
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (!cfg) return;
+      if (pkPop.contains(e.target) || cfg.anchor.contains(e.target)) return;
+      close();
+    }, true);
+    window.addEventListener('resize', () => position());
+    content.addEventListener('scroll', () => {
+      if (cfg && content.contains(cfg.anchor)) position();
+    });
+
+    return {
+      open,
+      close,
+      isOpen,
+      handleKey,
+      refresh() { if (cfg) { render(); position(); } }
     };
-    for (const st of catalogOpenStates) add(st);
-    for (const item of list) add(item.state);
-    // If TFS didn't return /states catalog, ensure standard open states are present
-    if (catalogOpenStates.length === 0) {
-      const hasZh = merged.some((s) => /[一-鿿]/.test(s));
-      const fallback = hasZh
-        ? ['新增', '使用中', '已解決']
-        : ['New', 'Active', 'Resolved'];
-      for (const st of fallback) add(st);
-    }
-    return merged;
+  })();
+
+  // ---------------------------------------------------------------------------
+  // 查詢條件
+  // ---------------------------------------------------------------------------
+  const SORT_FIELDS = UI.SORT_FIELDS;
+  const sortInfo = (field) => SORT_FIELDS.find((f) => f.value === field) || SORT_FIELDS[0];
+  const STATE_MODE_LABEL = { open: '未結案', closed: '已結案', all: '全部狀態' };
+  const ASSIGNEE_LABEL = { mine: '指派給我', all: '全部人員', unassigned: '未指派' };
+
+  function knownFavorites() {
+    if (!projects.length) return prefs.favorites.slice();
+    return prefs.favorites.filter((n) => projects.some((p) => p.name === n));
   }
 
-  // 狀態篩選改由伺服器端處理（才不會因為只載入部分工項而算錯數量），
-  // 所以選項要自己累積：選了某些狀態後，清單裡只剩那些狀態，其他選項不能因此消失。
-  function populateStateFilter(list) {
-    for (const st of getOpenStatesList(list)) {
-      if (!knownStates.includes(st)) knownStates.push(st);
-    }
-    for (const st of selectedStates) {
-      if (!knownStates.includes(st)) knownStates.push(st);
-    }
-    renderStatePop();
-    updateStateButton();
+  function orcaForResolve() {
+    if (!orcaSupported) return { supported: false, tfsProjects: [] };
+    return orcaCtx || { supported: true, tfsProjects: [] };
   }
 
-  function updateStateButton() {
-    const sel = knownStates.filter((s) => selectedStates.has(s));
-    let label = '所有狀態';
-    if (sel.length === 1) label = sel[0];
-    else if (sel.length === 2) label = sel.join('、');
-    else if (sel.length > 2) label = `${sel.slice(0, 2).join('、')} +${sel.length - 2}`;
-    stateBtn.textContent = label;
-    stateBtn.title = sel.length ? `狀態：${sel.join('、')}（可複選）` : '依工作狀態篩選（可複選）';
-    stateBtn.classList.toggle('has-selection', sel.length > 0);
+  function resolveRange() {
+    return UI.resolveProjects(query, { favorites: knownFavorites(), orca: orcaForResolve() });
+  }
+
+  function orcaProjectName() {
+    return orcaCtx?.orcaProject?.name || orcaCtx?.workspaceName || '';
+  }
+
+  // 查詢範圍的簡短說明
+  function rangeText() {
+    if (query.range === 'manual') {
+      if (query.projects.length === 1) {
+        const p = findProjectByName(query.projects[0]);
+        return p ? projectDisplayText(p) : query.projects[0];
+      }
+      return `${query.projects.length} 個專案`;
+    }
+    if (query.range === 'favorites') return `收藏專案（${knownFavorites().length}）`;
+    if (query.range === 'orca') {
+      const name = orcaProjectName();
+      const n = orcaCtx?.tfsProjects?.length || 0;
+      if (!orcaSupported) return 'Orca 專案（不支援）';
+      if (!name) return 'Orca：沒有開啟的專案';
+      return n ? `Orca：${name}（${n}）` : `Orca：${name}（未關聯）`;
+    }
+    return '所有專案';
+  }
+
+  function rangeTitle() {
+    const names = (list) => list.map((n) => {
+      const p = findProjectByName(n);
+      return p && p.description ? `${p.description}（${p.name}）` : n;
+    }).join('\n');
+    if (query.range === 'manual') return `查詢的專案：\n${names(query.projects)}`;
+    if (query.range === 'favorites') return `收藏專案：\n${names(knownFavorites()) || '（尚未收藏）'}`;
+    if (query.range === 'orca') {
+      const list = orcaCtx?.tfsProjects || [];
+      return `目前 Orca 專案「${orcaProjectName() || '—'}」關聯的 TFS 專案：\n${list.length ? names(list) : '（尚未關聯）'}`;
+    }
+    return '查詢所有專案（依專案分組顯示）';
+  }
+
+  function typeSummary() {
+    return UI.summarizeSelection(query.types, { total: filterOptions.types.length, emptyText: 'Task、Bug', allText: '全部類型（{n}）' });
+  }
+
+  function stateChoices() {
+    const list = filterOptions.states.map((s) => ({ name: s.name, closed: Boolean(s.closed) }));
+    const add = (name) => { if (name && !list.some((s) => s.name === name)) list.push({ name, closed: false, unknown: true }); };
+    for (const it of allItems) add(it.state);
+    for (const s of query.states) add(s);
+    if (query.stateMode === 'all') return list;
+    return list.filter((s) => (query.stateMode === 'closed' ? s.closed : !s.closed));
+  }
+
+  function stateSummary() {
+    const mode = STATE_MODE_LABEL[query.stateMode];
+    if (!query.states.length) return { text: mode, state: query.stateMode === 'open' ? 'none' : 'set' };
+    const s = UI.summarizeSelection(query.states, { total: stateChoices().length, allText: `${mode}：全部 {n} 種` });
+    return { text: s.text, state: 'set' };
+  }
+
+  function assigneeText() {
+    if (query.assignee === 'person' && query.person) return query.person.name || query.person.id;
+    return ASSIGNEE_LABEL[query.assignee] || '指派給我';
+  }
+
+  function setPickerButton(btn, textValue, isSet, title) {
+    btn.querySelector('.pk-label').textContent = textValue;
+    btn.classList.toggle('is-set', Boolean(isSet));
+    if (title) btn.title = title;
+  }
+
+  function updateFilterButtons() {
+    const blocked = resolveRange().blocked;
+    setPickerButton(pkProject, rangeText(), query.range !== 'all', `${rangeTitle()}\n（可複選、可搜尋，★ 收藏的專案會置頂）`);
+    pkProject.classList.toggle('is-warn', Boolean(blocked));
+    const t = typeSummary();
+    setPickerButton(pkType, t.text, t.state !== 'none', `工項類型：${t.text}${t.state === 'none' ? '（預設）' : ''}（可複選）`);
+    const st = stateSummary();
+    setPickerButton(pkState, st.text, st.state !== 'none', `工項狀態：${st.text}（未結案／已結案依各 Process 的狀態分類判斷，可再複選特定狀態）`);
+    setPickerButton(pkAssignee, assigneeText(), query.assignee !== 'mine', `指派對象：${assigneeText()}`);
+    const info = sortInfo(query.sort.field);
+    sortLabel.textContent = info.label;
+    btnSort.title = `排序方式：${info.label}（${query.sort.dir === 'asc' ? '升冪' : '降冪'}）；由 TFS 依全部符合的工項排序`;
+    sortDirIcon.setAttribute('href', query.sort.dir === 'asc' ? '#i-arrow-up' : '#i-arrow-down');
+    btnSortDir.title = query.sort.dir === 'asc' ? '升冪（點擊改為降冪）' : '降冪（點擊改為升冪）';
+    btnSortDir.setAttribute('aria-label', btnSortDir.title);
     updateFilterIndicators();
   }
 
-  function renderStatePop() {
-    statePop.textContent = '';
-    const makeItem = (text, checked, attrs, cls = '') => {
-      const label = document.createElement('label');
-      label.className = `multi-item ${cls}`.trim();
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = checked;
-      for (const [k, v] of Object.entries(attrs)) cb.setAttribute(k, v);
-      const span = document.createElement('span');
-      span.textContent = text;
-      label.append(cb, span);
-      return label;
-    };
-    statePop.appendChild(makeItem('所有狀態', selectedStates.size === 0, { 'data-all': '1' }, 'multi-all'));
-    for (const st of knownStates) {
-      statePop.appendChild(makeItem(st, selectedStates.has(st), { 'data-state': st }));
-    }
+  // 預設查詢條件（清除篩選用）：自動關聯中且有關聯時是目前 Orca 專案，否則是設定頁的預設專案
+  function defaultQuery() {
+    const r = UI.startupRange({ autoLink: prefs.autoLink, orca: orcaForResolve(), saved: null, defaultProject });
+    return { ...UI.normalizeQuery({ range: r.range, projects: r.projects }), sort: { ...query.sort } };
   }
 
-  function setStatePopOpen(open) {
-    statePop.classList.toggle('hidden', !open);
-    stateBtn.setAttribute('aria-expanded', String(open));
-  }
-
-  // 連續勾選多個狀態時只重新查詢一次
-  function onStateSelectionChanged() {
-    updateStateButton();
-    renderStatePop();
-    clearTimeout(stateRefreshTimer);
-    stateRefreshTimer = setTimeout(() => refreshWorkItems(), 300);
-  }
-
-  // 目前條件與預設查詢條件的差異（用於清除篩選與已選條件提示）
   function currentFilterDiff() {
-    return UI.changedFilters(
-      { project: projectFilter, scope, type: typeFilter, states: [...selectedStates], search: searchText },
-      { project: defaultProject || '__ALL__', scope: 'mine', type: 'All', states: [], search: '' }
-    );
+    return UI.changedFilters({ ...query, search: searchText }, { ...defaultQuery(), search: '' });
   }
 
   function updateFilterIndicators() {
-    projectFilterInput.classList.toggle('is-set', projectFilter !== '__ALL__');
-    scopePills.classList.toggle('is-set', scope !== 'mine');
-    typePills.classList.toggle('is-set', typeFilter !== 'All');
     searchInput.classList.toggle('is-set', Boolean(searchText.trim()));
     searchClear.classList.toggle('hidden', !searchInput.value);
     const diff = currentFilterDiff();
     btnClearFilters.classList.toggle('hidden', diff.length === 0);
     btnClearFilters.title = diff.length
-      ? `清除 ${diff.length} 項篩選，恢復預設查詢條件${defaultProject ? '（預設專案）' : ''}`
+      ? `清除 ${diff.length} 項篩選，恢復預設查詢條件${defaultProject ? '（預設專案）' : ''}；排序方式保留`
       : '清除搜尋與篩選';
+    const exactId = UI.parseExactId(searchText);
+    filterGrid.classList.toggle('is-bypassed', Boolean(exactId));
+    exactNote.classList.toggle('hidden', !exactId);
+    if (exactId) {
+      exactNote.textContent = '';
+      exactNote.appendChild(icon('info'));
+      exactNote.appendChild(el('span', '', `精確查詢 #${exactId}：暫時不套用專案、類型、狀態與指派篩選（仍依你的 TFS 權限）。原本的篩選條件保留，清除搜尋即恢復。`));
+    }
   }
 
-  // 清除篩選：恢復原本的預設查詢條件（預設專案、指派給我、全部類型、所有未結案狀態、無關鍵字）
+  // 條件改變：保存偏好、更新按鈕，稍後自動查詢（連續操作只查一次）
+  function queryChanged({ immediate = false } = {}) {
+    query = UI.normalizeQuery(query);
+    prefs.query = JSON.parse(JSON.stringify(query));
+    savePrefs();
+    updateFilterButtons();
+    clearTimeout(queryTimer);
+    queryTimer = setTimeout(() => refreshWorkItems(), immediate ? 0 : 300);
+  }
+
+  function setRange(range) {
+    if (range === 'favorites' && !knownFavorites().length) return;
+    query.range = range;
+    query.projects = [];
+    orcaNote = '';
+    queryChanged();
+  }
+
+  function toggleFavoriteProject(name) {
+    prefs.favorites = UI.toggleFavorite(prefs.favorites, name);
+    savePrefs();
+    if (query.range === 'favorites') {
+      if (!knownFavorites().length) query.range = 'all';
+      queryChanged();
+    } else {
+      updateFilterButtons();
+      renderList();
+    }
+  }
+
+  function projectItem(p, q, checked) {
+    const fav = prefs.favorites.includes(p.name);
+    const display = projectDisplayText(p);
+    return {
+      kind: 'check',
+      value: `p:${p.name}`,
+      name: p.name,
+      label: display,
+      sub: p.name !== display ? p.name : '',
+      title: p.description ? `${p.description}（${p.name}）` : p.name,
+      color: projectColorClass(p.name),
+      checked,
+      side: {
+        icon: fav ? 'star-fill' : 'star',
+        on: fav,
+        title: fav ? `取消收藏 ${p.name}` : `收藏 ${p.name}（置頂顯示）`,
+        onClick: () => toggleFavoriteProject(p.name)
+      }
+    };
+  }
+
+  const projectMatches = (q) => {
+    const k = q.toLowerCase();
+    return (p) => !k || p.name.toLowerCase().includes(k) || (p.description || '').toLowerCase().includes(k);
+  };
+
+  // 依收藏 → 最近使用 → 其他排列的專案選項
+  function projectSections(q, isChecked) {
+    const match = projectMatches(q);
+    const o = UI.orderProjects(projects, prefs.favorites, prefs.recentProjects);
+    const fav = o.favorites.filter(match);
+    const rec = o.recent.filter(match);
+    const oth = o.others.filter(match);
+    const LIMIT = 200;
+    const mk = (p) => projectItem(p, q, isChecked(p.name));
+    const secs = [];
+    if (!projects.length) secs.push({ title: '專案', items: [], note: '尚未載入專案清單，請先完成連線設定。' });
+    if (fav.length) secs.push({ title: '★ 收藏', items: fav.map(mk) });
+    if (rec.length) secs.push({ title: '最近使用', items: rec.map(mk) });
+    if (oth.length) {
+      secs.push({
+        title: q ? '符合的專案' : '所有專案',
+        items: oth.slice(0, LIMIT).map(mk),
+        more: oth.length > LIMIT ? `還有 ${oth.length - LIMIT} 個，請輸入關鍵字縮小範圍` : ''
+      });
+    }
+    if (projects.length && !fav.length && !rec.length && !oth.length) secs.push({ items: [], note: '找不到符合的專案（可搜尋名稱或描述）' });
+    return secs;
+  }
+
+  function orcaRangeSub() {
+    if (!orcaSupported) return '此 Orca 版本不支援';
+    const name = orcaProjectName();
+    if (!name) return '目前沒有開啟的 Orca 專案';
+    const list = orcaCtx?.tfsProjects || [];
+    return list.length ? `${name} → ${list.join('、')}` : `${name}（尚未關聯，可在設定建立）`;
+  }
+
+  function openProjectPicker() {
+    Picker.open({
+      anchor: pkProject,
+      title: '查詢範圍與專案',
+      multi: true,
+      searchable: true,
+      minWidth: 270,
+      placeholder: '搜尋專案名稱或描述',
+      footer: '勾選後自動查詢；點 ☆ 收藏，收藏的專案置頂',
+      sections: (q) => {
+        const secs = [];
+        if (!q) {
+          const favCount = knownFavorites().length;
+          secs.push({
+            title: '查詢範圍',
+            items: [
+              { kind: 'radio', value: 'range:all', label: '全部專案', sub: '依專案分組顯示', checked: query.range === 'all' },
+              { kind: 'radio', value: 'range:orca', label: '目前 Orca 專案', sub: orcaRangeSub(), checked: query.range === 'orca', disabled: !orcaSupported },
+              {
+                kind: 'radio', value: 'range:favorites', label: '收藏專案',
+                sub: favCount ? `${favCount} 個收藏專案` : '尚未收藏，點專案右側的 ☆ 加入',
+                checked: query.range === 'favorites', disabled: !favCount && query.range !== 'favorites'
+              }
+            ]
+          });
+          if (orcaSupported) secs[0].items[1].side = { icon: 'settings', title: '設定 Orca 專案關聯', onClick: () => { Picker.close(); openLinksSettings(); } };
+        }
+        return secs.concat(projectSections(q, (name) => query.range === 'manual' && query.projects.includes(name)));
+      },
+      onPick: (it) => {
+        if (it.value.startsWith('range:')) {
+          setRange(it.value.slice(6));
+          return 'close';
+        }
+        let list = query.range === 'manual' ? query.projects.slice() : [];
+        if (list.includes(it.name)) list = list.filter((n) => n !== it.name);
+        else {
+          list.push(it.name);
+          prefs.recentProjects = UI.pushRecent(prefs.recentProjects, it.name);
+        }
+        orcaNote = '';
+        if (list.length) {
+          query.range = 'manual';
+          query.projects = list;
+        } else {
+          query.range = 'all';
+          query.projects = [];
+        }
+        queryChanged();
+        return null;
+      },
+      count: () => (query.range === 'manual'
+        ? { text: `已選 ${query.projects.length} 個專案`, set: true }
+        : { text: `範圍：${rangeText()}`, set: query.range !== 'all' }),
+      actions: [
+        {
+          label: '全選',
+          title: '勾選目前清單（含搜尋結果）中的所有專案',
+          disabled: () => !projects.length,
+          run: (q) => {
+            const names = projects.filter(projectMatches(q)).map((p) => p.name);
+            if (!names.length) return;
+            const set = new Set(query.range === 'manual' ? query.projects : []);
+            names.forEach((n) => set.add(n));
+            query.range = 'manual';
+            query.projects = [...set];
+            orcaNote = '';
+            queryChanged();
+          }
+        },
+        { label: '清除', title: '取消所有勾選，改為查詢全部專案', run: () => setRange('all') }
+      ]
+    });
+  }
+
+  function openTypePicker() {
+    Picker.open({
+      anchor: pkType,
+      title: '工項類型',
+      multi: true,
+      searchable: filterOptions.types.length > 8,
+      placeholder: '搜尋類型',
+      footer: '未勾選時查詢 Task 與 Bug',
+      sections: (q) => [{
+        items: filterOptions.types
+          .filter((t) => !q || t.toLowerCase().includes(q.toLowerCase()))
+          .map((t) => {
+            const ti = typeInfo(t);
+            return { kind: 'check', value: t, label: t, icon: ti.icon, iconCls: ti.cls === 'is-task' ? 't-task' : ti.cls === 'is-bug' ? 't-bug' : '', checked: query.types.includes(t) };
+          })
+      }],
+      onPick: (it) => {
+        query.types = query.types.includes(it.value) ? query.types.filter((t) => t !== it.value) : [...query.types, it.value];
+        queryChanged();
+      },
+      count: () => {
+        const s = typeSummary();
+        return { text: s.state === 'none' ? '未限制：Task、Bug（預設）' : s.state === 'all' ? `全部 ${filterOptions.types.length} 種類型` : `已選 ${query.types.length} 種`, set: s.state !== 'none' };
+      },
+      actions: [
+        { label: '全選', title: '勾選所有類型', run: () => { query.types = filterOptions.types.slice(); queryChanged(); } },
+        { label: '清除', title: '取消勾選，恢復 Task 與 Bug', disabled: () => !query.types.length, run: () => { query.types = []; queryChanged(); } }
+      ]
+    });
+  }
+
+  function openStatePicker() {
+    Picker.open({
+      anchor: pkState,
+      title: '工項狀態',
+      multi: true,
+      searchable: false,
+      minWidth: 250,
+      footer: '已結案＝狀態分類為 Completed／Removed（依各專案的 Process 判斷）',
+      sections: () => {
+        const choices = stateChoices();
+        return [
+          {
+            title: '狀態範圍',
+            items: [
+              { kind: 'radio', value: 'mode:open', label: '未結案', sub: '排除已完成、已關閉、已移除等狀態', checked: query.stateMode === 'open' && !query.states.length },
+              { kind: 'radio', value: 'mode:closed', label: '已結案', sub: '只看已完成、已關閉、已移除等狀態', checked: query.stateMode === 'closed' && !query.states.length },
+              { kind: 'radio', value: 'mode:all', label: '全部狀態', sub: '包含已結案的工項', checked: query.stateMode === 'all' && !query.states.length }
+            ]
+          },
+          {
+            title: `${STATE_MODE_LABEL[query.stateMode]}中的特定狀態（可複選）`,
+            items: choices.map((s) => ({
+              kind: 'check',
+              value: `s:${s.name}`,
+              name: s.name,
+              label: s.name,
+              sub: s.closed ? '已結案' : '',
+              checked: query.states.includes(s.name)
+            })),
+            note: '查詢後會列出可選的狀態'
+          }
+        ];
+      },
+      onPick: (it) => {
+        if (it.value.startsWith('mode:')) {
+          query.stateMode = it.value.slice(5);
+          query.states = [];
+        } else {
+          query.states = query.states.includes(it.name) ? query.states.filter((s) => s !== it.name) : [...query.states, it.name];
+        }
+        queryChanged();
+      },
+      count: () => {
+        const s = stateSummary();
+        return { text: query.states.length ? `已選 ${query.states.length} 種狀態` : `${s.text}（未指定狀態）`, set: s.state !== 'none' };
+      },
+      actions: [
+        { label: '全選', title: '勾選目前範圍內的所有狀態', run: () => { query.states = stateChoices().map((s) => s.name); queryChanged(); } },
+        { label: '清除', title: '取消勾選的狀態（保留未結案／已結案範圍）', disabled: () => !query.states.length, run: () => { query.states = []; queryChanged(); } }
+      ]
+    });
+  }
+
+  function openAssigneePicker() {
+    Picker.open({
+      anchor: pkAssignee,
+      title: '指派對象',
+      multi: false,
+      searchable: knownPeople.size > 6,
+      placeholder: '搜尋人員',
+      minWidth: 230,
+      sections: (q) => {
+        const people = [...knownPeople.entries()]
+          .map(([id, name]) => ({ id, name }))
+          .filter((p) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || p.id.toLowerCase().includes(q.toLowerCase()))
+          .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'))
+          .slice(0, 100);
+        return [
+          !q && {
+            items: ['mine', 'all', 'unassigned'].map((v) => ({ kind: 'radio', value: v, label: ASSIGNEE_LABEL[v], checked: query.assignee === v }))
+          },
+          {
+            title: '指定人員',
+            items: people.map((p) => ({
+              kind: 'radio',
+              value: 'person',
+              person: p,
+              label: p.name,
+              sub: p.id && p.id !== p.name ? p.id : '',
+              icon: 'user',
+              checked: query.assignee === 'person' && query.person && (query.person.id || query.person.name) === (p.id || p.name)
+            })),
+            note: '清單載入後，可從出現過的人員中選擇'
+          }
+        ];
+      },
+      onPick: (it) => {
+        if (it.value === 'person') {
+          query.assignee = 'person';
+          query.person = { name: it.person.name, id: it.person.id };
+        } else {
+          query.assignee = it.value;
+          query.person = null;
+        }
+        queryChanged();
+      }
+    });
+  }
+
+  function openSortPicker() {
+    Picker.open({
+      anchor: btnSort,
+      title: '排序方式',
+      multi: false,
+      alignRight: true,
+      minWidth: 210,
+      footer: '由 TFS 依全部符合的工項排序',
+      sections: () => [{
+        items: SORT_FIELDS.map((f) => ({
+          kind: 'radio',
+          value: f.value,
+          label: f.label,
+          sub: f.value === query.sort.field ? (query.sort.dir === 'asc' ? '目前：升冪' : '目前：降冪') : '',
+          checked: f.value === query.sort.field
+        }))
+      }],
+      onPick: (it) => {
+        if (it.value === query.sort.field) return;
+        query.sort = { field: it.value, dir: sortInfo(it.value).defaultDir };
+        queryChanged({ immediate: true });
+      }
+    });
+  }
+
+  // ---- 最近搜尋 ----
+  function recordSearch(textValue) {
+    const t = String(textValue || '').trim();
+    if (!t) return;
+    prefs.recentSearches = UI.pushRecent(prefs.recentSearches, t, { caseInsensitive: true });
+    savePrefs();
+  }
+
+  function historyMatches() {
+    const t = searchInput.value.trim().toLowerCase();
+    return prefs.recentSearches.filter((s) => !t || (s.toLowerCase().includes(t) && s.toLowerCase() !== t));
+  }
+
+  function openSearchHistory() {
+    if (Picker.isOpen(searchInput)) {
+      Picker.refresh();
+      if (!historyMatches().length) Picker.close();
+      return;
+    }
+    if (!historyMatches().length) return;
+    Picker.open({
+      anchor: searchInput,
+      title: '最近搜尋',
+      keepFocus: true,
+      multi: false,
+      minWidth: 240,
+      maxHeight: 320,
+      footer: '只存在本機',
+      sections: () => [{
+        title: '最近搜尋',
+        items: historyMatches().map((s) => ({
+          kind: 'plain',
+          value: s,
+          label: s,
+          icon: UI.parseExactId(s) ? 'item' : 'history',
+          title: `搜尋「${s}」`,
+          side: {
+            icon: 'close',
+            title: `刪除搜尋紀錄「${s}」`,
+            onClick: () => {
+              prefs.recentSearches = UI.removeRecent(prefs.recentSearches, s);
+              savePrefs();
+              if (!historyMatches().length) Picker.close();
+            }
+          }
+        }))
+      }],
+      onPick: (it) => {
+        searchInput.value = it.value;
+        searchScheduler.flush(it.value);
+        recordSearch(it.value);
+      },
+      actions: [{
+        label: '清除全部',
+        title: '清除所有搜尋紀錄',
+        close: true,
+        run: () => {
+          prefs.recentSearches = [];
+          savePrefs();
+        }
+      }]
+    });
+  }
+
+  // 搜尋輸入：debounce，中文組字完成後才查詢
+  const searchScheduler = UI.createSearchScheduler({
+    delay: 350,
+    run: (textValue) => {
+      searchText = textValue;
+      updateFilterIndicators();
+      refreshWorkItems();
+    }
+  });
+
+  // ---- 篩選選項（類型、狀態分類），依查詢的專案與類型取得 ----
+  function loadFilterOptions() {
+    const r = resolveRange();
+    const projs = (r.projects || []).slice(0, 3);
+    const key = JSON.stringify([projs, query.types.slice().sort()]);
+    if (key === filterOptions.key) return;
+    const seq = ++filterOptionsSeq;
+    callWorker('tfs.listFilterOptions', { projects: projs, types: query.types })
+      .then((res) => {
+        if (seq !== filterOptionsSeq) return;
+        filterOptions = {
+          types: Array.isArray(res?.types) && res.types.length ? res.types : ['Task', 'Bug'],
+          states: Array.isArray(res?.states) ? res.states : [],
+          key
+        };
+        updateFilterButtons();
+        Picker.refresh();
+      })
+      .catch(() => { /* 取不到時沿用既有選項 */ });
+  }
+
+  // ---- Orca 專案關聯 ----
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('逾時')), ms))]);
+  }
+
+  async function refreshOrcaContext(force = false) {
+    if (!orcaSupported) {
+      orcaCtx = { supported: false, tfsProjects: [] };
+      return orcaCtx;
+    }
+    try {
+      orcaCtx = await withTimeout(callWorker('orca.links.current', { force }), 8000);
+    } catch (err) {
+      orcaCtx = { supported: true, tfsProjects: [], state: 'error', error: err.message || String(err) };
+    }
+    return orcaCtx;
+  }
+
+  // 切換 Orca 專案或 Workspace：只調整專案範圍，其他條件保留；沒有關聯時不切換、不猜測
+  async function onWorkspaceChanged() {
+    await refreshOrcaContext();
+    const decision = UI.autoLinkDecision({ autoLink: prefs.autoLink, orca: orcaCtx, query });
+    if (decision.apply && query.range !== 'orca') {
+      query.range = 'orca';
+      query.projects = [];
+      prefs.query = JSON.parse(JSON.stringify(query));
+      savePrefs();
+    }
+    const name = orcaProjectName();
+    orcaNote = prefs.autoLink && query.range !== 'orca' && orcaCtx?.state === 'unlinked' && name
+      ? `目前 Orca 專案「${name}」尚未關聯 TFS 專案，維持原本的查詢條件。`
+      : '';
+    updateFilterButtons();
+    if (currentView === 'settings') renderLinks();
+    if (query.range === 'orca' || decision.apply) refreshWorkItems(); // 條件沒變時不會重複查詢
+    else if (currentView === 'list') renderList();
+  }
+
+  // 清除篩選：恢復預設查詢條件（預設專案或自動關聯、Task 與 Bug、未結案、指派給我、無關鍵字）；排序保留
   function clearFilters() {
-    projectFilter = defaultProject || '__ALL__';
-    if (filterCombo) filterCombo.setValue(defaultProject || '');
-    scope = 'mine';
-    setSegValue(scopePills, 'data-scope', scope);
-    typeFilter = 'All';
-    setSegValue(typePills, 'data-type', typeFilter);
-    selectedStates.clear();
-    renderStatePop();
-    updateStateButton();
+    query = defaultQuery();
     searchText = '';
     searchInput.value = '';
-    clearTimeout(searchTimer);
-    clearTimeout(stateRefreshTimer);
-    updateFilterIndicators();
-    refreshWorkItems();
+    searchScheduler.cancel();
+    orcaNote = '';
+    queryChanged({ immediate: true });
   }
 
-  // 清單已由伺服器依狀態篩選過，這裡只負責重新繪製
+  // 清單已由伺服器篩選與排序，這裡只負責重新繪製
   function applyStateFilter() {
     items = allItems;
     renderList();
@@ -793,9 +1588,48 @@
     btnRefresh.title = on ? '正在重新整理…' : '重新整理工項清單';
   }
 
-  async function refreshWorkItems({ preserveBanner = false, ensureItem = null } = {}) {
+  // 本次要送出的查詢；查詢範圍無法執行（例如 Orca 專案未關聯）時回傳 blocked
+  function buildRequest() {
+    const exactId = UI.parseExactId(searchText);
+    const r = resolveRange();
+    if (r.blocked && !exactId) return { blocked: r.blocked };
+    return {
+      req: {
+        projects: r.projects || [],
+        types: query.types.slice(),
+        stateMode: query.stateMode,
+        states: query.states.slice(),
+        assignee: query.assignee,
+        person: query.person,
+        sort: { ...query.sort },
+        search: searchText.trim()
+      }
+    };
+  }
+
+  async function refreshWorkItems({ force = false, preserveBanner = false, ensureItem = null } = {}) {
+    clearTimeout(queryTimer);
+    const plan = buildRequest();
+    if (plan.blocked) {
+      listSeq++; // 讓進行中的舊查詢結果作廢
+      inflightKey = '';
+      lastKey = '';
+      listState = 'blocked';
+      blockedReason = plan.blocked;
+      allItems = [];
+      exactInfo = null;
+      setRefreshing(false);
+      viewList.classList.remove('is-refreshing');
+      viewList.removeAttribute('aria-busy');
+      applyStateFilter();
+      return;
+    }
+    const key = UI.queryKey(plan.req);
+    // 同樣條件的查詢正在進行或剛完成時不重複送出（手動重新整理會強制查詢）
+    if (!force && (key === inflightKey || (!inflightKey && key === lastKey && listState === 'ready'))) return;
     if (!preserveBanner) hideBanner();
     const seq = ++listSeq;
+    inflightKey = key;
     listState = 'loading';
     setStatus('loading');
     setRefreshing(true);
@@ -807,49 +1641,41 @@
       renderList();
     }
     try {
-      const res = await callWorker('tfs.listWorkItems', {
-        project: projectFilter,
-        scope,
-        type: typeFilter,
-        states: [...selectedStates],
-        search: searchText
-      });
+      const res = await callWorker('tfs.listWorkItems', plan.req);
       if (seq !== listSeq) return; // 已有較新的查詢
       listMeta = {
         total: Number.isFinite(res.total) ? res.total : (res.items || []).length,
         loaded: Number.isFinite(res.loaded) ? res.loaded : (res.items || []).length,
         truncated: Boolean(res.truncated),
         queryLimitReached: Boolean(res.queryLimitReached),
-        limit: Number.isFinite(res.limit) ? res.limit : null
+        limit: Number.isFinite(res.limit) ? res.limit : null,
+        sort: res.sort || plan.req.sort
       };
-      if (res.projects) {
-        populateProjectsUI(res.projects);
+      exactInfo = res.exactId ? { id: res.exactId, notFound: Boolean(res.notFound) } : null;
+      if (res.projects) populateProjectsUI(res.projects);
+      let list = res.items || [];
+      for (const it of list) {
+        if (it.assignedTo) knownPeople.set(it.assignedToId || it.assignedTo, it.assignedTo);
       }
-      if (Array.isArray(res.openStates) && res.openStates.length > 0) {
-        catalogOpenStates = res.openStates;
-      }
-      let list = (res.items || []).filter(
-        (i) => !CLOSED_STATES.has(i.state)
-      );
-      if (ensureItem && !CLOSED_STATES.has(ensureItem.state)) {
-        if (!list.some((i) => i.id === ensureItem.id)) {
-          list = [ensureItem, ...list];
-        }
-      }
+      if (ensureItem && !exactInfo && !list.some((i) => i.id === ensureItem.id)) list = [ensureItem, ...list];
       allItems = list;
       listState = 'ready';
-      populateStateFilter(allItems);
+      lastKey = key;
       setStatus('connected');
       applyStateFilter();
+      updateFilterButtons();
+      loadFilterOptions();
     } catch (err) {
       if (seq !== listSeq) return;
       listState = 'error';
       listError = err.message || String(err);
+      lastKey = '';
       allItems = [];
       setStatus('error', `連線失敗：${listError}`);
       applyStateFilter();
     } finally {
       if (seq === listSeq) {
+        inflightKey = '';
         setRefreshing(false);
         viewList.classList.remove('is-refreshing');
         viewList.removeAttribute('aria-busy');
@@ -937,8 +1763,15 @@
 
   // 結果列：沒有被截斷時就是目前顯示的筆數（含剛新增、尚未同步的項目）；
   // 被截斷時顯示伺服器回報的真實總數，並明確標示只載入了部分。
+  function sortText() {
+    const srt = listMeta.sort || query.sort;
+    return `${sortInfo(srt.field).label}${srt.dir === 'asc' ? '↑' : '↓'}`;
+  }
+
   function updateListBar() {
     const diff = currentFilterDiff();
+    const scopeParts = [];
+    if (query.range !== 'all') scopeParts.push(rangeText());
     if (listState === 'loading' && !viewList.querySelector('.wi, .group')) {
       listCount.textContent = '載入中…';
       listScope.textContent = '';
@@ -948,14 +1781,22 @@
     } else if (listState === 'idle') {
       listCount.textContent = '—';
       listScope.textContent = '';
+    } else if (listState === 'blocked') {
+      listCount.textContent = '未查詢';
+      listScope.textContent = rangeText();
+    } else if (exactInfo) {
+      listCount.textContent = exactInfo.notFound ? '找不到' : `#${exactInfo.id}`;
+      listScope.textContent = '精確查詢';
     } else if (listMeta.truncated) {
       const total = Math.max(listMeta.total, items.length);
       listCount.textContent = `已載入 ${items.length} 筆`;
-      listScope.textContent = `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合`;
+      listScope.textContent = `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合，依${sortText()}取前 ${items.length} 筆`;
     } else {
       listCount.textContent = `共 ${items.length} 筆`;
-      listScope.textContent = diff.length ? `已套用 ${diff.length} 項篩選` : '';
+      if (diff.length) scopeParts.push(`${diff.length} 項篩選`);
+      listScope.textContent = scopeParts.join(' · ');
     }
+    listScope.title = listScope.textContent;
     const grouped = currentGroupKeys.length > 0;
     btnExpandAll.classList.toggle('hidden', !grouped);
     btnCollapseAll.classList.toggle('hidden', !grouped);
@@ -973,7 +1814,7 @@
     note.setAttribute('role', 'note');
     note.appendChild(icon('alert'));
     note.appendChild(el('span', '',
-      `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合條件，僅載入最近更新的 ${items.length} 筆；專案旁的數字是已載入筆數。` +
+      `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合條件，僅載入依「${sortText()}」排序的前 ${items.length} 筆（由 TFS 對全部符合的工項排序）；專案旁的數字是已載入筆數。` +
       `請用專案、狀態或關鍵字縮小範圍，或到「設定」調高「清單最多載入的工項數」${listMeta.limit ? `（目前 ${listMeta.limit}）` : ''}。`));
     return note;
   }
@@ -1020,6 +1861,10 @@
     header.title = `${isCollapsed ? '展開' : '收合'}專案：${group.label}${group.name && group.name !== group.label ? `（${group.name}）` : ''}${loadedNote}`;
     header.appendChild(icon('chevron-right', 'chev'));
     const text = el('span', 'g-text');
+    if (prefs.favorites.includes(group.name)) {
+      const star = icon('star-fill', 'g-star');
+      text.appendChild(star);
+    }
     text.appendChild(el('span', 'g-label', group.label));
     if (group.name && group.name !== group.label) text.appendChild(el('span', 'g-code', group.name));
     header.appendChild(text);
@@ -1028,6 +1873,62 @@
     header.appendChild(count);
     header.addEventListener('click', () => toggleGroup(key));
     return header;
+  }
+
+  function createInfoNote(textValue, actions = []) {
+    const note = el('div', 'list-note is-info');
+    note.setAttribute('role', 'note');
+    note.appendChild(icon('info'));
+    note.appendChild(el('span', '', textValue));
+    actions.forEach((a) => note.appendChild(a));
+    return note;
+  }
+
+  // 查詢範圍無法執行：不猜測、不自動切換，提供明確的下一步
+  function renderBlocked() {
+    const toAll = makeButton('查詢全部專案', 'btn-sm', 'folder', () => setRange('all'));
+    if (blockedReason === 'no-favorites') {
+      return renderEmpty({
+        iconName: 'star',
+        title: '尚未收藏專案',
+        text: '在專案選單中點專案右側的 ☆ 即可收藏，收藏的專案會置頂顯示。',
+        actions: [makeButton('選擇專案', 'btn-sm btn-primary', 'folder', openProjectPicker), toAll]
+      });
+    }
+    if (blockedReason === 'unsupported') {
+      return renderEmpty({
+        iconName: 'alert',
+        title: '此 Orca 版本不支援專案關聯',
+        text: '需要可讀取 Orca 專案清單的版本（host API 1.7 以上）。請改用其他查詢範圍。',
+        actions: [toAll]
+      });
+    }
+    const name = orcaProjectName();
+    const state = orcaCtx?.state;
+    if (state === 'no-workspace' || (!name && state !== 'error')) {
+      return renderEmpty({
+        iconName: 'link',
+        title: '目前沒有開啟的 Orca 專案',
+        text: '切換到 Orca 左側的專案或 Workspace 後會自動帶入關聯的 TFS 專案。',
+        actions: [toAll]
+      });
+    }
+    if (state === 'error') {
+      return renderEmpty({
+        iconName: 'alert',
+        cls: 'is-error',
+        title: '無法讀取目前 Orca 專案',
+        text: orcaCtx.error || '請確認外掛的 Workspace 讀取權限。',
+        actions: [makeButton('重試', 'btn-sm btn-primary', 'refresh', async () => { await refreshOrcaContext(true); refreshWorkItems({ force: true }); }), toAll]
+      });
+    }
+    const sug = (orcaCtx?.suggested || [])[0];
+    return renderEmpty({
+      iconName: 'link',
+      title: `Orca 專案「${name}」尚未關聯 TFS 專案`,
+      text: `未建立關聯時不會猜測或切換專案。${sug ? `可能的對應：${sug}（需你確認）。` : ''}`,
+      actions: [makeButton('設定關聯', 'btn-sm btn-primary', 'link', openLinksSettings), toAll]
+    });
   }
 
   function renderList() {
@@ -1057,12 +1958,28 @@
       updateListBar();
       return;
     }
+    if (listState === 'blocked') {
+      viewList.appendChild(renderBlocked());
+      updateListBar();
+      return;
+    }
+    if (orcaNote) viewList.appendChild(createInfoNote(orcaNote, [makeButton('設定關聯', 'btn-sm btn-ghost', 'link', openLinksSettings)]));
     if (items.length === 0) {
-      const hasFilters = currentFilterDiff().length > 0 || selectedStates.size > 0 || searchText.trim();
+      if (exactInfo) {
+        viewList.appendChild(renderEmpty({
+          iconName: 'inbox',
+          title: `找不到 #${exactInfo.id}`,
+          text: '工項不存在，或你沒有讀取這筆工項的權限。精確查詢不套用其他篩選條件。',
+          actions: [makeButton('清除搜尋', 'btn-sm', 'close', () => searchClear.click())]
+        }));
+        updateListBar();
+        return;
+      }
+      const hasFilters = currentFilterDiff().length > 0 || searchText.trim();
       viewList.appendChild(renderEmpty({
         iconName: 'inbox',
         title: '沒有符合條件的工項',
-        text: hasFilters ? '試著調整搜尋或篩選條件。' : '目前沒有未結案的 Task / Bug。',
+        text: hasFilters ? '試著調整搜尋或篩選條件。' : `目前沒有${STATE_MODE_LABEL[query.stateMode] === '全部狀態' ? '' : STATE_MODE_LABEL[query.stateMode]}的工項。`,
         actions: currentFilterDiff().length ? [makeButton('清除篩選', 'btn-sm', 'close', clearFilters)] : []
       }));
       updateListBar();
@@ -1072,8 +1989,11 @@
     if (listMeta.truncated) viewList.appendChild(createTruncationNote());
     const detailed = prefs.viewMode === 'detailed';
 
-    // 顯示所有專案時依專案分組
-    if (projectFilter === '__ALL__') {
+    // 顯示多個專案時依專案分組；組內維持伺服器的排序結果
+    // 查詢範圍只有一個專案時不分組（與第一階段相同）；多個專案或全部專案時分組
+    const scoped = resolveRange().projects;
+    const singleProject = scoped && scoped.length === 1;
+    if (!exactInfo && !singleProject) {
       const groups = new Map();
       for (const item of items) {
         const key = item.projectName || 'unknown';
@@ -1087,8 +2007,10 @@
         groups.get(key).items.push(item);
       }
 
+      // 收藏的專案群組排在前面，其餘依名稱
+      const favSet = new Set(prefs.favorites);
       const sorted = Array.from(groups.entries()).sort((a, b) =>
-        a[1].label.localeCompare(b[1].label, 'zh-Hant')
+        (favSet.has(b[0]) - favSet.has(a[0])) || a[1].label.localeCompare(b[1].label, 'zh-Hant')
       );
       // 不在專案目錄中的群組（例如未分類）也給顏色
       ensureProjectColors([...projects.map((p) => p.name), ...sorted.map(([k]) => k)]);
@@ -1272,6 +2194,199 @@
     showView('detail');
   }
 
+  // ---- 設定頁：Orca 專案關聯 ----
+  let linksData = null;
+  let linksSeq = 0;
+
+  async function loadLinks(force = false) {
+    renderLinksCurrent();
+    if (!orcaSupported) {
+      linksList.textContent = '';
+      linksList.appendChild(el('div', 'lr-empty', '此 Orca 版本不支援讀取專案清單（需要 host API 1.7 以上），無法使用 Orca 專案關聯；其他功能不受影響。'));
+      return;
+    }
+    const seq = ++linksSeq;
+    btnLinksRefresh.classList.add('is-loading');
+    if (!linksData) {
+      linksList.textContent = '';
+      linksList.appendChild(el('div', 'lr-empty', '讀取 Orca 專案中…'));
+    }
+    try {
+      const [inv] = await Promise.all([callWorker('orca.links.list', { force }), refreshOrcaContext(force)]);
+      if (seq !== linksSeq) return;
+      linksData = inv;
+      renderLinks();
+    } catch (err) {
+      if (seq !== linksSeq) return;
+      linksList.textContent = '';
+      linksList.appendChild(el('div', 'lr-empty', `無法讀取 Orca 專案：${err.message || err}`));
+    } finally {
+      if (seq === linksSeq) btnLinksRefresh.classList.remove('is-loading');
+    }
+  }
+
+  function renderLinksCurrent() {
+    linksCurrent.textContent = '';
+    if (!orcaSupported) return;
+    const name = orcaProjectName();
+    if (!name) {
+      linksCurrent.textContent = '目前沒有開啟的 Orca 專案。';
+      return;
+    }
+    const list = orcaCtx?.tfsProjects || [];
+    linksCurrent.append('目前 Orca 專案：', el('strong', '', name), list.length ? ` → ${list.join('、')}` : '（尚未關聯）');
+  }
+
+  function renderLinks() {
+    renderLinksCurrent();
+    if (!linksData) return;
+    linksList.textContent = '';
+    if (!linksData.supported) {
+      linksList.appendChild(el('div', 'lr-empty', linksData.warning || '此 Orca 版本不支援專案關聯。'));
+      return;
+    }
+    const q = linksSearch.value.trim().toLowerCase();
+    const curKey = orcaCtx?.orcaProject?.key;
+    const linked = (r) => Boolean(r.link && r.link.tfsProjects && r.link.tfsProjects.length);
+    const rows = linksData.rows
+      .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.link?.tfsProjects || []).some((n) => n.toLowerCase().includes(q)))
+      .sort((a, b) => ((b.key === curKey) - (a.key === curKey)) || (linked(b) - linked(a)) || a.name.localeCompare(b.name, 'zh-Hant'));
+    if (!rows.length) {
+      linksList.appendChild(el('div', 'lr-empty', q ? '找不到符合的 Orca 專案' : 'Orca 裡還沒有專案。'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const r of rows) frag.appendChild(linkRow(r, r.key === curKey));
+    linksList.appendChild(frag);
+  }
+
+  function linkRow(r, isCurrent) {
+    const box = el('div', `link-row${isCurrent ? ' is-current' : ''}`);
+    const head = el('div', 'lr-head');
+    const name = el('span', 'lr-name', r.name);
+    name.title = r.name;
+    head.appendChild(name);
+    if (isCurrent) head.appendChild(el('span', 'lr-badge is-current', '目前'));
+    const src = r.link?.source || '';
+    const [cls, label, tip] = src === 'auto'
+      ? ['is-auto', '自動偵測', 'Git remote 與設定的 Collection 完全相符']
+      : src === 'manual' ? ['is-manual', '手動', '你手動指定的關聯，不會被自動偵測覆蓋']
+        : src === 'none' ? ['is-none', '已取消關聯', '你取消了關聯，自動偵測也不會再套用']
+          : ['is-none', '未關聯', '沒有可確認的關聯；不會自動猜測'];
+    const badge = el('span', `lr-badge ${cls}`, label);
+    badge.title = tip;
+    head.appendChild(badge);
+    if (!r.local) head.appendChild(el('span', 'lr-badge', '遠端'));
+    box.appendChild(head);
+
+    const pj = el('div', 'lr-projects');
+    const list = r.link?.tfsProjects || [];
+    for (const n of list) {
+      const p = findProjectByName(n);
+      const chip = el('span', `lr-chip ${projectColorClass(n)}`, p ? projectDisplayText(p) : n);
+      chip.title = p && p.description ? `${p.description}（${n}）` : n;
+      pj.appendChild(chip);
+    }
+    for (const n of r.link?.missing || []) {
+      const chip = el('span', 'lr-chip is-missing', n);
+      chip.title = `${n}：TFS 專案已不存在或沒有權限，查詢時會略過`;
+      pj.appendChild(chip);
+    }
+    if (!pj.childElementCount) pj.appendChild(el('span', 'lr-empty', src === 'none' ? '不會自動帶入任何 TFS 專案' : '尚未關聯 TFS 專案'));
+    box.appendChild(pj);
+    if (r.note) box.appendChild(el('div', 'lr-note', r.note));
+
+    const acts = el('div', 'lr-actions');
+    const edit = makeButton(list.length ? '編輯關聯' : '指定 TFS 專案', 'btn-sm', 'link');
+    edit.setAttribute('aria-haspopup', 'listbox');
+    edit.setAttribute('aria-expanded', 'false');
+    edit.title = '選擇一個或多個 TFS 專案（關閉選單後儲存）';
+    edit.addEventListener('click', () => openLinkEditor(r, edit));
+    acts.appendChild(edit);
+    for (const sug of r.suggested || []) {
+      if (list.includes(sug)) continue;
+      const b = makeButton(`套用建議：${sug}`, 'btn-sm btn-ghost', 'plus', () => saveLink(r, 'manual', [...list, sug]));
+      b.title = `Orca 專案名稱與 TFS 專案「${sug}」相同；確認後才會建立關聯`;
+      acts.appendChild(b);
+    }
+    if (src === 'manual' || src === 'auto') acts.appendChild(makeButton('取消關聯', 'btn-sm btn-ghost', 'close', () => saveLink(r, 'none', [])));
+    if (src === 'manual' || src === 'none') acts.appendChild(makeButton('恢復自動偵測', 'btn-sm btn-ghost', 'refresh', () => saveLink(r, 'auto', [])));
+    box.appendChild(acts);
+    return box;
+  }
+
+  function openLinkEditor(r, anchor) {
+    let draft = (r.link && r.link.source !== 'none' ? r.link.tfsProjects : []).slice();
+    const initial = JSON.stringify(draft.slice().sort());
+    Picker.open({
+      anchor,
+      title: `${r.name} 的 TFS 專案`,
+      multi: true,
+      searchable: true,
+      minWidth: 270,
+      placeholder: '搜尋 TFS 專案',
+      footer: '可複選；關閉選單後儲存',
+      sections: (q) => projectSections(q, (n) => draft.includes(n)),
+      onPick: (it) => {
+        draft = draft.includes(it.name) ? draft.filter((n) => n !== it.name) : [...draft, it.name];
+      },
+      count: () => ({ text: draft.length ? `已選 ${draft.length} 個 TFS 專案` : '未選擇（關閉後不變更）', set: draft.length > 0 }),
+      actions: [{ label: '清除', title: '取消所有勾選（要取消關聯請用「取消關聯」）', run: () => { draft = []; } }],
+      onClose: () => {
+        if (draft.length && JSON.stringify(draft.slice().sort()) !== initial) saveLink(r, 'manual', draft);
+      }
+    });
+  }
+
+  async function saveLink(r, mode, list) {
+    hideBanner();
+    try {
+      linksData = await callWorker('orca.links.set', { projectId: r.id, hostId: r.hostId, mode, tfsProjects: list });
+      await refreshOrcaContext(true);
+      renderLinks();
+      const msg = mode === 'manual'
+        ? `已將 Orca 專案「${r.name}」關聯到 ${list.join('、')}`
+        : mode === 'none' ? `已取消「${r.name}」的關聯，之後不會自動帶入` : `「${r.name}」已恢復自動偵測`;
+      showBanner(msg, 'success');
+      updateFilterButtons();
+      if (query.range === 'orca') refreshWorkItems(); // 條件沒變時不會重複查詢
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+    }
+  }
+
+  async function openSettings() {
+    hideBanner();
+    Picker.close();
+    try {
+      await loadConfigIntoForm();
+    } catch (err) {
+      showBanner(err.message || String(err), 'error');
+    }
+    showView('settings');
+    loadLinks();
+  }
+
+  async function openLinksSettings() {
+    await openSettings();
+    linksSection.scrollIntoView({ block: 'start' });
+  }
+
+  // Worker 轉送的 Orca 事件（沿用 TFS PR 外掛的作法：Worker 訂閱 workspace.changed，去重後 post 給面板）
+  function subscribeHostEvents() {
+    const bridge = window.orca?.plugin;
+    if (!bridge || typeof bridge.on !== 'function') return;
+    bridge.on('orca.workspaceChanged', () => {
+      if (orcaSupported) onWorkspaceChanged();
+    });
+    bridge.on('orca.linksChanged', async () => {
+      if (!orcaSupported) return;
+      await refreshOrcaContext(true);
+      updateFilterButtons();
+      if (query.range === 'orca') refreshWorkItems();
+    });
+  }
+
   // --- Event Setup ---
   function setupEvents() {
     settingsCombo = createProjectCombo({
@@ -1280,34 +2395,25 @@
       listEl: projectComboList,
       allLabel: '全部專案（留空）'
     });
-    filterCombo = createProjectCombo({
-      input: projectFilterInput,
-      clearBtn: projectFilterClear,
-      listEl: projectFilterList,
-      allLabel: '所有專案（依專案分組顯示）',
-      onSelect: (name) => {
-        projectFilter = name || '__ALL__';
-        updateFilterIndicators();
-        refreshWorkItems();
-      }
-    });
-
     bannerClose.addEventListener('click', hideBanner);
 
-    btnRefresh.addEventListener('click', () => {
+    btnRefresh.addEventListener('click', async () => {
       if (currentView !== 'list') returnToList();
-      refreshWorkItems();
+      if (query.range === 'orca') await refreshOrcaContext(true);
+      refreshWorkItems({ force: true });
     });
 
-    btnSettings.addEventListener('click', async () => {
-      hideBanner();
-      try {
-        await loadConfigIntoForm();
-      } catch (err) {
-        showBanner(err.message || String(err), 'error');
-      }
-      showView('settings');
+    btnSettings.addEventListener('click', openSettings);
+
+    cfgAutoLink.addEventListener('change', () => {
+      prefs.autoLink = cfgAutoLink.checked;
+      savePrefs();
+      // 開啟時立即套用目前 Orca 專案（有關聯才會切換）；關閉時不改動目前條件
+      if (prefs.autoLink && orcaSupported) onWorkspaceChanged();
+      else updateFilterButtons();
     });
+    linksSearch.addEventListener('input', () => renderLinks());
+    btnLinksRefresh.addEventListener('click', () => loadLinks(true));
 
     btnCloseSettings.addEventListener('click', () => {
       hideBanner();
@@ -1377,12 +2483,18 @@
           authMode: cfgAuthMode.value,
           ...(cfgPat.value.trim() ? { pat: cfgPat.value.trim() } : {})
         });
+        const prevDefault = defaultProject;
         defaultProject = projectToSave || '';
-        projectFilter = projectToSave || '__ALL__';
-        if (filterCombo) filterCombo.setValue(projectToSave || '');
-        updateFilterIndicators();
+        // 預設專案變更時，清單改查新的預設專案（與第一階段相同）；沒變更時保留目前條件
+        if (defaultProject !== prevDefault) {
+          query.range = defaultProject ? 'manual' : 'all';
+          query.projects = defaultProject ? [defaultProject] : [];
+          prefs.query = JSON.parse(JSON.stringify(UI.normalizeQuery(query)));
+          savePrefs();
+        }
+        updateFilterButtons();
         showView('list');
-        await refreshWorkItems();
+        await refreshWorkItems({ force: true });
       } catch (err) {
         showBanner(err.message || String(err), 'error');
       } finally {
@@ -1391,70 +2503,64 @@
       }
     });
 
-    // Filters（專案篩選由 filterCombo 處理）
-    scopePills.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-scope]');
-      if (!btn || btn.dataset.scope === scope) return;
-      scope = btn.dataset.scope;
-      setSegValue(scopePills, 'data-scope', scope);
-      updateFilterIndicators();
-      refreshWorkItems();
+    // 搜尋與篩選：所有選單用同一套操作，選取後自動查詢
+    pkProject.addEventListener('click', openProjectPicker);
+    pkType.addEventListener('click', openTypePicker);
+    pkState.addEventListener('click', openStatePicker);
+    pkAssignee.addEventListener('click', openAssigneePicker);
+    btnSort.addEventListener('click', openSortPicker);
+    btnSortDir.addEventListener('click', () => {
+      query.sort = { ...query.sort, dir: query.sort.dir === 'asc' ? 'desc' : 'asc' };
+      queryChanged({ immediate: true });
     });
+    for (const b of [pkProject, pkType, pkState, pkAssignee, btnSort]) {
+      b.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' && !Picker.isOpen(b)) {
+          e.preventDefault();
+          b.click();
+        }
+      });
+    }
 
-    typePills.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-type]');
-      if (!btn || btn.dataset.type === typeFilter) return;
-      typeFilter = btn.dataset.type;
-      setSegValue(typePills, 'data-type', typeFilter);
-      updateFilterIndicators();
-      refreshWorkItems();
+    // 搜尋欄：debounce、中文 IME 組字完成後才查詢、最近搜尋紀錄
+    searchInput.addEventListener('compositionstart', () => searchScheduler.compositionStart());
+    searchInput.addEventListener('compositionend', () => {
+      searchScheduler.compositionEnd(searchInput.value);
+      openSearchHistory();
     });
-
-    // 狀態複選下拉
-    stateBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      setStatePopOpen(statePop.classList.contains('hidden'));
+    searchInput.addEventListener('input', (e) => {
+      searchClear.classList.toggle('hidden', !searchInput.value);
+      searchScheduler.input(searchInput.value, e.isComposing);
+      if (!e.isComposing && !searchScheduler.composing) openSearchHistory();
     });
-    statePop.addEventListener('click', (e) => e.stopPropagation());
-    statePop.addEventListener('change', (e) => {
-      const cb = e.target;
-      if (cb.getAttribute('data-all')) {
-        selectedStates.clear(); // 「所有狀態」＝清除所有勾選
-      } else {
-        const st = cb.getAttribute('data-state');
-        if (!st) return;
-        if (cb.checked) selectedStates.add(st);
-        else selectedStates.delete(st);
-      }
-      onStateSelectionChanged();
-    });
-    document.addEventListener('click', () => setStatePopOpen(false));
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !statePop.classList.contains('hidden')) {
-        setStatePopOpen(false);
-        stateBtn.focus();
-      }
-    });
-
-    searchInput.addEventListener('input', () => {
-      searchText = searchInput.value;
-      updateFilterIndicators();
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(refreshWorkItems, 350);
-    });
+    searchInput.addEventListener('focus', openSearchHistory);
+    searchInput.addEventListener('click', () => { if (!Picker.isOpen(searchInput)) openSearchHistory(); });
     searchInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        clearTimeout(searchTimer);
-        refreshWorkItems();
+      if (e.isComposing || searchScheduler.composing || e.keyCode === 229) return; // 組字中的 Enter 是選字
+      if (Picker.isOpen(searchInput) && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Escape' || (e.key === 'Enter' && document.querySelector('#pk-pop .pk-row.active')))) {
+        if (Picker.handleKey(e)) return;
+      }
+      if (e.key === 'ArrowDown' && !Picker.isOpen(searchInput)) {
+        openSearchHistory();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        Picker.close();
+        searchScheduler.flush(searchInput.value);
+        recordSearch(searchInput.value);
       } else if (e.key === 'Escape' && searchInput.value) {
         e.preventDefault();
         searchClear.click();
       }
     });
+    searchInput.addEventListener('blur', () => {
+      // 查詢已送出的關鍵字才記錄；還在組字或尚未查詢的不記錄
+      if (!searchScheduler.composing && searchInput.value.trim() && searchInput.value.trim() === searchText.trim()) recordSearch(searchInput.value);
+      if (Picker.isOpen(searchInput)) Picker.close();
+    });
     searchClear.addEventListener('click', () => {
       searchInput.value = '';
+      searchScheduler.cancel();
       searchText = '';
-      clearTimeout(searchTimer);
       updateFilterIndicators();
       searchInput.focus();
       refreshWorkItems();
@@ -1486,8 +2592,9 @@
           btnNew.disabled = false;
         }
       }
-      if (projectFilter !== '__ALL__' && Array.from(createProject.options).some((o) => o.value === projectFilter)) {
-        createProject.value = projectFilter;
+      const scoped = resolveRange().projects;
+      if (scoped && scoped.length === 1 && Array.from(createProject.options).some((o) => o.value === scoped[0])) {
+        createProject.value = scoped[0];
       }
       createTitle.value = '';
       createDesc.value = '';
@@ -1536,37 +2643,36 @@
           iterationPath: createIteration.value
         });
         const created = res.item;
-        // Adjust active filters if needed so the newly created item is visible in the list
-        if (projectFilter !== '__ALL__' && created.projectName && projectFilter !== created.projectName) {
-          projectFilter = created.projectName;
-          if (filterCombo) filterCombo.setValue(created.projectName);
+        // 調整條件讓剛建立的工項看得到（與第一階段相同的原則）；只改必要的條件
+        const scopedProjects = resolveRange().projects;
+        if (scopedProjects && created.projectName && !scopedProjects.includes(created.projectName)) {
+          query.range = 'manual';
+          query.projects = [created.projectName];
         }
-        if (typeFilter !== 'All' && typeFilter !== created.type) {
-          typeFilter = 'All';
-          setSegValue(typePills, 'data-type', 'All');
+        if (query.types.length && !query.types.includes(created.type)) query.types = [];
+        if (query.assignee !== 'all' && !(query.assignee === 'mine' && createAssignMe.checked)) {
+          query.assignee = 'all';
+          query.person = null;
         }
-        if (scope === 'mine' && !createAssignMe.checked) {
-          scope = 'all';
-          setSegValue(scopePills, 'data-scope', 'all');
+        // 新建工項的狀態不在目前條件內時，回到「未結案」
+        if (query.stateMode === 'closed' || (query.states.length && !query.states.includes(created.state))) {
+          query.stateMode = 'open';
+          query.states = [];
         }
-        // 新建工項的狀態不在目前勾選的狀態內時，清除狀態篩選，才看得到剛建立的項目
-        if (selectedStates.size > 0 && !selectedStates.has(created.state)) {
-          selectedStates.clear();
-          updateStateButton();
-          renderStatePop();
-        }
-        updateFilterIndicators();
+        prefs.query = JSON.parse(JSON.stringify(UI.normalizeQuery(query)));
+        savePrefs();
+        updateFilterButtons();
 
         // Optimistically prepend immediately, then sync with server while keeping banner
         allItems = [created, ...allItems.filter((i) => i.id !== created.id)];
         listState = 'ready';
         selectedItem = created;
-        populateStateFilter(allItems);
+        exactInfo = null;
         showView('list');
         applyStateFilter();
         content.scrollTop = 0;
         showBanner(`已建立 ${created.type} #${created.id}（${created.projectLabel}）：${created.title}`, 'success');
-        await refreshWorkItems({ preserveBanner: true, ensureItem: created });
+        await refreshWorkItems({ force: true, preserveBanner: true, ensureItem: created });
       } catch (err) {
         showBanner(err.message || String(err), 'error');
       } finally {
@@ -1633,6 +2739,7 @@
     }
 
     setupEvents();
+    subscribeHostEvents();
     await loadPrefs();
     setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
     showView('list');
@@ -1646,7 +2753,12 @@
         showView('settings');
         showBanner('尚未設定連線。請填入 TFS Collection 網址並選擇認證方式（PAT 或 Windows 整合驗證）；預設專案可留空以檢視所有專案。', 'info');
       } else {
-        await refreshWorkItems();
+        // 恢復查詢條件。專案範圍的優先順序：自動關聯（目前 Orca 專案有關聯）> 上次使用 > 設定頁的預設專案
+        if (orcaSupported && (prefs.autoLink || prefs.query?.range === 'orca')) await refreshOrcaContext();
+        const r = UI.startupRange({ autoLink: prefs.autoLink, orca: orcaForResolve(), saved: prefs.query, defaultProject });
+        query = UI.normalizeQuery({ ...(prefs.query || {}), range: r.range, projects: r.projects });
+        updateFilterButtons();
+        await refreshWorkItems({ force: true });
       }
     } catch (err) {
       setStatus('error', `連線失敗：${err.message || err}`);

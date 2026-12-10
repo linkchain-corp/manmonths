@@ -3,64 +3,17 @@ import http from 'node:http';
 import https from 'node:https';
 import { resolveTargetWorkspace, describeWorkspace, linkedRepoIdsFromRelations } from './workspace-target.mjs';
 import { sendTextToTerminal, findWorkspaceOfTerminal, focusTerminal } from './terminal-input.mjs';
+import { normalizeListInput, buildWiql, isClosedState, DEFAULT_TYPES, HIDDEN_TYPES } from './query.mjs';
+import { createOrcaLinks } from './orca-links.mjs';
 
 const SECRET_PAT_KEY = 'tfs_pat';
+const PREFS_KEY = 'panelPrefs.v2';
 
-const CLOSED_STATES = new Set([
-  'Closed',
-  'Done',
-  'Removed',
-  '已關閉',
-  '已完成',
-  '完成',
-  '已移除'
-]);
+// 依「專案 + 工項類型」取得該類型 workflow 的狀態清單與分類（category）
+// category：Proposed / InProgress / Resolved / Completed / Removed（TFS 2018u2+）；舊版沒有則為 null
+const cachedTypeStates = new Map(); // key -> [{ name, category }]
 
-const CLOSED_STATES_WIQL = Array.from(CLOSED_STATES)
-  .map((s) => `'${s}'`)
-  .join(', ');
-
-let cachedStatesKey = '';
-let cachedOpenStates = [];
-
-async function fetchOpenStatesCatalog(cfg, projectSample) {
-  const proj = projectSample || cfg.project;
-  const cacheKey = `${cfg.tfsUrl}|${proj}|${cfg.apiVersion}`;
-  if (cachedStatesKey === cacheKey && cachedOpenStates.length > 0) {
-    return cachedOpenStates;
-  }
-
-  const found = [];
-  if (proj) {
-    for (const wiType of ['Task', 'Bug']) {
-      try {
-        const res = await tfsRequest(
-          cfg,
-          `${encodeURIComponent(proj)}/_apis/wit/workitemtypes/${wiType}/states?api-version=5.0-preview.1`
-        );
-        for (const st of res?.value || []) {
-          const name = String(st.name || '').trim();
-          if (name && !CLOSED_STATES.has(name) && !found.includes(name)) {
-            found.push(name);
-          }
-        }
-      } catch {
-        // Older TFS may not expose /states preview endpoint; ignore and fall back
-      }
-    }
-  }
-
-  if (found.length > 0) {
-    cachedStatesKey = cacheKey;
-    cachedOpenStates = found;
-  }
-  return cachedOpenStates;
-}
-
-// 依「專案 + 工項類型」取得該類型 workflow 的完整狀態清單（含已關閉類，由呼叫端決定是否過濾）
-const cachedTypeStates = new Map(); // key -> string[]
-
-async function fetchWorkItemTypeStates(cfg, project, wiType) {
+async function fetchTypeStateMeta(cfg, project, wiType) {
   const proj = String(project || cfg.project || '').trim();
   const type = String(wiType || '').trim();
   if (!proj || !type) return [];
@@ -70,27 +23,27 @@ async function fetchWorkItemTypeStates(cfg, project, wiType) {
   if (cached && cached.length > 0) return cached;
 
   const base = `${encodeURIComponent(proj)}/_apis/wit/workitemtypes/${encodeURIComponent(type)}`;
-  const names = [];
-  const add = (raw) => {
+  const states = [];
+  const add = (raw, category = null) => {
     const name = String(raw || '').trim();
-    if (name && !names.includes(name)) names.push(name);
+    if (name && !states.some((s) => s.name === name)) states.push({ name, category: category || null });
   };
 
   // 1) 專用 states 端點（TFS 2018+ / Azure DevOps）
   try {
     const res = await tfsRequest(cfg, `${base}/states?api-version=5.0-preview.1`);
-    for (const st of res?.value || []) add(st.name);
+    for (const st of res?.value || []) add(st.name, st.category);
   } catch {
     // 忽略，改用型別定義 fallback
   }
 
   // 2) Fallback：讀取工項類型定義，使用 states 或 transitions 的 key
-  if (names.length === 0) {
+  if (states.length === 0) {
     const def = await tfsRequest(cfg, `${base}?api-version=${encodeURIComponent(cfg.apiVersion)}`);
     if (Array.isArray(def?.states)) {
-      for (const st of def.states) add(typeof st === 'string' ? st : st?.name);
+      for (const st of def.states) add(typeof st === 'string' ? st : st?.name, typeof st === 'object' ? st?.category : null);
     }
-    if (names.length === 0 && def?.transitions && typeof def.transitions === 'object') {
+    if (states.length === 0 && def?.transitions && typeof def.transitions === 'object') {
       for (const [from, targets] of Object.entries(def.transitions)) {
         add(from);
         for (const t of Array.isArray(targets) ? targets : []) add(t?.to);
@@ -98,8 +51,51 @@ async function fetchWorkItemTypeStates(cfg, project, wiType) {
     }
   }
 
-  if (names.length > 0) cachedTypeStates.set(cacheKey, names);
+  if (states.length > 0) cachedTypeStates.set(cacheKey, states);
+  return states;
+}
+
+async function fetchWorkItemTypeStates(cfg, project, wiType) {
+  return (await fetchTypeStateMeta(cfg, project, wiType)).map((s) => s.name);
+}
+
+// 專案的工項類型（排除測試、審查等不在清單範圍的類型）
+const cachedProjectTypes = new Map();
+async function fetchProjectTypes(cfg, project) {
+  const key = `${cfg.tfsUrl}|${project}|${cfg.apiVersion}`;
+  if (cachedProjectTypes.has(key)) return cachedProjectTypes.get(key);
+  const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypes?api-version=${encodeURIComponent(cfg.apiVersion)}`);
+  const names = (res?.value || [])
+    .filter((t) => !t.isDisabled)
+    .map((t) => String(t.name || '').trim())
+    .filter((n) => n && !HIDDEN_TYPES.has(n));
+  cachedProjectTypes.set(key, names);
   return names;
+}
+
+// 用來判斷狀態分類的樣本專案：查詢指定的專案優先，否則用預設專案與專案目錄前幾個
+function sampleProjects(cfg, projects, catalog, max = 4) {
+  const out = [];
+  const add = (n) => { if (n && !out.includes(n) && out.length < max) out.push(n); };
+  for (const p of projects || []) add(p);
+  if (out.length === 0) {
+    add(cfg.project);
+    for (const p of catalog || []) add(p.name);
+  }
+  return out;
+}
+
+// 各工項類型的「已結案」狀態（Completed / Removed 分類，舊版 TFS 依名稱）
+async function closedStatesByType(cfg, types, projects) {
+  const map = new Map();
+  await mapLimit(types.flatMap((t) => projects.map((p) => [t, p])), 4, async ([t, p]) => {
+    const meta = await fetchTypeStateMeta(cfg, p, t).catch(() => []);
+    if (!meta.length) return;
+    const list = map.get(t) || [];
+    for (const st of meta) if (isClosedState(st) && !list.includes(st.name)) list.push(st.name);
+    map.set(t, list);
+  });
+  return map;
 }
 
 // 往上追溯父項，直到「需求」層（或沒有父項 / 達到上限）為止
@@ -385,6 +381,7 @@ function normalizeWorkItem(config, item, projectMap) {
     title: f['System.Title'] || '',
     state: f['System.State'] || '',
     assignedTo: formatAssignedTo(f['System.AssignedTo']),
+    assignedToId: typeof f['System.AssignedTo'] === 'object' && f['System.AssignedTo'] ? String(f['System.AssignedTo'].uniqueName || '') : '',
     priority: f['Microsoft.VSTS.Common.Priority'] ?? null,
     areaPath: f['System.AreaPath'] || '',
     iterationPath: f['System.IterationPath'] || '',
@@ -460,18 +457,14 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-// 狀態篩選：支援多選（states 陣列），也相容舊的單選 state 字串。
-// 回傳 { wanted: string[], impossible: boolean }；impossible = 使用者只選了「已關閉」類狀態，
-// 而面板本來就不顯示這類工項，所以結果必然是 0 筆，不需要查詢。
-function normalizeStateFilter(input) {
-  const raw = Array.isArray(input.states) ? input.states : input.state ? [input.state] : [];
-  const requested = [...new Set(raw.map((s) => String(s ?? '').trim()).filter((s) => s && s !== '__ALL_OPEN__'))];
-  const wanted = requested.filter((s) => !CLOSED_STATES.has(s));
-  return { wanted, impossible: requested.length > 0 && wanted.length === 0 };
-}
-
 export default function activate(orca) {
   orca.log('TFS Work Items worker activated.');
+
+  // Orca 專案自動關聯（Host 不支援時 supported() 為 false，面板會隱藏相關功能）
+  const links = createOrcaLinks(orca, {
+    getTfsUrl: async () => (await loadConfig(orca)).tfsUrl,
+    listTfsProjects: async () => (await fetchProjectsCatalog(await loadConfig(orca), false)).projects
+  });
 
   orca.panels.handle('tfs.getConfig', async () => {
     const cfg = await loadConfig(orca);
@@ -483,7 +476,8 @@ export default function activate(orca) {
       defaultAgent: cfg.defaultAgent,
       authMode: cfg.authMode,
       maxLoadedItems: cfg.maxLoadedItems,
-      hasPat: Boolean(cfg.pat)
+      hasPat: Boolean(cfg.pat),
+      orcaLinksSupported: links.supported()
     };
   });
 
@@ -514,6 +508,7 @@ export default function activate(orca) {
     }
     windowsAuthFailedAt.clear();
     cachedProjectKey = '';
+    links.invalidate();
     const cfg = await loadConfig(orca);
     return {
       ok: true,
@@ -569,6 +564,32 @@ export default function activate(orca) {
     return { ancestors };
   });
 
+  // 篩選選項：工項類型與狀態（含是否為已結案），依查詢的專案與類型取得
+  orca.panels.handle('tfs.listFilterOptions', async (input = {}) => {
+    const cfg = await loadConfig(orca);
+    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
+    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
+    const samples = sampleProjects(cfg, wanted, projects, 3);
+    const typeSet = new Set(DEFAULT_TYPES);
+    for (const p of samples) {
+      for (const t of await fetchProjectTypes(cfg, p).catch(() => [])) typeSet.add(t);
+    }
+    const types = [...typeSet];
+    const selTypes = Array.isArray(input.types) && input.types.length ? input.types.map(String) : DEFAULT_TYPES;
+    const ORDER = { Proposed: 0, InProgress: 1, Resolved: 2, Completed: 3, Removed: 4 };
+    const states = [];
+    await mapLimit(selTypes.flatMap((t) => samples.map((p) => [t, p])), 4, async ([t, p]) => {
+      for (const st of await fetchTypeStateMeta(cfg, p, t).catch(() => [])) {
+        const prev = states.find((x) => x.name === st.name);
+        const closed = isClosedState(st);
+        if (!prev) states.push({ name: st.name, category: st.category, closed });
+        else if (closed && !prev.closed) prev.closed = true;
+      }
+    });
+    states.sort((a, b) => (ORDER[a.category] ?? 1.5) - (ORDER[b.category] ?? 1.5));
+    return { types, states, sampledProjects: samples };
+  });
+
   orca.panels.handle('tfs.listWorkItems', async (input = {}) => {
     const cfg = await loadConfig(orca);
     const { projects, projectMap } = await fetchProjectsCatalog(cfg, false).catch(() => ({
@@ -576,82 +597,53 @@ export default function activate(orca) {
       projectMap: cachedProjectMap
     }));
 
-    const projectFilter = String(input.project !== undefined ? input.project : cfg.project || '').trim();
-    const scope = input.scope || 'mine'; // 'mine' | 'all'
-    const typeFilter = input.type || 'All'; // 'All' | 'Task' | 'Bug'
-    const { wanted: wantedStates, impossible: onlyClosedStates } = normalizeStateFilter(input);
-    const search = String(input.search || '').trim();
+    const q = normalizeListInput(input, cfg);
 
-    // Direct #ID lookup (collection-level, works across all projects)
-    const idMatch = search.match(/^#?(\d+)$/);
+    // #ID 精確查詢：不套用專案、類型、狀態、指派篩選，直接以使用者的 TFS 權限讀取該筆。
+    // 找不到或沒有權限（404／403）時回傳空結果，不當成連線錯誤。
+    const idMatch = q.search.match(/^#\s*(\d{1,9})$|^(\d{1,9})$/);
     if (idMatch) {
-      const targetId = Number(idMatch[1]);
-      const item = await tfsRequest(
-        cfg,
-        `_apis/wit/workitems/${targetId}?fields=${encodeURIComponent(WORK_ITEM_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`
-      );
+      const targetId = Number(idMatch[1] || idMatch[2]);
+      let item = null;
+      let notFound = false;
+      try {
+        item = await tfsRequest(
+          cfg,
+          `_apis/wit/workitems/${targetId}?fields=${encodeURIComponent(WORK_ITEM_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`
+        );
+      } catch (err) {
+        if (!/HTTP 40[34]/.test(err.message || '')) throw err;
+        notFound = true;
+      }
       const found = item ? [normalizeWorkItem(cfg, item, projectMap)] : [];
-      return { items: found, projects, total: found.length, loaded: found.length, truncated: false };
+      return { items: found, projects, total: found.length, loaded: found.length, truncated: false, exactId: targetId, notFound };
     }
 
-    // 只選了「已關閉」類狀態：面板不顯示這類工項，不必查詢
-    if (onlyClosedStates) {
-      return { items: [], projects, total: 0, loaded: 0, truncated: false };
-    }
+    // 只選了互相矛盾的條件（例如已結案模式卻沒有狀態），WIQL 仍可處理，不需特判
+    const types = q.types.length ? q.types : DEFAULT_TYPES;
+    const closedByType = q.states.length || q.stateMode === 'all'
+      ? new Map()
+      : await closedStatesByType(cfg, types, sampleProjects(cfg, q.projects, projects));
+    const query = buildWiql(q, closedByType);
 
-    const conditions = [];
-
-    if (projectFilter && projectFilter !== '__ALL__') {
-      conditions.push(`[System.TeamProject] = '${projectFilter.replace(/'/g, "''")}'`);
-    }
-
-    if (scope === 'mine') {
-      conditions.push('[System.AssignedTo] = @Me');
-    }
-
-    if (typeFilter === 'Task' || typeFilter === 'Bug') {
-      conditions.push(`[System.WorkItemType] = '${typeFilter}'`);
-    } else {
-      conditions.push(`[System.WorkItemType] IN ('Task', 'Bug')`);
-    }
-
-    // Always exclude closed/done/removed items (both English and Chinese TFS states)
-    conditions.push(`[System.State] NOT IN (${CLOSED_STATES_WIQL})`);
-
-    if (wantedStates.length === 1) {
-      conditions.push(`[System.State] = '${wantedStates[0].replace(/'/g, "''")}'`);
-    } else if (wantedStates.length > 1) {
-      conditions.push(`[System.State] IN (${wantedStates.map((s) => `'${s.replace(/'/g, "''")}'`).join(', ')})`);
-    }
-
-    if (search) {
-      conditions.push(`[System.Title] CONTAINS '${search.replace(/'/g, "''")}'`);
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const query = `SELECT [System.Id] FROM WorkItems ${whereClause} ORDER BY [System.ChangedDate] DESC`;
-
-    // Collection-level WIQL endpoint works across ALL projects when projectFilter is empty
-    const wiqlPath =
-      projectFilter && projectFilter !== '__ALL__'
-        ? `${encodeURIComponent(projectFilter)}/_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`
-        : `_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`;
+    // 單一專案用專案層級端點；多個或全部專案用 Collection 層級端點
+    const wiqlPath = q.projects.length === 1
+      ? `${encodeURIComponent(q.projects[0])}/_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`
+      : `_apis/wit/wiql?$top=${WIQL_MAX_IDS}&api-version=${encodeURIComponent(cfg.apiVersion)}`;
 
     const wiqlRes = await tfsRequest(cfg, wiqlPath, {
       method: 'POST',
       body: { query }
     });
 
-    const sampleProj = (projectFilter && projectFilter !== '__ALL__') ? projectFilter : projects[0]?.name;
-    const openStates = await fetchOpenStatesCatalog(cfg, sampleProj);
-
-    // WIQL 依「最近更新」排序，所以截斷時留下的是最近更新的工項
+    // WIQL 在伺服器端依選擇的欄位排序，所以截斷時留下的是「全部符合工項」排序後的前 N 筆
     const ids = (wiqlRes?.workItems || []).map((w) => w.id);
     const total = ids.length;
     // 恰好等於查詢上限，代表實際可能更多（伺服器已在上限截斷）
     const queryLimitReached = total >= WIQL_MAX_IDS;
+    const base = { projects, sort: q.sort, stateMode: q.stateMode, sortedBy: 'server' };
     if (total === 0) {
-      return { items: [], projects, openStates, total: 0, loaded: 0, truncated: false };
+      return { ...base, items: [], total: 0, loaded: 0, truncated: false };
     }
 
     const loadIds = ids.slice(0, cfg.maxLoadedItems);
@@ -670,9 +662,8 @@ export default function activate(orca) {
     }
     const ordered = loadIds.map((id) => byId.get(id)).filter(Boolean);
     return {
+      ...base,
       items: ordered,
-      projects,
-      openStates,
       total,
       loaded: ordered.length,
       limit: cfg.maxLoadedItems,
@@ -680,6 +671,40 @@ export default function activate(orca) {
       ...(queryLimitReached ? { queryLimitReached: true } : {})
     };
   });
+
+  // ---- 個人查詢偏好（只存在本機的外掛儲存區，不傳送到外部服務） ----
+  orca.panels.handle('prefs.get', async () => {
+    if (!orca.storage) return { supported: false, prefs: null };
+    try {
+      return { supported: true, prefs: (await orca.storage.get(PREFS_KEY)) ?? null };
+    } catch {
+      return { supported: false, prefs: null };
+    }
+  });
+
+  orca.panels.handle('prefs.set', async (input = {}) => {
+    if (!orca.storage) return { ok: false };
+    const value = input && typeof input.prefs === 'object' && input.prefs ? input.prefs : null;
+    // 大小上限：偏好只含名稱與條件，正常情況遠小於此
+    if (!value || JSON.stringify(value).length > 200000) throw makeError('偏好資料格式不正確。', 'invalid_params');
+    await orca.storage.set(PREFS_KEY, value);
+    return { ok: true };
+  });
+
+  // ---- Orca 專案自動關聯 ----
+  orca.panels.handle('orca.links.list', async (input = {}) => links.inventory({ force: Boolean(input.force) }));
+  orca.panels.handle('orca.links.current', async (input = {}) => links.current({ force: Boolean(input.force) }));
+  orca.panels.handle('orca.links.set', async (input = {}) => {
+    const res = await links.set(input);
+    try { orca.panels.post?.('orca.linksChanged', {}); } catch { /* 面板未開啟 */ }
+    return res;
+  });
+  if (typeof orca.events?.on === 'function' && links.supported()) {
+    orca.events.on('workspace.changed', ({ context } = {}) => {
+      if (!links.workspaceChanged(context)) return;
+      try { orca.panels.post?.('orca.workspaceChanged', { workspaceId: context?.workspaceId || '' }); } catch { /* 面板未開啟 */ }
+    });
+  }
 
   orca.panels.handle('tfs.createWorkItem', async (input = {}) => {
     const cfg = await loadConfig(orca);
