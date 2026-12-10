@@ -1,6 +1,8 @@
 (() => {
   'use strict';
 
+  const UI = window.TfsUi;
+
   // --- State ---
   const CLOSED_STATES = new Set([
     'Closed',
@@ -13,6 +15,7 @@
   ]);
 
   let projectFilter = '__ALL__';
+  let defaultProject = '';        // 設定頁的預設專案，用於「清除篩選」恢復預設查詢條件
   let scope = 'mine';
   let typeFilter = 'All';
   let selectedStates = new Set(); // 狀態複選；空集合 = 所有（未結案）狀態
@@ -27,76 +30,106 @@
   let items = [];
   let selectedItem = null;
   let searchTimer = null;
+  let listSeq = 0;              // 只採用最後一次查詢的結果
+  let listState = 'idle';       // idle | loading | ready | error
+  let listError = '';
+  let listScrollTop = 0;        // 離開清單時的捲動位置
+  let currentView = 'list';
+  let currentGroupKeys = [];
+
+  // 個人介面偏好：顯示模式、專案收合狀態、專案配色
+  let prefs = UI.normalizePrefs(null);
+  let prefsTimer = null;
+  const PREFS_LOCAL_KEY = 'tfs-work-items.ui-prefs';
+  const PREFS_SETTINGS_KEY = 'panelUiPrefs';
 
   // --- Elements ---
-  const statusDot = document.getElementById('status-dot');
-  const banner = document.getElementById('banner');
-  const filtersBar = document.getElementById('filters-bar');
+  const $ = (id) => document.getElementById(id);
+  const statusDot = $('status-dot');
+  const connStatus = $('conn-status');
+  const connText = $('conn-text');
+  const banner = $('banner');
+  const bannerText = $('banner-text');
+  const bannerClose = $('banner-close');
+  const filtersBar = $('filters-bar');
+  const listBar = $('list-bar');
+  const listCount = $('list-count');
+  const listScope = $('list-scope');
+  const content = $('content');
 
-  const viewList = document.getElementById('view-list');
-  const viewSettings = document.getElementById('view-settings');
-  const viewCreate = document.getElementById('view-create');
-  const viewDetail = document.getElementById('view-detail');
+  const viewList = $('view-list');
+  const viewSettings = $('view-settings');
+  const viewCreate = $('view-create');
+  const viewDetail = $('view-detail');
 
-  const btnNew = document.getElementById('btn-new');
-  const btnRefresh = document.getElementById('btn-refresh');
-  const btnSettings = document.getElementById('btn-settings');
+  const btnNew = $('btn-new');
+  const btnRefresh = $('btn-refresh');
+  const btnSettings = $('btn-settings');
+  const btnClearFilters = $('btn-clear-filters');
+  const btnExpandAll = $('btn-expand-all');
+  const btnCollapseAll = $('btn-collapse-all');
+  const viewModeSeg = $('view-mode');
 
   // Filters
-  const projectFilterInput = document.getElementById('project-filter');
-  const projectFilterClear = document.getElementById('project-filter-clear');
-  const projectFilterList = document.getElementById('project-filter-list');
+  const projectFilterInput = $('project-filter');
+  const projectFilterClear = $('project-filter-clear');
+  const projectFilterList = $('project-filter-list');
   let filterCombo = null;   // 首頁專案篩選（可搜尋）
   let settingsCombo = null; // 設定頁預設專案（可搜尋）
-  const searchInput = document.getElementById('search-input');
-  const stateBtn = document.getElementById('state-filter-btn');
-  const statePop = document.getElementById('state-filter-pop');
+  const searchInput = $('search-input');
+  const searchClear = $('search-clear');
+  const stateBtn = $('state-filter-btn');
+  const statePop = $('state-filter-pop');
+  const scopePills = $('scope-pills');
+  const typePills = $('type-pills');
 
   // Settings
-  const cfgUrl = document.getElementById('cfg-url');
-  const cfgPat = document.getElementById('cfg-pat');
-  const cfgPatStatus = document.getElementById('cfg-pat-status');
-  const cfgAuthMode = document.getElementById('cfg-auth-mode');
-  const cfgAuthHint = document.getElementById('cfg-auth-hint');
-  const cfgPatLabel = document.getElementById('cfg-pat-label');
-  const btnClearPat = document.getElementById('btn-clear-pat');
-  const cfgApiVersion = document.getElementById('cfg-api-version');
-  const cfgInsecureTls = document.getElementById('cfg-insecure-tls');
-  const cfgMaxItems = document.getElementById('cfg-max-items');
-  const cfgProject = document.getElementById('cfg-project');
-  const projectComboList = document.getElementById('project-combo-list');
-  const cfgProjectClear = document.getElementById('cfg-project-clear');
-  const cfgAgent = document.getElementById('cfg-agent');
-  const btnTestConn = document.getElementById('btn-test-conn');
-  const btnSaveSettings = document.getElementById('btn-save-settings');
-  const btnCloseSettings = document.getElementById('btn-close-settings');
+  const cfgUrl = $('cfg-url');
+  const cfgPat = $('cfg-pat');
+  const cfgPatStatus = $('cfg-pat-status');
+  const cfgAuthMode = $('cfg-auth-mode');
+  const cfgAuthHint = $('cfg-auth-hint');
+  const cfgPatLabel = $('cfg-pat-label');
+  const btnClearPat = $('btn-clear-pat');
+  const cfgApiVersion = $('cfg-api-version');
+  const cfgInsecureTls = $('cfg-insecure-tls');
+  const cfgMaxItems = $('cfg-max-items');
+  const cfgProject = $('cfg-project');
+  const projectComboList = $('project-combo-list');
+  const cfgProjectClear = $('cfg-project-clear');
+  const cfgAgent = $('cfg-agent');
+  const btnTestConn = $('btn-test-conn');
+  const btnSaveSettings = $('btn-save-settings');
+  const btnCloseSettings = $('btn-close-settings');
 
   // Create
-  const createProject = document.getElementById('create-project');
-  const createTitle = document.getElementById('create-title');
-  const createDesc = document.getElementById('create-desc');
-  const createDescLabel = document.getElementById('create-desc-label');
-  const createPriority = document.getElementById('create-priority');
-  const createAssignMe = document.getElementById('create-assign-me');
-  const createIteration = document.getElementById('create-iteration');
-  const btnSubmitCreate = document.getElementById('btn-submit-create');
-  const btnCancelCreate = document.getElementById('btn-cancel-create');
-  const btnCloseCreate = document.getElementById('btn-close-create');
+  const createProject = $('create-project');
+  const createTitle = $('create-title');
+  const createDesc = $('create-desc');
+  const createDescLabel = $('create-desc-label');
+  const createPriority = $('create-priority');
+  const createAssignMe = $('create-assign-me');
+  const createIteration = $('create-iteration');
+  const btnSubmitCreate = $('btn-submit-create');
+  const btnCancelCreate = $('btn-cancel-create');
+  const btnCloseCreate = $('btn-close-create');
 
   // Detail
-  const detailHeaderId = document.getElementById('detail-header-id');
-  const detailBadges = document.getElementById('detail-badges');
-  const detailTitle = document.getElementById('detail-title');
-  const detailInfo = document.getElementById('detail-info');
-  const detailDesc = document.getElementById('detail-desc');
-  const detailParents = document.getElementById('detail-parents');
-  const detailParentsWrap = document.getElementById('detail-parents-wrap');
-  const detailAgentTarget = document.getElementById('detail-agent-target');
-  const btnRefreshAgents = document.getElementById('btn-refresh-agents');
-  const btnLaunchAgent = document.getElementById('btn-launch-agent');
-  const launchAgentHint = document.getElementById('launch-agent-hint');
-  const btnDetailOpen = document.getElementById('btn-detail-open');
-  const btnCloseDetail = document.getElementById('btn-close-detail');
+  const detailBadges = $('detail-badges');
+  const detailTitle = $('detail-title');
+  const detailProject = $('detail-project');
+  const detailInfo = $('detail-info');
+  const detailDesc = $('detail-desc');
+  const detailDescTitle = $('detail-desc-title');
+  const detailParents = $('detail-parents');
+  const detailParentsWrap = $('detail-parents-wrap');
+  const detailAgentTarget = $('detail-agent-target');
+  const btnRefreshAgents = $('btn-refresh-agents');
+  const btnLaunchAgent = $('btn-launch-agent');
+  const launchAgentHint = $('launch-agent-hint');
+  const btnDetailOpen = $('btn-detail-open');
+  const btnDetailCopy = $('btn-detail-copy');
+  const btnCloseDetail = $('btn-close-detail');
 
   // --- Helpers ---
   function callWorker(method, input) {
@@ -106,9 +139,39 @@
     return window.orca.plugin.request(method, input);
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  function icon(name, cls = '') {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', `ic${cls ? ` ${cls}` : ''}`);
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', `#i-${name}`);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function makeButton(label, cls, iconName, onClick) {
+    const b = el('button', `btn ${cls || ''}`.trim());
+    b.type = 'button';
+    if (iconName) b.appendChild(icon(iconName));
+    if (label) b.appendChild(el('span', '', label));
+    if (onClick) b.addEventListener('click', onClick);
+    return b;
+  }
+
+  const BANNER_ICONS = { info: 'info', success: 'success', error: 'alert', warn: 'alert' };
   function showBanner(msg, kind = 'info') {
-    banner.textContent = msg;
+    bannerText.textContent = msg;
     banner.className = `banner ${kind}`;
+    banner.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    banner.querySelector('.banner-icon use').setAttribute('href', `#i-${BANNER_ICONS[kind] || 'info'}`);
     banner.classList.remove('hidden');
   }
 
@@ -116,8 +179,20 @@
     banner.classList.add('hidden');
   }
 
-  function setStatus(state) {
-    statusDot.className = `status-dot ${state}`;
+  const STATUS_TEXT = {
+    idle: '準備中',
+    loading: '載入中…',
+    connected: '已連線',
+    error: '連線失敗',
+    unconfigured: '尚未設定'
+  };
+  function setStatus(state, title) {
+    const dotClass = state === 'unconfigured' ? 'warn' : state;
+    statusDot.className = `status-dot ${dotClass}`;
+    connText.textContent = STATUS_TEXT[state] || '';
+    connStatus.classList.toggle('is-error', state === 'error');
+    connStatus.classList.toggle('is-warn', state === 'unconfigured');
+    connStatus.title = title || `Azure DevOps 連線狀態：${STATUS_TEXT[state] || ''}`;
   }
 
   function stripHtml(html) {
@@ -136,11 +211,26 @@
   }
 
   function showView(name) {
-    viewList.classList.toggle('hidden', name !== 'list');
-    filtersBar.classList.toggle('hidden', name !== 'list');
+    if (currentView === 'list' && name !== 'list') listScrollTop = content.scrollTop;
+    currentView = name;
+    const isList = name === 'list';
+    viewList.classList.toggle('hidden', !isList);
+    filtersBar.classList.toggle('hidden', !isList);
+    listBar.classList.toggle('hidden', !isList);
+    content.classList.toggle('is-list', isList);
     viewSettings.classList.toggle('hidden', name !== 'settings');
     viewCreate.classList.toggle('hidden', name !== 'create');
     viewDetail.classList.toggle('hidden', name !== 'detail');
+    if (!isList) content.scrollTop = 0;
+  }
+
+  // 回到清單：保留篩選條件、專案展開狀態與捲動位置
+  function returnToList() {
+    showView('list');
+    applyStateFilter();
+    const top = listScrollTop;
+    content.scrollTop = top;
+    requestAnimationFrame(() => { content.scrollTop = top; });
   }
 
   function applyTheme(colorScheme) {
@@ -149,15 +239,119 @@
     document.body.classList.toggle('dark', !isLight);
   }
 
+  // --- 介面偏好（只存在本機；Host 不支援時退回 localStorage，都失敗則本次有效）---
+  async function loadPrefs() {
+    let raw = null;
+    try {
+      const s = window.localStorage.getItem(PREFS_LOCAL_KEY);
+      if (s) raw = JSON.parse(s);
+    } catch { /* 無法使用 localStorage */ }
+    if (!raw) {
+      try {
+        const v = await window.orca?.settings?.get?.(PREFS_SETTINGS_KEY);
+        if (v && typeof v === 'object') raw = v;
+      } catch { /* Host 不允許未宣告的設定鍵 */ }
+    }
+    prefs = UI.normalizePrefs(raw);
+  }
+
+  function savePrefs() {
+    clearTimeout(prefsTimer);
+    prefsTimer = setTimeout(() => {
+      try { window.localStorage.setItem(PREFS_LOCAL_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+      try {
+        const p = window.orca?.settings?.set?.(PREFS_SETTINGS_KEY, prefs);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch { /* ignore */ }
+    }, 300);
+  }
+
+  // 依專案目錄順序分配顏色；已分配過的專案顏色不變
+  function ensureProjectColors(orderedNames) {
+    const next = UI.assignProjectColors(orderedNames, prefs.projectColors);
+    const changed = Object.keys(next).length !== Object.keys(prefs.projectColors).length;
+    prefs.projectColors = next;
+    if (changed) savePrefs();
+  }
+
+  function projectColorClass(name) {
+    const idx = prefs.projectColors[name || 'unknown'];
+    return Number.isInteger(idx) ? `pc-${idx}` : 'pc-0';
+  }
+
+  // 複製文字：Clipboard API → execCommand 備援
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* 改用備援 */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyWithFeedback(button, text, okTitle = '已複製') {
+    const ok = await copyText(text);
+    if (!ok) {
+      showBanner('無法存取剪貼簿，請手動選取文字複製。', 'error');
+      return;
+    }
+    const prevTitle = button.title;
+    button.classList.add(button.classList.contains('btn') ? 'is-done' : 'is-copied');
+    button.title = okTitle;
+    const label = button.querySelector('.btn-label');
+    const prevLabel = label ? label.textContent : null;
+    if (label) label.textContent = '已複製';
+    setTimeout(() => {
+      button.classList.remove('is-done', 'is-copied');
+      button.title = prevTitle;
+      if (label) label.textContent = prevLabel;
+    }, 1400);
+  }
+
+  function setSegValue(container, attr, value) {
+    container.querySelectorAll(`button[${attr}]`).forEach((b) => {
+      const on = b.getAttribute(attr) === value;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+  }
+
+  function typeInfo(type) {
+    if (type === 'Bug') return { icon: 'bug', cls: 'is-bug' };
+    if (type === 'Task') return { icon: 'task', cls: 'is-task' };
+    return { icon: 'item', cls: 'is-other' };
+  }
+
+  function makeStatePill(state) {
+    const s = el('span', `state tone-${UI.stateTone(state)}`, state || '—');
+    s.title = `狀態：${state || '未知'}`;
+    return s;
+  }
+
   function populateProjectsUI(list) {
     if (!Array.isArray(list) || list.length === 0) return;
     projects = list;
+    ensureProjectColors(projects.map((p) => p.name));
 
     // 1. 首頁專案篩選：目前選的專案若不在清單中就回到「所有專案」
     if (projectFilter !== '__ALL__' && !projects.some((p) => p.name === projectFilter)) {
       projectFilter = '__ALL__';
     }
     if (filterCombo) filterCombo.setValue(projectFilter === '__ALL__' ? '' : projectFilter);
+    updateFilterIndicators();
 
     // 2. Create form dropdown
     const prevCreate = createProject.value;
@@ -460,10 +654,12 @@
       cfgPatStatus.textContent = '尚未儲存 PAT';
       btnClearPat.classList.add('hidden');
     }
+    defaultProject = cfg.project || '';
     if (cfg.project) {
       projectFilter = cfg.project;
       if (filterCombo) filterCombo.setValue(cfg.project);
     }
+    updateFilterIndicators();
     return cfg;
   }
 
@@ -478,7 +674,7 @@
     for (const item of list) add(item.state);
     // If TFS didn't return /states catalog, ensure standard open states are present
     if (catalogOpenStates.length === 0) {
-      const hasZh = merged.some((s) => /[\u4e00-\u9fff]/.test(s));
+      const hasZh = merged.some((s) => /[一-鿿]/.test(s));
       const fallback = hasZh
         ? ['新增', '使用中', '已解決']
         : ['New', 'Active', 'Resolved'];
@@ -509,6 +705,7 @@
     stateBtn.textContent = label;
     stateBtn.title = sel.length ? `狀態：${sel.join('、')}（可複選）` : '依工作狀態篩選（可複選）';
     stateBtn.classList.toggle('has-selection', sel.length > 0);
+    updateFilterIndicators();
   }
 
   function renderStatePop() {
@@ -544,15 +741,71 @@
     stateRefreshTimer = setTimeout(() => refreshWorkItems(), 300);
   }
 
+  // 目前條件與預設查詢條件的差異（用於清除篩選與已選條件提示）
+  function currentFilterDiff() {
+    return UI.changedFilters(
+      { project: projectFilter, scope, type: typeFilter, states: [...selectedStates], search: searchText },
+      { project: defaultProject || '__ALL__', scope: 'mine', type: 'All', states: [], search: '' }
+    );
+  }
+
+  function updateFilterIndicators() {
+    projectFilterInput.classList.toggle('is-set', projectFilter !== '__ALL__');
+    scopePills.classList.toggle('is-set', scope !== 'mine');
+    typePills.classList.toggle('is-set', typeFilter !== 'All');
+    searchInput.classList.toggle('is-set', Boolean(searchText.trim()));
+    searchClear.classList.toggle('hidden', !searchInput.value);
+    const diff = currentFilterDiff();
+    btnClearFilters.classList.toggle('hidden', diff.length === 0);
+    btnClearFilters.title = diff.length
+      ? `清除 ${diff.length} 項篩選，恢復預設查詢條件${defaultProject ? '（預設專案）' : ''}`
+      : '清除搜尋與篩選';
+  }
+
+  // 清除篩選：恢復原本的預設查詢條件（預設專案、指派給我、全部類型、所有未結案狀態、無關鍵字）
+  function clearFilters() {
+    projectFilter = defaultProject || '__ALL__';
+    if (filterCombo) filterCombo.setValue(defaultProject || '');
+    scope = 'mine';
+    setSegValue(scopePills, 'data-scope', scope);
+    typeFilter = 'All';
+    setSegValue(typePills, 'data-type', typeFilter);
+    selectedStates.clear();
+    renderStatePop();
+    updateStateButton();
+    searchText = '';
+    searchInput.value = '';
+    clearTimeout(searchTimer);
+    clearTimeout(stateRefreshTimer);
+    updateFilterIndicators();
+    refreshWorkItems();
+  }
+
   // 清單已由伺服器依狀態篩選過，這裡只負責重新繪製
   function applyStateFilter() {
     items = allItems;
     renderList();
   }
 
+  function setRefreshing(on) {
+    btnRefresh.classList.toggle('is-loading', on);
+    btnRefresh.disabled = on;
+    btnRefresh.title = on ? '正在重新整理…' : '重新整理工項清單';
+  }
+
   async function refreshWorkItems({ preserveBanner = false, ensureItem = null } = {}) {
     if (!preserveBanner) hideBanner();
-    viewList.innerHTML = '<div class="empty-state">載入 Azure DevOps 工項中...</div>';
+    const seq = ++listSeq;
+    listState = 'loading';
+    setStatus('loading');
+    setRefreshing(true);
+    // 已有清單時保留畫面（淡化），避免整個清單閃爍；沒有資料時顯示載入狀態
+    if (viewList.querySelector('.wi, .group')) {
+      viewList.classList.add('is-refreshing');
+      viewList.setAttribute('aria-busy', 'true');
+    } else {
+      renderList();
+    }
     try {
       const res = await callWorker('tfs.listWorkItems', {
         project: projectFilter,
@@ -561,6 +814,7 @@
         states: [...selectedStates],
         search: searchText
       });
+      if (seq !== listSeq) return; // 已有較新的查詢
       listMeta = {
         total: Number.isFinite(res.total) ? res.total : (res.items || []).length,
         loaded: Number.isFinite(res.loaded) ? res.loaded : (res.items || []).length,
@@ -583,95 +837,242 @@
         }
       }
       allItems = list;
+      listState = 'ready';
       populateStateFilter(allItems);
       setStatus('connected');
       applyStateFilter();
     } catch (err) {
-      setStatus('error');
-      viewList.innerHTML = '';
-      showBanner(err.message || String(err), 'error');
+      if (seq !== listSeq) return;
+      listState = 'error';
+      listError = err.message || String(err);
+      allItems = [];
+      setStatus('error', `連線失敗：${listError}`);
+      applyStateFilter();
+    } finally {
+      if (seq === listSeq) {
+        setRefreshing(false);
+        viewList.classList.remove('is-refreshing');
+        viewList.removeAttribute('aria-busy');
+      }
     }
   }
 
-  function createWorkItemCard(item, showProjectBadge, isGrouped = false) {
+  function createWorkItemCard(item, { grouped = false, detailed = false } = {}) {
     const card = document.createElement('div');
-    const typeClass = item.type === 'Bug' ? 'is-bug' : 'is-task';
-    card.className = `wi-card ${typeClass}${isGrouped ? ' is-grouped' : ''}`;
+    const t = typeInfo(item.type);
+    card.className = `wi ${detailed ? 'detailed' : 'compact'} ${projectColorClass(item.projectName)}${grouped ? ' in-group' : ''}`;
+    if (selectedItem && selectedItem.id === item.id) card.classList.add('selected');
+    card.tabIndex = 0;
+    card.dataset.id = String(item.id);
 
-    const meta = document.createElement('div');
-    meta.className = 'wi-meta';
+    const typeIcon = el('span', `wi-type ${t.cls}`);
+    typeIcon.title = item.type || '工項';
+    typeIcon.setAttribute('role', 'img');
+    typeIcon.setAttribute('aria-label', item.type || '工項');
+    typeIcon.appendChild(icon(t.icon));
 
-    const idSpan = document.createElement('span');
-    idSpan.className = 'wi-id';
-    idSpan.textContent = `#${item.id}`;
+    const main = el('div', 'wi-main');
+    const titleLine = el('div', 'wi-titleline');
+    const idBtn = el('button', 'wi-id', `#${item.id}`);
+    idBtn.type = 'button';
+    idBtn.title = `複製工項編號 #${item.id}`;
+    idBtn.setAttribute('aria-label', `複製工項編號 ${item.id}`);
+    idBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyWithFeedback(idBtn, `#${item.id}`, `已複製 #${item.id}`);
+    });
+    idBtn.addEventListener('keydown', (e) => e.stopPropagation());
+    const title = el('span', 'wi-title', item.title || '（無標題）');
+    titleLine.append(idBtn, title);
+    if (!detailed) titleLine.title = item.title || '';
+    main.appendChild(titleLine);
 
-    const typeBadge = document.createElement('span');
-    typeBadge.className = `badge ${item.type === 'Bug' ? 'badge-bug' : 'badge-task'}`;
-    typeBadge.textContent = item.type;
-
-    meta.append(idSpan, typeBadge);
-
-    if (showProjectBadge && item.projectLabel) {
-      const projBadge = document.createElement('span');
-      projBadge.className = 'badge badge-project';
-      projBadge.textContent = item.projectLabel;
-      projBadge.title = item.projectName || item.projectLabel;
-      meta.appendChild(projBadge);
+    if (detailed) {
+      const meta = el('div', 'wi-meta');
+      const addMeta = (iconName, text, cls, tip) => {
+        const span = el('span', cls || '');
+        span.appendChild(icon(iconName));
+        span.appendChild(el('span', '', text));
+        if (tip) span.title = tip;
+        meta.appendChild(span);
+      };
+      addMeta(t.icon, item.type || '工項', `m-type ${t.cls}`, '工項類型');
+      if (item.assignedTo) addMeta('user', item.assignedTo, 'm-who', `指派給：${item.assignedTo}`);
+      else addMeta('user', '未指派', 'm-who m-unassigned', '尚未指派');
+      const iter = UI.shortIteration(item.iterationPath);
+      if (iter) addMeta('iteration', iter, 'm-iter', `Iteration：${item.iterationPath}`);
+      const rel = UI.relativeTime(item.changedDate);
+      if (rel) addMeta('clock', rel, 'm-time', `最後更新：${UI.formatDateTime(item.changedDate)}`);
+      main.appendChild(meta);
     }
 
-    const stateBadge = document.createElement('span');
-    stateBadge.className = 'badge badge-state';
-    stateBadge.textContent = item.state;
-    meta.appendChild(stateBadge);
+    const side = el('div', 'wi-side');
+    side.appendChild(makeStatePill(item.state));
 
-    const titleDiv = document.createElement('div');
-    titleDiv.className = 'wi-title';
-    titleDiv.textContent = item.title;
-
-    const subDiv = document.createElement('div');
-    subDiv.className = 'wi-sub';
-
-    const ownerSpan = document.createElement('span');
-    ownerSpan.textContent = item.assignedTo ? `👤 ${item.assignedTo}` : '未指派';
-
-    const iterSpan = document.createElement('span');
-    const shortIter = item.iterationPath ? item.iterationPath.split('\\').pop() : '';
-    iterSpan.textContent = shortIter;
-
-    subDiv.append(ownerSpan, iterSpan);
-
-    card.append(meta, titleDiv, subDiv);
+    card.append(typeIcon, main, side);
     card.addEventListener('click', () => openDetail(item));
+    card.addEventListener('keydown', (e) => {
+      if (e.target !== card) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openDetail(item);
+      }
+    });
     return card;
   }
 
-  // 清單上方的總數說明：沒有被截斷時就是目前顯示的筆數（含剛新增、尚未同步的項目）；
-  // 被截斷時顯示伺服器回報的真實總數，並提醒使用者縮小範圍。
-  function createListSummary() {
-    const div = document.createElement('div');
-    if (listMeta.truncated) {
-      const total = Math.max(listMeta.total, items.length);
-      div.className = 'list-summary truncated';
-      div.textContent =
-        `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合條件，` +
-        `僅載入最近更新的 ${items.length} 筆。請用專案、狀態或關鍵字縮小範圍，` +
-        `或到 ⚙️ 設定調高「清單最多載入的工項數」${listMeta.limit ? `（目前 ${listMeta.limit}）` : ''}。`;
-    } else {
-      div.className = 'list-summary';
-      div.textContent = `共 ${items.length} 筆`;
+  function renderEmpty({ iconName, title, text, actions = [], cls = '', spinner = false }) {
+    const box = el('div', `empty ${cls}`.trim());
+    if (spinner) box.appendChild(el('div', 'spinner'));
+    else if (iconName) box.appendChild(icon(iconName));
+    if (title) box.appendChild(el('div', 'empty-title', title));
+    if (text) box.appendChild(el('div', 'empty-text', text));
+    if (actions.length) {
+      const row = el('div', 'empty-actions');
+      actions.forEach((a) => row.appendChild(a));
+      box.appendChild(row);
     }
-    return div;
+    return box;
+  }
+
+  // 結果列：沒有被截斷時就是目前顯示的筆數（含剛新增、尚未同步的項目）；
+  // 被截斷時顯示伺服器回報的真實總數，並明確標示只載入了部分。
+  function updateListBar() {
+    const diff = currentFilterDiff();
+    if (listState === 'loading' && !viewList.querySelector('.wi, .group')) {
+      listCount.textContent = '載入中…';
+      listScope.textContent = '';
+    } else if (listState === 'error') {
+      listCount.textContent = '無法載入';
+      listScope.textContent = '';
+    } else if (listState === 'idle') {
+      listCount.textContent = '—';
+      listScope.textContent = '';
+    } else if (listMeta.truncated) {
+      const total = Math.max(listMeta.total, items.length);
+      listCount.textContent = `已載入 ${items.length} 筆`;
+      listScope.textContent = `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合`;
+    } else {
+      listCount.textContent = `共 ${items.length} 筆`;
+      listScope.textContent = diff.length ? `已套用 ${diff.length} 項篩選` : '';
+    }
+    const grouped = currentGroupKeys.length > 0;
+    btnExpandAll.classList.toggle('hidden', !grouped);
+    btnCollapseAll.classList.toggle('hidden', !grouped);
+    if (grouped) {
+      const collapsed = new Set(prefs.collapsed);
+      btnExpandAll.disabled = !currentGroupKeys.some((k) => collapsed.has(k));
+      btnCollapseAll.disabled = currentGroupKeys.every((k) => collapsed.has(k));
+    }
+    setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
+  }
+
+  function createTruncationNote() {
+    const total = Math.max(listMeta.total, items.length);
+    const note = el('div', 'list-note');
+    note.setAttribute('role', 'note');
+    note.appendChild(icon('alert'));
+    note.appendChild(el('span', '',
+      `共 ${total}${listMeta.queryLimitReached ? '+' : ''} 筆符合條件，僅載入最近更新的 ${items.length} 筆；專案旁的數字是已載入筆數。` +
+      `請用專案、狀態或關鍵字縮小範圍，或到「設定」調高「清單最多載入的工項數」${listMeta.limit ? `（目前 ${listMeta.limit}）` : ''}。`));
+    return note;
+  }
+
+  function toggleGroup(key, open) {
+    const collapsed = new Set(prefs.collapsed);
+    const isCollapsed = collapsed.has(key);
+    const shouldCollapse = open === undefined ? !isCollapsed : !open;
+    if (shouldCollapse === isCollapsed) return;
+    if (shouldCollapse) collapsed.add(key);
+    else collapsed.delete(key);
+    prefs.collapsed = [...collapsed];
+    savePrefs();
+    const top = content.scrollTop;
+    renderList();
+    content.scrollTop = top;
+    const header = viewList.querySelector(`.group[data-key="${CSS.escape(key)}"]`);
+    if (header) {
+      header.focus({ preventScroll: true });
+      // 收合時若標題已捲出畫面，捲回標題位置
+      const cTop = content.getBoundingClientRect().top;
+      if (header.getBoundingClientRect().top < cTop) header.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  function setAllGroups(open) {
+    const collapsed = new Set(prefs.collapsed);
+    for (const k of currentGroupKeys) {
+      if (open) collapsed.delete(k);
+      else collapsed.add(k);
+    }
+    prefs.collapsed = [...collapsed];
+    savePrefs();
+    renderList();
+    if (!open) content.scrollTop = 0;
+  }
+
+  function createGroupHeader(group, key, isCollapsed) {
+    const header = el('button', `group ${projectColorClass(group.name || key)}${isCollapsed ? ' is-collapsed' : ''}`);
+    header.type = 'button';
+    header.dataset.key = key;
+    header.setAttribute('aria-expanded', String(!isCollapsed));
+    const loadedNote = listMeta.truncated ? `（已載入 ${group.items.length} 筆，清單已截斷，實際可能更多）` : `（${group.items.length} 筆）`;
+    header.title = `${isCollapsed ? '展開' : '收合'}專案：${group.label}${group.name && group.name !== group.label ? `（${group.name}）` : ''}${loadedNote}`;
+    header.appendChild(icon('chevron-right', 'chev'));
+    const text = el('span', 'g-text');
+    text.appendChild(el('span', 'g-label', group.label));
+    if (group.name && group.name !== group.label) text.appendChild(el('span', 'g-code', group.name));
+    header.appendChild(text);
+    const count = el('span', 'g-count', `${group.items.length}${listMeta.truncated ? '+' : ''}`);
+    count.setAttribute('aria-label', listMeta.truncated ? `已載入 ${group.items.length} 筆` : `${group.items.length} 筆`);
+    header.appendChild(count);
+    header.addEventListener('click', () => toggleGroup(key));
+    return header;
   }
 
   function renderList() {
     viewList.innerHTML = '';
-    if (items.length === 0) {
-      viewList.innerHTML = '<div class="empty-state">找不到符合條件的 Task / Bug 工項。</div>';
+    currentGroupKeys = [];
+
+    if (listState === 'loading' && items.length === 0) {
+      viewList.appendChild(renderEmpty({ spinner: true, title: '正在載入工項…', text: '向 Azure DevOps 查詢符合條件的 Task / Bug。' }));
+      updateListBar();
       return;
     }
-    viewList.appendChild(createListSummary());
+    if (listState === 'error') {
+      viewList.appendChild(renderEmpty({
+        iconName: 'alert',
+        cls: 'is-error',
+        title: '無法連線到 Azure DevOps',
+        text: listError,
+        actions: [
+          makeButton('重試', 'btn-sm btn-primary', 'refresh', () => refreshWorkItems()),
+          makeButton('檢查設定', 'btn-sm', 'settings', () => btnSettings.click())
+        ]
+      }));
+      updateListBar();
+      return;
+    }
+    if (listState === 'idle') {
+      updateListBar();
+      return;
+    }
+    if (items.length === 0) {
+      const hasFilters = currentFilterDiff().length > 0 || selectedStates.size > 0 || searchText.trim();
+      viewList.appendChild(renderEmpty({
+        iconName: 'inbox',
+        title: '沒有符合條件的工項',
+        text: hasFilters ? '試著調整搜尋或篩選條件。' : '目前沒有未結案的 Task / Bug。',
+        actions: currentFilterDiff().length ? [makeButton('清除篩選', 'btn-sm', 'close', clearFilters)] : []
+      }));
+      updateListBar();
+      return;
+    }
 
-    // Group by project description when showing all projects
+    if (listMeta.truncated) viewList.appendChild(createTruncationNote());
+    const detailed = prefs.viewMode === 'detailed';
+
+    // 顯示所有專案時依專案分組
     if (projectFilter === '__ALL__') {
       const groups = new Map();
       for (const item of items) {
@@ -686,35 +1087,31 @@
         groups.get(key).items.push(item);
       }
 
-      const sortedGroups = Array.from(groups.values()).sort((a, b) =>
-        a.label.localeCompare(b.label, 'zh-Hant')
+      const sorted = Array.from(groups.entries()).sort((a, b) =>
+        a[1].label.localeCompare(b[1].label, 'zh-Hant')
       );
-
-      for (const group of sortedGroups) {
-        const header = document.createElement('div');
-        header.className = 'project-group-header';
-        header.title = group.name;
-
-        const titleSpan = document.createElement('span');
-        titleSpan.textContent = `📁 ${group.label}`;
-
-        const countSpan = document.createElement('span');
-        countSpan.className = 'project-group-count';
-        // 被截斷時，各專案的數字只是「已載入的」，加上 + 表示實際可能更多
-        countSpan.textContent = `${group.items.length}${listMeta.truncated ? '+' : ''}`;
-
-        header.append(titleSpan, countSpan);
-        viewList.appendChild(header);
-
+      // 不在專案目錄中的群組（例如未分類）也給顏色
+      ensureProjectColors([...projects.map((p) => p.name), ...sorted.map(([k]) => k)]);
+      const collapsed = new Set(prefs.collapsed);
+      const frag = document.createDocumentFragment();
+      for (const [key, group] of sorted) {
+        currentGroupKeys.push(key);
+        const isCollapsed = collapsed.has(key);
+        frag.appendChild(createGroupHeader(group, key, isCollapsed));
+        if (isCollapsed) continue;
         for (const item of group.items) {
-          viewList.appendChild(createWorkItemCard(item, false, true));
+          frag.appendChild(createWorkItemCard(item, { grouped: true, detailed }));
         }
       }
+      viewList.appendChild(frag);
     } else {
+      const frag = document.createDocumentFragment();
       for (const item of items) {
-        viewList.appendChild(createWorkItemCard(item, false));
+        frag.appendChild(createWorkItemCard(item, { grouped: true, detailed }));
       }
+      viewList.appendChild(frag);
     }
+    updateListBar();
   }
 
   function openExternalUrl(url) {
@@ -724,13 +1121,6 @@
     } else {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
-  }
-
-  function makeBadge(text, cls) {
-    const el = document.createElement('span');
-    el.className = `badge ${cls}`;
-    el.textContent = text;
-    return el;
   }
 
   // 上層路徑：由最上層（需求）往下排，最後一列是目前這筆工項
@@ -744,41 +1134,28 @@
       const list = (res?.ancestors || []).slice().reverse();
       if (list.length === 0) return;
 
+      const addGlyph = (row) => row.appendChild(el('span', 'parent-glyph'));
       list.forEach((p, idx) => {
-        const row = document.createElement('div');
-        row.className = 'parent-row';
+        const row = el('div', 'parent-row');
         row.style.paddingLeft = `${idx * 14}px`;
-        if (idx > 0) {
-          const glyph = document.createElement('span');
-          glyph.className = 'parent-glyph';
-          glyph.textContent = '└';
-          row.appendChild(glyph);
-        }
-        row.appendChild(makeBadge(p.type || '工項', p.isRequirement ? 'badge-req' : 'badge-level'));
+        if (idx > 0) addGlyph(row);
+        row.appendChild(el('span', `lvl-badge${p.isRequirement ? ' is-req' : ''}`, p.type || '工項'));
 
-        const link = document.createElement('button');
+        const link = el('button', 'parent-link', `#${p.id} ${p.title}`);
         link.type = 'button';
-        link.className = 'parent-link';
-        link.textContent = `#${p.id} ${p.title}${p.state ? `（${p.state}）` : ''}`;
-        link.title = '在瀏覽器中開啟';
+        link.title = `在瀏覽器開啟 #${p.id}`;
         link.addEventListener('click', () => openExternalUrl(p.webUrl));
         row.appendChild(link);
+        if (p.state) row.appendChild(el('span', 'parent-state', p.state));
         detailParents.appendChild(row);
       });
 
       // 目前工項
-      const cur = document.createElement('div');
-      cur.className = 'parent-row is-current';
+      const cur = el('div', 'parent-row is-current');
       cur.style.paddingLeft = `${list.length * 14}px`;
-      const glyph = document.createElement('span');
-      glyph.className = 'parent-glyph';
-      glyph.textContent = '└';
-      cur.appendChild(glyph);
-      cur.appendChild(makeBadge('目前', 'badge-current'));
-      const text = document.createElement('span');
-      text.className = 'parent-text';
-      text.textContent = `#${item.id} ${item.title}`;
-      cur.appendChild(text);
+      addGlyph(cur);
+      cur.appendChild(el('span', 'lvl-badge is-current', '目前'));
+      cur.appendChild(el('span', 'parent-text', `#${item.id} ${item.title}`));
       detailParents.appendChild(cur);
 
       detailParentsWrap.classList.remove('hidden');
@@ -789,7 +1166,7 @@
 
   // 偵測目前視窗的 Agent：有就預設送給它，沒有就開新的 CLI
   async function loadCurrentAgentsForDetail() {
-    const newLabel = `➕ 開新的 ${cfgAgent.value || 'claude'} CLI`;
+    const newLabel = `開新的 ${cfgAgent.value || 'claude'} CLI`;
     const setNewOnly = () => {
       detailAgentTarget.innerHTML = '';
       const opt = document.createElement('option');
@@ -799,6 +1176,7 @@
       detailAgentTarget.value = '__NEW__';
     };
     setNewOnly();
+    btnRefreshAgents.classList.add('is-loading');
     try {
       const res = await callWorker('tfs.listCurrentAgents');
       const agents = res?.agents || [];
@@ -810,7 +1188,7 @@
         opt.value = a.terminalId;
         const name = a.title || a.agent || 'Agent';
         const st = stateLabelMap[a.state] || a.state || '';
-        opt.textContent = `⚡ 目前視窗：${name}${st ? ` (${st})` : ''}`;
+        opt.textContent = `目前視窗：${name}${st ? `（${st}）` : ''}`;
         detailAgentTarget.appendChild(opt);
       }
       const newOpt = document.createElement('option');
@@ -821,44 +1199,73 @@
       detailAgentTarget.value = preferred.terminalId;
     } catch {
       setNewOnly();
+    } finally {
+      btnRefreshAgents.classList.remove('is-loading');
     }
   }
 
-  function addInfoRow(label, value) {
+  function addInfoItem(label, iconName, value, { tip, wide = false } = {}) {
     if (!value) return;
-    const dt = document.createElement('dt');
-    dt.textContent = label;
-    const dd = document.createElement('dd');
-    dd.textContent = value;
-    detailInfo.appendChild(dt);
-    detailInfo.appendChild(dd);
+    const wrap = el('div', `info-item${wide ? ' is-wide' : ''}`);
+    const dt = el('dt');
+    dt.appendChild(icon(iconName));
+    dt.appendChild(document.createTextNode(label));
+    const dd = el('dd', '', value);
+    if (tip) dd.title = tip;
+    wrap.append(dt, dd);
+    detailInfo.appendChild(wrap);
   }
 
   function openDetail(item) {
     selectedItem = item;
     hideBanner();
-    detailHeaderId.textContent = `#${item.id}`;
+    const t = typeInfo(item.type);
 
+    // 標題區：類型、編號、狀態
     detailBadges.innerHTML = '';
-    detailBadges.appendChild(makeBadge(item.type, item.type === 'Bug' ? 'badge-bug' : 'badge-task'));
-    if (item.projectLabel) {
-      const projBadge = makeBadge(item.projectLabel, 'badge-project');
-      projBadge.title = item.projectName || item.projectLabel;
-      detailBadges.appendChild(projBadge);
-    }
-    detailBadges.appendChild(makeBadge(item.state, 'badge-state'));
+    const typeBadge = el('span', `type-badge ${t.cls}`);
+    typeBadge.appendChild(icon(t.icon));
+    typeBadge.appendChild(document.createTextNode(item.type || '工項'));
+    const idBtn = el('button', 'detail-id', `#${item.id}`);
+    idBtn.id = 'detail-header-id';
+    idBtn.type = 'button';
+    idBtn.title = `複製工項編號 #${item.id}`;
+    idBtn.addEventListener('click', () => copyWithFeedback(idBtn, `#${item.id}`, `已複製 #${item.id}`));
+    detailBadges.append(typeBadge, idBtn, makeStatePill(item.state));
 
     detailTitle.textContent = item.title;
 
+    detailProject.innerHTML = '';
+    detailProject.className = `detail-project ${projectColorClass(item.projectName)}`;
+    if (item.projectLabel || item.projectName) {
+      detailProject.appendChild(el('span', 'pdot'));
+      detailProject.appendChild(el('span', 'plabel', item.projectLabel || item.projectName));
+      if (item.projectName && item.projectName !== item.projectLabel) {
+        detailProject.appendChild(el('span', 'pcode', item.projectName));
+      }
+      detailProject.title = `專案：${item.projectLabel || ''}${item.projectName ? `（${item.projectName}）` : ''}`;
+    }
+
+    // 基本資訊
     detailInfo.innerHTML = '';
-    addInfoRow('指派給', item.assignedTo || '未指派');
-    addInfoRow('優先權', item.priority ? `P${item.priority}` : '');
-    addInfoRow('Iteration', item.iterationPath);
-    addInfoRow('Area', item.areaPath);
+    addInfoItem('指派給', 'user', item.assignedTo || '未指派');
+    addInfoItem('優先權', 'alert', item.priority ? `P${item.priority}` : '');
+    if (item.changedDate) {
+      addInfoItem('最後更新', 'clock', UI.relativeTime(item.changedDate), { tip: UI.formatDateTime(item.changedDate) });
+    }
+    if (item.createdDate) {
+      addInfoItem('建立時間', 'clock', UI.formatDateTime(item.createdDate));
+    }
+    addInfoItem('Iteration', 'iteration', item.iterationPath, { wide: true });
+    addInfoItem('Area', 'folder', item.areaPath, { wide: true });
 
-    const bodyText = stripHtml(item.type === 'Bug' ? (item.reproSteps || item.description) : (item.description || item.reproSteps));
+    const isBug = item.type === 'Bug';
+    const bodyText = stripHtml(isBug ? (item.reproSteps || item.description) : (item.description || item.reproSteps));
+    detailDescTitle.lastChild.textContent = isBug ? '重現步驟 / 說明' : '說明';
     detailDesc.textContent = bodyText || '（無詳細說明）';
+    detailDesc.classList.toggle('is-empty', !bodyText);
 
+    btnDetailOpen.disabled = !(item.webUrl && /^https?:\/\//i.test(item.webUrl));
     launchAgentHint.textContent = '內容只會放進輸入框，不會自動送出，由你確認後按 Enter';
     loadAncestorsForItem(item);
     loadCurrentAgentsForDetail();
@@ -871,40 +1278,50 @@
       input: cfgProject,
       clearBtn: cfgProjectClear,
       listEl: projectComboList,
-      allLabel: '📁 全部專案（留空）'
+      allLabel: '全部專案（留空）'
     });
     filterCombo = createProjectCombo({
       input: projectFilterInput,
       clearBtn: projectFilterClear,
       listEl: projectFilterList,
-      allLabel: '📁 所有專案（依專案分類顯示）',
+      allLabel: '所有專案（依專案分組顯示）',
       onSelect: (name) => {
         projectFilter = name || '__ALL__';
+        updateFilterIndicators();
         refreshWorkItems();
       }
     });
+
+    bannerClose.addEventListener('click', hideBanner);
+
     btnRefresh.addEventListener('click', () => {
-      showView('list');
+      if (currentView !== 'list') returnToList();
       refreshWorkItems();
     });
 
     btnSettings.addEventListener('click', async () => {
       hideBanner();
-      await loadConfigIntoForm();
+      try {
+        await loadConfigIntoForm();
+      } catch (err) {
+        showBanner(err.message || String(err), 'error');
+      }
       showView('settings');
     });
 
     btnCloseSettings.addEventListener('click', () => {
       hideBanner();
-      showView('list');
+      returnToList();
     });
 
     cfgAuthMode.addEventListener('change', updateAuthModeUI);
 
+    const testLabel = btnTestConn.querySelector('.btn-label');
     btnTestConn.addEventListener('click', async () => {
       hideBanner();
       btnTestConn.disabled = true;
-      btnTestConn.textContent = '連線測試中...';
+      btnTestConn.classList.add('is-loading');
+      testLabel.textContent = '連線測試中…';
       try {
         const res = await callWorker('tfs.testConnection', {
           tfsUrl: cfgUrl.value,
@@ -922,25 +1339,31 @@
             ? '（使用 Windows 整合驗證）'
             : '（Windows 驗證未通過，已改用 PAT）';
         }
-        showBanner(`連線成功！共載入 ${count} 個專案${authNote}（若預設專案留空將顯示所有專案）。`, 'success');
+        showBanner(`連線成功，已載入 ${count} 個專案${authNote}。預設專案留空會顯示所有專案。`, 'success');
       } catch (err) {
-        setStatus('error');
+        setStatus('error', `連線失敗：${err.message || err}`);
         showBanner(err.message || String(err), 'error');
       } finally {
         btnTestConn.disabled = false;
-        btnTestConn.textContent = '🔌 測試連線並載入專案';
+        btnTestConn.classList.remove('is-loading');
+        testLabel.textContent = '測試連線並載入專案';
       }
     });
 
     btnClearPat.addEventListener('click', async () => {
-      await callWorker('tfs.clearPat');
-      cfgPatStatus.textContent = '已清除 PAT';
-      btnClearPat.classList.add('hidden');
+      try {
+        await callWorker('tfs.clearPat');
+        cfgPatStatus.textContent = '已清除 PAT';
+        btnClearPat.classList.add('hidden');
+      } catch (err) {
+        showBanner(err.message || String(err), 'error');
+      }
     });
 
     btnSaveSettings.addEventListener('click', async () => {
       hideBanner();
       btnSaveSettings.disabled = true;
+      btnSaveSettings.textContent = '儲存中…';
       try {
         const projectToSave = settingsCombo.commit();
         await callWorker('tfs.saveConfig', {
@@ -954,30 +1377,36 @@
           authMode: cfgAuthMode.value,
           ...(cfgPat.value.trim() ? { pat: cfgPat.value.trim() } : {})
         });
+        defaultProject = projectToSave || '';
         projectFilter = projectToSave || '__ALL__';
+        if (filterCombo) filterCombo.setValue(projectToSave || '');
+        updateFilterIndicators();
         showView('list');
         await refreshWorkItems();
       } catch (err) {
         showBanner(err.message || String(err), 'error');
       } finally {
         btnSaveSettings.disabled = false;
+        btnSaveSettings.textContent = '儲存設定';
       }
     });
 
     // Filters（專案篩選由 filterCombo 處理）
-    document.getElementById('scope-pills').addEventListener('click', (e) => {
+    scopePills.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-scope]');
-      if (!btn) return;
+      if (!btn || btn.dataset.scope === scope) return;
       scope = btn.dataset.scope;
-      document.querySelectorAll('#scope-pills button').forEach((b) => b.classList.toggle('active', b === btn));
+      setSegValue(scopePills, 'data-scope', scope);
+      updateFilterIndicators();
       refreshWorkItems();
     });
 
-    document.getElementById('type-pills').addEventListener('click', (e) => {
+    typePills.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-type]');
-      if (!btn) return;
+      if (!btn || btn.dataset.type === typeFilter) return;
       typeFilter = btn.dataset.type;
-      document.querySelectorAll('#type-pills button').forEach((b) => b.classList.toggle('active', b === btn));
+      setSegValue(typePills, 'data-type', typeFilter);
+      updateFilterIndicators();
       refreshWorkItems();
     });
 
@@ -1009,20 +1438,52 @@
 
     searchInput.addEventListener('input', () => {
       searchText = searchInput.value;
+      updateFilterIndicators();
       clearTimeout(searchTimer);
       searchTimer = setTimeout(refreshWorkItems, 350);
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        clearTimeout(searchTimer);
+        refreshWorkItems();
+      } else if (e.key === 'Escape' && searchInput.value) {
+        e.preventDefault();
+        searchClear.click();
+      }
+    });
+    searchClear.addEventListener('click', () => {
+      searchInput.value = '';
+      searchText = '';
+      clearTimeout(searchTimer);
+      updateFilterIndicators();
+      searchInput.focus();
+      refreshWorkItems();
+    });
+
+    btnClearFilters.addEventListener('click', clearFilters);
+    btnExpandAll.addEventListener('click', () => setAllGroups(true));
+    btnCollapseAll.addEventListener('click', () => setAllGroups(false));
+    viewModeSeg.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-view]');
+      if (!btn || btn.dataset.view === prefs.viewMode) return;
+      prefs.viewMode = btn.dataset.view;
+      savePrefs();
+      renderList();
     });
 
     // Create View
     btnNew.addEventListener('click', async () => {
       hideBanner();
       if (projects.length === 0) {
+        btnNew.disabled = true;
         try {
           const res = await callWorker('tfs.listProjects', {});
           populateProjectsUI(res.projects || []);
         } catch (err) {
           showBanner(err.message || String(err), 'error');
           return;
+        } finally {
+          btnNew.disabled = false;
         }
       }
       if (projectFilter !== '__ALL__' && Array.from(createProject.options).some((o) => o.value === projectFilter)) {
@@ -1036,16 +1497,16 @@
 
     const closeCreate = () => {
       hideBanner();
-      showView('list');
+      returnToList();
     };
     btnCloseCreate.addEventListener('click', closeCreate);
     btnCancelCreate.addEventListener('click', closeCreate);
 
-    document.getElementById('create-type-pills').addEventListener('click', (e) => {
+    $('create-type-pills').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-type]');
       if (!btn) return;
       createType = btn.dataset.type;
-      document.querySelectorAll('#create-type-pills button').forEach((b) => b.classList.toggle('active', b === btn));
+      setSegValue($('create-type-pills'), 'data-type', createType);
       createDescLabel.textContent = createType === 'Bug' ? '重現步驟 / 說明 (Repro Steps)' : '說明 (Description)';
     });
 
@@ -1053,16 +1514,17 @@
       hideBanner();
       const targetProj = createProject.value;
       if (!targetProj) {
-        showBanner('請選擇所屬專案！', 'error');
+        showBanner('請選擇所屬專案。', 'error');
         return;
       }
       const title = createTitle.value.trim();
       if (!title) {
-        showBanner('請輸入工項標題！', 'error');
+        showBanner('請輸入工項標題。', 'error');
+        createTitle.focus();
         return;
       }
       btnSubmitCreate.disabled = true;
-      btnSubmitCreate.textContent = '建立中...';
+      btnSubmitCreate.textContent = '建立中…';
       try {
         const res = await callWorker('tfs.createWorkItem', {
           project: targetProj,
@@ -1081,15 +1543,11 @@
         }
         if (typeFilter !== 'All' && typeFilter !== created.type) {
           typeFilter = 'All';
-          document.querySelectorAll('#type-pills button').forEach((b) =>
-            b.classList.toggle('active', b.dataset.type === 'All')
-          );
+          setSegValue(typePills, 'data-type', 'All');
         }
         if (scope === 'mine' && !createAssignMe.checked) {
           scope = 'all';
-          document.querySelectorAll('#scope-pills button').forEach((b) =>
-            b.classList.toggle('active', b.dataset.scope === 'all')
-          );
+          setSegValue(scopePills, 'data-scope', 'all');
         }
         // 新建工項的狀態不在目前勾選的狀態內時，清除狀態篩選，才看得到剛建立的項目
         if (selectedStates.size > 0 && !selectedStates.has(created.state)) {
@@ -1097,13 +1555,17 @@
           updateStateButton();
           renderStatePop();
         }
+        updateFilterIndicators();
 
         // Optimistically prepend immediately, then sync with server while keeping banner
         allItems = [created, ...allItems.filter((i) => i.id !== created.id)];
+        listState = 'ready';
+        selectedItem = created;
         populateStateFilter(allItems);
         showView('list');
         applyStateFilter();
-        showBanner(`成功建立 ${created.type} #${created.id} (${created.projectLabel})：${created.title}`, 'success');
+        content.scrollTop = 0;
+        showBanner(`已建立 ${created.type} #${created.id}（${created.projectLabel}）：${created.title}`, 'success');
         await refreshWorkItems({ preserveBanner: true, ensureItem: created });
       } catch (err) {
         showBanner(err.message || String(err), 'error');
@@ -1116,25 +1578,27 @@
     // Detail View
     btnCloseDetail.addEventListener('click', () => {
       hideBanner();
-      showView('list');
-      applyStateFilter();
+      returnToList();
     });
 
     btnDetailOpen.addEventListener('click', () => {
       if (!selectedItem?.webUrl || !/^https?:\/\//i.test(selectedItem.webUrl)) return;
-      if (window.orca?.shell?.openExternal) {
-        window.orca.shell.openExternal(selectedItem.webUrl);
-      } else {
-        window.open(selectedItem.webUrl, '_blank', 'noopener,noreferrer');
-      }
+      openExternalUrl(selectedItem.webUrl);
+    });
+
+    btnDetailCopy.addEventListener('click', () => {
+      if (!selectedItem) return;
+      copyWithFeedback(btnDetailCopy, `#${selectedItem.id} ${selectedItem.title}`, '已複製編號與標題');
     });
 
     btnRefreshAgents.addEventListener('click', loadCurrentAgentsForDetail);
 
+    const launchLabel = btnLaunchAgent.querySelector('span');
     btnLaunchAgent.addEventListener('click', async () => {
       if (!selectedItem) return;
       hideBanner();
       btnLaunchAgent.disabled = true;
+      launchLabel.textContent = '傳送中…';
       try {
         const targetVal = detailAgentTarget.value;
         const payload = { ...selectedItem };
@@ -1152,6 +1616,7 @@
         showBanner(err.message || String(err), 'error');
       } finally {
         btnLaunchAgent.disabled = false;
+        launchLabel.textContent = '傳送到聊天視窗';
         // 傳送後 Agent 清單可能改變（新開或已關閉），重新載入避免下次選到不存在的 Agent
         loadCurrentAgentsForDetail();
       }
@@ -1168,18 +1633,23 @@
     }
 
     setupEvents();
+    await loadPrefs();
+    setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
+    showView('list');
+    updateListBar();
 
     try {
       const cfg = await loadConfigIntoForm();
       const needsPat = cfg.authMode !== 'windows' && !cfg.hasPat;
       if (!cfg.tfsUrl || needsPat) {
+        setStatus('unconfigured', '尚未設定 Azure DevOps 連線');
         showView('settings');
-        showBanner('請先設定地端 TFS Collection 網址與認證方式（PAT 或 Windows 整合驗證；專案名稱可留空以檢視所有專案）。', 'info');
+        showBanner('尚未設定連線。請填入 TFS Collection 網址並選擇認證方式（PAT 或 Windows 整合驗證）；預設專案可留空以檢視所有專案。', 'info');
       } else {
-        showView('list');
         await refreshWorkItems();
       }
     } catch (err) {
+      setStatus('error', `連線失敗：${err.message || err}`);
       showView('settings');
       showBanner(err.message || String(err), 'error');
     }
