@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import activate from '../worker/index.mjs';

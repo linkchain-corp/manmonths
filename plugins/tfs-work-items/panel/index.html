@@ -60,6 +60,7 @@
       <symbol id="i-story" viewBox="0 0 16 16"><path d="M3 3h4.2A1.8 1.8 0 0 1 9 4.8v8.4a1.4 1.4 0 0 0-1.4-1.4H3zM13 3H10.8A1.8 1.8 0 0 0 9 4.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M13 3v8.8h-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
       <symbol id="i-issue" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8v3.8M8 10.9v.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
       <symbol id="i-testcase" viewBox="0 0 16 16"><path d="M6 2.5h4M6.8 2.5v3.8L3.3 12.2a.9.9 0 0 0 .8 1.3h7.8a.9.9 0 0 0 .8-1.3L9.2 6.3V2.5M4.8 9.6h6.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-grip" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="6" cy="4" r="1.1"/><circle cx="10" cy="4" r="1.1"/><circle cx="6" cy="8" r="1.1"/><circle cx="10" cy="8" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="10" cy="12" r="1.1"/></g></symbol>
       <symbol id="i-history" viewBox="0 0 16 16"><path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7M2.6 2.6v2.6h2.6M8 5v3.2l2 1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     </defs>
   </svg>
@@ -148,6 +149,7 @@
       <div class="listbar-count">
         <strong id="list-count">—</strong>
         <span id="list-scope" class="muted"></span>
+        <span id="sync-status" class="sync-status hidden" role="status" aria-live="polite"></span>
       </div>
       <div class="listbar-tools">
         <div class="sort-group" role="group" aria-label="排序">
@@ -303,12 +305,70 @@
           <div class="field">
             <label for="cfg-max-items">清單最多載入的工項數</label>
             <input id="cfg-max-items" class="control" type="number" min="50" max="5000" step="50" placeholder="1000">
-            <div class="hint">符合條件的工項超過這個數量時，只載入最近更新的這些筆（清單上方仍會顯示真實總數）。調高會讓載入變慢。範圍 50–5000，預設 1000。</div>
+            <div class="hint">清單最多可載入的工項數（含「載入更多」）。由 TFS 對全部符合的工項篩選與排序後，依目前的排序方式取前面這些筆；清單上方會分別顯示總數、已載入與尚未載入的筆數。範圍 50–5000，預設 1000。</div>
           </div>
           <div class="field">
             <label for="cfg-agent">一鍵派工預設 Agent</label>
             <input id="cfg-agent" class="control" type="text" spellcheck="false" placeholder="claude">
           </div>
+        </div>
+
+        <div id="order-section" class="form-section">
+          <h3 class="form-section-title">專案顯示順序</h3>
+          <div class="hint">清單依專案分組時的專案順序，與工項排序分開保存。可拖曳左側把手或用 ↑↓ 調整，也可在清單中拖曳專案標題的把手（或選取標題後按 Alt+↑／↓）。這裡包含目前沒有工項的專案；新專案加在最後，暫時看不到的專案保留原位置；自訂名稱與收藏不影響順序。</div>
+          <div class="field-row order-tools">
+            <input id="order-search" class="control" type="search" autocomplete="off" spellcheck="false" placeholder="搜尋專案" aria-label="搜尋專案">
+            <button id="btn-order-reset" class="btn btn-sm btn-ghost" type="button" title="清除自訂順序，改回依名稱排序">
+              <svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>恢復預設順序</span>
+            </button>
+          </div>
+          <div id="order-summary" class="hint"></div>
+          <div id="order-list" class="order-list" role="list" aria-label="專案顯示順序"></div>
+        </div>
+
+        <div id="perf-section" class="form-section">
+          <h3 class="form-section-title">效能與快取</h3>
+          <label class="check">
+            <input id="cfg-cache-enabled" type="checkbox" checked>
+            <span>啟用本機快取（重新開啟時先顯示上次的資料，再背景更新）</span>
+          </label>
+          <div class="hint">快取只存在這台電腦（使用者資料夾），依 TFS 網址、Collection 與登入身分分開保存，不包含 PAT 或密碼。停用時會刪除已存的快取。</div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="cfg-cache-ttl">快取保留天數</label>
+              <input id="cfg-cache-ttl" class="control" type="number" min="1" max="90" step="1" placeholder="7">
+            </div>
+            <div class="field">
+              <label for="cfg-cache-max">快取容量上限（MB）</label>
+              <input id="cfg-cache-max" class="control" type="number" min="20" max="2000" step="10" placeholder="200">
+            </div>
+          </div>
+          <div class="field-row cache-tools">
+            <span id="cache-usage" class="hint"></span>
+            <button id="btn-clear-cache" class="btn btn-sm" type="button" title="刪除所有快取資料；專案別名、收藏、排序與其他偏好不受影響">清除快取</button>
+          </div>
+          <label class="check">
+            <input id="cfg-bg-refresh" type="checkbox" checked>
+            <span>顯示快取後自動在背景向 TFS 更新</span>
+          </label>
+          <div class="hint">關閉時，有快取就只顯示快取（標示資料時間），按重新整理才向 TFS 取得最新資料。</div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="cfg-auto-refresh">定時背景更新</label>
+              <select id="cfg-auto-refresh" class="control">
+                <option value="0">不定時更新</option>
+                <option value="5">每 5 分鐘</option>
+                <option value="10">每 10 分鐘</option>
+                <option value="30">每 30 分鐘</option>
+                <option value="60">每 60 分鐘</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfg-page-size">每次載入筆數</label>
+              <input id="cfg-page-size" class="control" type="number" min="50" max="1000" step="50" placeholder="200">
+            </div>
+          </div>
+          <div class="hint">清單先載入這個筆數，捲到最下方可「載入更多」，直到「清單最多載入的工項數」。範圍 50–1000，預設 200。</div>
         </div>
 
         <div class="form-actions sticky-actions">
@@ -424,6 +484,7 @@
 
       <!-- 工項清單 -->
       <section id="view-list" class="list" aria-label="工項清單"></section>
+      <div id="live-region" class="sr-only" aria-live="polite"></div>
     </main>
   </div>
 

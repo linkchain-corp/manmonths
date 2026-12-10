@@ -1,59 +1,166 @@
 import { tfsRequestWindows } from './windows-auth.mjs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import { resolveTargetWorkspace, describeWorkspace, linkedRepoIdsFromRelations } from './workspace-target.mjs';
 import { sendTextToTerminal, findWorkspaceOfTerminal, focusTerminal } from './terminal-input.mjs';
-import { normalizeListInput, buildWiql, classifyTypeStates, HIDDEN_TYPES } from './query.mjs';
+import { normalizeListInput, buildWiql, classifyTypeStates, canonicalQueryKey, HIDDEN_TYPES } from './query.mjs';
 import { createOrcaLinks } from './orca-links.mjs';
 import * as Aliases from './project-aliases.mjs';
+import { createCacheStore, defaultCacheDir, sha256 } from './cache-store.mjs';
 
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
+// ---------------------------------------------------------------------------
+// 快取（第三階段）：記憶體 ＋ 持久化檔案快取，採 Stale-While-Revalidate。
+//   - 每筆資料記錄取得時間；在「新鮮期」內直接使用，超過就先回傳舊資料、背景向 TFS 更新（SWR），
+//     超過有效期限（設定，預設 7 天）的資料會被刪除，不再使用。
+//   - 依 TFS 網址、Collection ID、登入身分隔離（命名空間 ns，見 resolveNs）；認證資訊不寫入快取。
+// ---------------------------------------------------------------------------
+let store = null;                     // createCacheStore()；activate 時建立
+const mem = new Map();                // `${scope}|${kind}|${key}` -> { value, at }（記憶體層，LRU）
+const MEM_MAX = 4000;
+const inflight = new Map();           // 同一份資料同時只向 TFS 要一次
+let notifyMeta = () => {};            // 背景更新完成時通知面板（activate 時設定）
+
+const FRESH = {
+  projects: 30 * 60 * 1000,
+  types: 12 * 60 * 60 * 1000,         // 工項類型與狀態定義很少變動
+  states: 12 * 60 * 60 * 1000,
+  paths: 60 * 60 * 1000,
+  tags: 60 * 60 * 1000,
+  people: 30 * 60 * 1000,
+  me: 24 * 60 * 60 * 1000
+};
+
+function memSet(k, value, at = Date.now()) {
+  mem.delete(k);
+  mem.set(k, { value, at });
+  while (mem.size > MEM_MAX) mem.delete(mem.keys().next().value);
+}
+
+// 記憶體快取的範圍：認證指紋（同一組認證＝同一個身分；身分確認前後都相同）。磁碟快取另以命名空間隔離
+const scopeOf = (cfg) => `cred:${cfg.credKey || `${cfg.tfsUrl}|${cfg.authMode}`}`;
+
+function once(key, fn) {
+  const hit = inflight.get(key);
+  if (hit) return hit;
+  const p = Promise.resolve().then(fn).finally(() => { if (inflight.get(key) === p) inflight.delete(key); });
+  inflight.set(key, p);
+  return p;
+}
+
+// 簡單的並行數量限制：避免一次對 TFS 發出大量請求
+function createLimiter(max) {
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    if (active >= max || !queue.length) return;
+    active++;
+    const { fn, resolve, reject } = queue.shift();
+    Promise.resolve().then(fn).then(resolve, reject).finally(() => { active--; next(); });
+  };
+  return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });
+}
+const metaLimit = createLimiter(4);   // 篩選選項等中繼資料的並行上限
+const bgLimit = createLimiter(2);     // 背景預先載入的並行上限（更保守）
+
+/** 只看快取（記憶體→檔案），不呼叫 TFS；回傳 { value, at } 或 null */
+async function metaPeek(cfg, kind, key) {
+  const k = `${scopeOf(cfg)}|${kind}|${key}`;
+  let hit = mem.get(k);
+  if (!hit && cfg.ns && store) {
+    const d = await store.get(cfg.ns, kind, key).catch(() => null);
+    if (d) { hit = { value: d.data, at: d.savedAt }; memSet(k, d.data, d.savedAt); }
+  }
+  return hit || null;
+}
+
+/**
+ * SWR 取得中繼資料：
+ *   新鮮 → 直接回傳；過期但仍在有效期限內 → 回傳舊資料並在背景更新；沒有 → 向 TFS 取得。
+ *   向 TFS 取得失敗時，若有舊資料就沿用（認證失敗除外）。
+ */
+async function meta(cfg, kind, key, load, { fresh = FRESH[kind] ?? 600000, swr = true, force = false, limit = metaLimit } = {}) {
+  const k = `${scopeOf(cfg)}|${kind}|${key}`;
+  const hit = force ? null : await metaPeek(cfg, kind, key);
+  const run = () => once(`${k}|load`, () => limit(async () => {
+    const value = await load();
+    const at = Date.now();
+    memSet(k, value, at);
+    if (store) nsForWrite(cfg).then((ns) => { if (ns) return store.set(ns, kind, key, value, { savedAt: at }); }).catch(() => {});
+    return value;
+  }));
+  if (hit && Date.now() - hit.at < fresh) return hit.value;
+  if (hit && swr) {
+    run().then(() => notifyMeta(kind), () => {});
+    return hit.value;
+  }
+  try {
+    return await run();
+  } catch (e) {
+    if (hit && !isAuthFailure(e)) return hit.value;
+    throw e;
+  }
+}
+
+// 寫入快取用的命名空間：身分確認中時等確認完成（確認失敗就不寫）
+async function nsForWrite(cfg) {
+  if (cfg.ns) return cfg.ns;
+  return cfg.nsReady ? cfg.nsReady : '';
+}
+
+function clearMetaCache() {
+  mem.clear();
+  inflight.clear();
+}
+
+const isAuthFailure = (e) => Boolean(e && (e.authFailed || /驗證失敗 \(HTTP (401|203)\)/.test(e.message || '')));
+
 // 依「專案 + 工項類型」取得該類型 workflow 的狀態清單與分類（category）
 // category：Proposed / InProgress / Resolved / Completed / Removed（TFS 2018u2+）；舊版沒有則為 null
-const cachedTypeStates = new Map(); // key -> [{ name, category }]
-
+// 狀態資料依 Collection（命名空間）、專案 ID、類型區分：不同專案的同名類型可能有不同的狀態定義。
 async function fetchTypeStateMeta(cfg, project, wiType) {
   const proj = String(project || cfg.project || '').trim();
   const type = String(wiType || '').trim();
   if (!proj || !type) return [];
 
-  const cacheKey = `${cfg.tfsUrl}|${proj}|${type}|${cfg.apiVersion}`;
-  const cached = cachedTypeStates.get(cacheKey);
-  if (cached && cached.length > 0) return cached;
+  // 工項類型清單（workitemtypes）若已帶有狀態，就不必再逐一呼叫 states 端點
+  const typeMeta = await metaPeek(cfg, 'types', projectKey(proj));
+  const embedded = typeMeta?.value?.states?.[type];
+  if (Array.isArray(embedded) && embedded.length) return embedded;
 
-  const base = `${encodeURIComponent(proj)}/_apis/wit/workitemtypes/${encodeURIComponent(type)}`;
-  const states = [];
-  const add = (raw, category = null) => {
-    const name = String(raw || '').trim();
-    if (name && !states.some((s) => s.name === name)) states.push({ name, category: category || null });
-  };
-
-  // 1) 專用 states 端點（TFS 2018+ / Azure DevOps）
-  try {
-    const res = await tfsRequest(cfg, `${base}/states?api-version=5.0-preview.1`);
-    for (const st of res?.value || []) add(st.name, st.category);
-  } catch {
-    // 忽略，改用型別定義 fallback
-  }
-
-  // 2) Fallback：讀取工項類型定義，使用 states 或 transitions 的 key
-  if (states.length === 0) {
-    const def = await tfsRequest(cfg, `${base}?api-version=${encodeURIComponent(cfg.apiVersion)}`);
-    if (Array.isArray(def?.states)) {
-      for (const st of def.states) add(typeof st === 'string' ? st : st?.name, typeof st === 'object' ? st?.category : null);
+  return meta(cfg, 'states', `${projectKey(proj)}|${type}`, async () => {
+    const base = `${encodeURIComponent(proj)}/_apis/wit/workitemtypes/${encodeURIComponent(type)}`;
+    const states = [];
+    const add = (raw, category = null) => {
+      const name = String(raw || '').trim();
+      if (name && !states.some((s) => s.name === name)) states.push({ name, category: category || null });
+    };
+    // 1) 專用 states 端點（TFS 2018+ / Azure DevOps）
+    try {
+      const res = await tfsRequest(cfg, `${base}/states?api-version=5.0-preview.1`);
+      for (const st of res?.value || []) add(st.name, st.category);
+    } catch (e) {
+      if (isAuthFailure(e)) throw e;
+      // 忽略，改用型別定義 fallback
     }
-    if (states.length === 0 && def?.transitions && typeof def.transitions === 'object') {
-      for (const [from, targets] of Object.entries(def.transitions)) {
-        add(from);
-        for (const t of Array.isArray(targets) ? targets : []) add(t?.to);
+    // 2) Fallback：讀取工項類型定義，使用 states 或 transitions 的 key
+    if (states.length === 0) {
+      const def = await tfsRequest(cfg, `${base}?api-version=${encodeURIComponent(cfg.apiVersion)}`);
+      if (Array.isArray(def?.states)) {
+        for (const st of def.states) add(typeof st === 'string' ? st : st?.name, typeof st === 'object' ? st?.category : null);
+      }
+      if (states.length === 0 && def?.transitions && typeof def.transitions === 'object') {
+        for (const [from, targets] of Object.entries(def.transitions)) {
+          add(from);
+          for (const t of Array.isArray(targets) ? targets : []) add(t?.to);
+        }
       }
     }
-  }
-
-  if (states.length > 0) cachedTypeStates.set(cacheKey, states);
-  return states;
+    return states;
+  }, { limit: (fn) => fn() });
 }
 
 async function fetchWorkItemTypeStates(cfg, project, wiType) {
@@ -61,24 +168,15 @@ async function fetchWorkItemTypeStates(cfg, project, wiType) {
 }
 
 // ---- 工項類型、狀態、人員、路徑、標籤：一律向 TFS 動態取得，不寫死清單 ----
-const META_TTL_MS = 10 * 60 * 1000;
-const TYPE_PROJECT_CAP = 60;   // 讀取工項類型的專案數上限（每個專案 1～2 個請求）
-const STATE_PROJECT_CAP = 8;   // 讀取狀態分類的專案數上限（每個專案 × 類型 1 個請求）
-const PATH_PROJECT_CAP = 30;   // Iteration／Area／標籤選項的專案數上限
-const metaCache = new Map();   // key -> { at, value }
+// 第三階段：不再用「最多 N 個專案」的硬上限截斷，改為「每次最多同步載入 N 個尚未快取的專案」，
+// 其餘在背景以低並行數繼續載入，完成後通知面板；已快取的專案不受限制。
+const TYPE_SYNC_BUDGET = 24;    // 一次查詢最多同步讀取幾個「尚未快取」專案的工項類型
+const STATE_SYNC_BUDGET = 48;   // 一次查詢最多同步發出幾個 states 請求
+const PATH_SYNC_BUDGET = 12;    // Iteration／Area／標籤選項：一次同步讀取的專案數
 
-async function cached(key, ttl, load) {
-  const hit = metaCache.get(key);
-  if (hit && Date.now() - hit.at < ttl) return hit.value;
-  const value = await load();
-  metaCache.set(key, { at: Date.now(), value });
-  return value;
-}
-
-function clearMetaCache() {
-  metaCache.clear();
-  cachedTypeStates.clear();
-}
+// 專案的快取鍵：優先用專案 ID（同一 Collection 中改名不影響），沒有目錄資料時用名稱
+let catalogIds = new Map();      // 專案名稱（小寫）-> id
+const projectKey = (name) => catalogIds.get(String(name || '').toLowerCase()) || `name:${String(name || '').toLowerCase()}`;
 
 // TFS 回傳的類型顏色可能是 RRGGBB 或 AARRGGBB（實測地端 TFS 為 FFCC293D）
 const hexColor = (c) => {
@@ -90,47 +188,88 @@ const hexColor = (c) => {
 /**
  * 專案的工項類型：workitemtypes（名稱、顏色、是否停用）＋ workitemtypecategories 的 Microsoft.HiddenCategory。
  * 類別端點取不到時，以常見的隱藏類型名稱判斷。
+ * 較新的伺服器在 workitemtypes 回應中就帶有各類型的狀態與分類（states），一併保存，省去逐一呼叫 states 端點。
  */
-async function fetchProjectTypeMeta(cfg, project) {
-  return cached(`types|${cfg.tfsUrl}|${project}|${cfg.apiVersion}`, META_TTL_MS, async () => {
+async function fetchProjectTypeMeta(cfg, project, opts = {}) {
+  return meta(cfg, 'types', projectKey(project), async () => {
     const api = encodeURIComponent(cfg.apiVersion);
     const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypes?api-version=${api}`);
-    const all = (res?.value || [])
-      .filter((t) => !t.isDisabled)
-      .map((t) => ({ name: String(t.name || '').trim(), color: hexColor(t.color) }))
-      .filter((t) => t.name);
+    const raw = (res?.value || []).filter((t) => !t.isDisabled && String(t.name || '').trim());
+    const all = raw.map((t) => ({ name: String(t.name).trim(), color: hexColor(t.color) }));
+    const states = {};
+    for (const t of raw) {
+      if (!Array.isArray(t.states) || !t.states.length) continue;
+      const list = t.states
+        .map((st) => ({ name: String(st?.name || '').trim(), category: st?.category || null }))
+        .filter((st) => st.name);
+      if (list.length) states[String(t.name).trim()] = list;
+    }
     let hidden = null;
     try {
       const cats = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workitemtypecategories?api-version=${api}`);
       const h = (cats?.value || []).find((c) => c.referenceName === 'Microsoft.HiddenCategory');
       if (h) hidden = new Set((h.workItemTypes || []).map((t) => String(t.name || '').trim()));
-    } catch {
+    } catch (e) {
+      if (isAuthFailure(e)) throw e;
       // 舊版或權限不足：改用名稱判斷
     }
     const isHidden = (n) => (hidden ? hidden.has(n) : HIDDEN_TYPES.has(n));
-    return { types: all.filter((t) => !isHidden(t.name)), hidden: all.filter((t) => isHidden(t.name)).map((t) => t.name) };
-  });
+    return { types: all.filter((t) => !isHidden(t.name)), hidden: all.filter((t) => isHidden(t.name)).map((t) => t.name), states };
+  }, opts);
 }
 
-// 要讀取中繼資料的專案：查詢指定的專案；全部專案時用專案目錄（預設專案優先）。超過上限時標示 partial。
-function metaProjects(cfg, projects, catalog, cap) {
+/**
+ * 要讀取中繼資料的專案：查詢指定的專案；全部專案時用專案目錄。
+ * priority：面板目前最需要的專案（例如收藏、最近使用、預設專案）排在前面，優先載入。
+ */
+function metaProjects(cfg, projects, catalog, priority = []) {
   const names = [];
-  const add = (n) => { if (n && !names.includes(n)) names.push(n); };
+  const seen = new Set();
+  const add = (n) => { const k = String(n || '').toLowerCase(); if (n && !seen.has(k)) { seen.add(k); names.push(n); } };
   if (projects && projects.length) projects.forEach(add);
   else {
-    if (cfg.project && (catalog || []).some((p) => p.name === cfg.project)) add(cfg.project);
+    const inCatalog = new Set((catalog || []).map((p) => p.name.toLowerCase()));
+    for (const n of priority || []) if (inCatalog.has(String(n).toLowerCase())) add((catalog || []).find((p) => p.name.toLowerCase() === String(n).toLowerCase()).name);
+    if (cfg.project && inCatalog.has(cfg.project.toLowerCase())) add(cfg.project);
     for (const p of catalog || []) add(p.name);
   }
-  return { list: names.slice(0, cap), total: names.length, partial: names.length > cap };
+  return { list: names, total: names.length };
 }
 
-/** 多個專案的工項類型合併去重：{ types: [{ name, color, projects }], hidden: string[], byProject: Map } */
-async function collectTypes(cfg, projectNames) {
-  const byProject = new Map();
+// 背景預先載入（低並行），完成後通知面板重新取得篩選選項
+const warming = new Set();
+function warmProjects(cfg, kind, names, loader) {
+  const todo = names.filter((n) => !warming.has(`${scopeOf(cfg)}|${kind}|${n}`));
+  if (!todo.length) return;
+  todo.forEach((n) => warming.add(`${scopeOf(cfg)}|${kind}|${n}`));
+  Promise.allSettled(todo.map((n) => bgLimit(() => loader(n)).finally(() => warming.delete(`${scopeOf(cfg)}|${kind}|${n}`))))
+    .then(() => notifyMeta(kind));
+}
+
+async function mapSettled(items, limit, fn) {
   const errors = [];
-  await mapLimit(projectNames, 6, async (p) => {
-    try { byProject.set(p, await fetchProjectTypeMeta(cfg, p)); } catch (e) { errors.push({ project: p, message: e.message }); }
+  await mapLimit(items, limit, async (x) => {
+    try { await fn(x); } catch (e) { errors.push({ item: x, error: e }); }
   });
+  const auth = errors.find((e) => isAuthFailure(e.error));
+  if (auth) throw auth.error;
+  return errors;
+}
+
+/**
+ * 多個專案的工項類型合併去重：{ types: [{ name, color, projects }], hidden: string[], byProject: Map, pending: string[] }
+ * 已快取的專案不限數量；尚未快取的專案每次最多同步讀取 budget 個，其餘背景載入（pending）。
+ */
+async function collectTypes(cfg, projectNames, { budget = TYPE_SYNC_BUDGET, background = true } = {}) {
+  const byProject = new Map();
+  const cachedNames = new Set();
+  await Promise.all(projectNames.map(async (p) => { if (await metaPeek(cfg, 'types', projectKey(p))) cachedNames.add(p); }));
+  const missing = projectNames.filter((p) => !cachedNames.has(p));
+  const now = [...projectNames.filter((p) => cachedNames.has(p)), ...missing.slice(0, budget)];
+  const pending = missing.slice(budget);
+  const failed = await mapSettled(now, 4, async (p) => { byProject.set(p, await fetchProjectTypeMeta(cfg, p)); });
+  const errors = failed.map((f) => ({ project: f.item, message: f.error.message }));
+  if (pending.length && background) warmProjects(cfg, 'types', pending, (p) => fetchProjectTypeMeta(cfg, p, { limit: (fn) => fn() }));
   const types = new Map();
   const hidden = new Set(HIDDEN_TYPES);
   for (const p of projectNames) {
@@ -144,44 +283,66 @@ async function collectTypes(cfg, projectNames) {
   }
   // 名稱在某專案是一般類型、在另一專案是隱藏類型時，以一般類型為準（可以查詢）
   for (const n of types.keys()) hidden.delete(n);
-  return { types: [...types.values()], hidden: [...hidden], byProject, errors };
+  return { types: [...types.values()], hidden: [...hidden], byProject, errors, pending };
 }
 
 /**
- * 各工項類型的狀態分類（跨專案合併）：
- *   stateInfo: Map<類型, { closed, open }>（給 WIQL）
- *   states: [{ name, category, closed, types }]（給篩選選單，名稱去重）
+ * 依「專案 × 工項類型」整理狀態分類（第三階段：不再跨專案合併同名類型）：
+ *   table: Map<專案, Map<類型, { closed, open }>>（給 WIQL）
+ *   states: [{ name, category, closed, open, types, projects }]（給篩選選單，名稱去重；
+ *           closed／open 分別表示在任一專案是否為結案／未結案狀態）
+ *   pending: 尚未取得狀態資料的「專案|類型」數量（背景載入中）
  */
-async function collectStates(cfg, wantedTypes, byProject, projectNames) {
+async function collectStateTable(cfg, wantedTypes, byProject, projectNames, { budget = STATE_SYNC_BUDGET, background = true } = {}) {
   const pairs = [];
   for (const p of projectNames) {
     const m = byProject.get(p);
-    const visible = m ? m.types.map((t) => t.name) : [];
-    const list = wantedTypes.length ? wantedTypes.filter((t) => !m || visible.includes(t)) : visible;
+    if (!m) continue;
+    const visible = m.types.map((t) => t.name);
+    const list = wantedTypes.length ? wantedTypes.filter((t) => visible.includes(t)) : visible;
     for (const t of list) pairs.push([p, t]);
   }
-  const stateInfo = new Map();
+  // 已有資料（類型清單內含或已快取）的直接用；其餘依預算同步讀取
+  const ready = [];
+  const need = [];
+  for (const [p, t] of pairs) {
+    const embedded = byProject.get(p)?.states?.[t];
+    if (Array.isArray(embedded) && embedded.length) { ready.push([p, t, embedded]); continue; }
+    const hit = await metaPeek(cfg, 'states', `${projectKey(p)}|${t}`);
+    if (hit && Array.isArray(hit.value) && hit.value.length) {
+      ready.push([p, t, hit.value]);
+      if (Date.now() - hit.at >= FRESH.states) fetchTypeStateMeta(cfg, p, t).catch(() => {}); // 背景更新
+    } else need.push([p, t]);
+  }
+  const now = need.slice(0, budget);
+  const later = need.slice(budget);
+  const failed = await mapSettled(now, 4, async ([p, t]) => {
+    const st = await fetchTypeStateMeta(cfg, p, t);
+    if (st.length) ready.push([p, t, st]);
+  });
+  if (later.length && background) {
+    warmProjects(cfg, 'states', later.map(([p, t]) => `${p}\u0000${t}`), (k) => { const [p, t] = k.split('\u0000'); return fetchTypeStateMeta(cfg, p, t); });
+  }
+  const table = new Map();
   const states = new Map();
-  await mapLimit(pairs, 6, async ([p, t]) => {
-    const meta = await fetchTypeStateMeta(cfg, p, t).catch(() => []);
-    if (!meta.length) return;
-    const info = stateInfo.get(t) || { closed: [], open: [] };
+  for (const [p, t, meta] of ready) {
+    if (!table.has(p)) table.set(p, new Map());
+    const info = { closed: [], open: [] };
     for (const st of classifyTypeStates(meta)) {
-      const closed = st.closed;
-      const bucket = closed ? info.closed : info.open;
-      if (!bucket.includes(st.name)) bucket.push(st.name);
+      (st.closed ? info.closed : info.open).push(st.name);
       const prev = states.get(st.name);
-      if (!prev) states.set(st.name, { name: st.name, category: st.category, closed, types: [t] });
+      if (!prev) states.set(st.name, { name: st.name, category: st.category, closed: st.closed, open: !st.closed, types: [t], projects: [p] });
       else {
-        if (closed) prev.closed = true;
+        if (st.closed) prev.closed = true; else prev.open = true;
         if (!prev.types.includes(t)) prev.types.push(t);
+        if (!prev.projects.includes(p)) prev.projects.push(p);
       }
     }
-    stateInfo.set(t, info);
-  });
+    table.get(p).set(t, info);
+  }
   const ORDER = { Proposed: 0, InProgress: 1, Resolved: 2, Completed: 3, Removed: 4 };
   const list = [...states.values()].sort((a, b) => (ORDER[a.category] ?? 1.5) - (ORDER[b.category] ?? 1.5));
-  return { stateInfo, states: list };
+  return { table, states: list, pending: later.length, errors: failed.map((f) => ({ project: f.item[0], type: f.item[1], message: f.error.message })) };
 }
 
 // ---- 人員搜尋：依姓名、帳號、Email 向 TFS 查詢，不一次載入全部人員 ----
@@ -259,7 +420,7 @@ async function resolveAccounts(cfg, people) {
 async function searchPeople(cfg, rawText) {
   const text = String(rawText || '').trim().slice(0, 100);
   if (text.length < 2) return { people: [], source: 'none', text };
-  return cached(`people|${cfg.tfsUrl}|${text.toLowerCase()}`, 5 * 60 * 1000, async () => {
+  return meta(cfg, 'people', text.toLowerCase(), async () => {
     const errors = [];
     let people = [];
     let source = '';
@@ -288,7 +449,7 @@ async function searchPeople(cfg, rawText) {
       return true;
     });
     return { people: people.slice(0, PEOPLE_MAX), source, text };
-  });
+  }, { swr: false });
 }
 
 // 目前登入者。connectionData 在 TFS 上只有預覽版 API，帶 api-version=5.0 會被拒絕（HTTP 400）；
@@ -298,9 +459,9 @@ function fetchConnectionData(cfg) {
 }
 
 // ---- Iteration／Area 路徑（classificationnodes）----
-async function fetchPaths(cfg, project, kind) {
+async function fetchPaths(cfg, project, kind, opts = {}) {
   const group = kind === 'areas' ? 'Areas' : 'Iterations';
-  return cached(`paths|${cfg.tfsUrl}|${project}|${group}`, META_TTL_MS, async () => {
+  return meta(cfg, 'paths', `${projectKey(project)}|${group}`, async () => {
     const res = await tfsRequest(
       cfg,
       `${encodeURIComponent(project)}/_apis/wit/classificationnodes/${group}?$depth=10&api-version=${encodeURIComponent(cfg.apiVersion)}`
@@ -320,12 +481,12 @@ async function fetchPaths(cfg, project, kind) {
     };
     walk(res, '', 0);
     return out;
-  });
+  }, opts);
 }
 
 // ---- 標籤：wit/tags（Azure DevOps Server 2019+）；舊版改用 tagging 端點 ----
-async function fetchTags(cfg, project, projectId) {
-  return cached(`tags|${cfg.tfsUrl}|${project}`, META_TTL_MS, async () => {
+async function fetchTags(cfg, project, projectId, opts = {}) {
+  return meta(cfg, 'tags', projectKey(project), async () => {
     try {
       const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/tags?api-version=5.0-preview.1`);
       return { source: 'wit', tags: (res?.value || []).map((t) => String(t.name || '').trim()).filter(Boolean) };
@@ -334,7 +495,7 @@ async function fetchTags(cfg, project, projectId) {
     }
     const res = await tfsRequest(cfg, `_apis/tagging/scopes/${encodeURIComponent(projectId)}/tags?api-version=1.0`);
     return { source: 'tagging', tags: (res?.value || []).filter((t) => t.active !== false).map((t) => String(t.name || '').trim()).filter(Boolean) };
-  });
+  }, opts);
 }
 
 // 往上追溯父項，直到「需求」層（或沒有父項 / 達到上限）為止
@@ -386,9 +547,8 @@ async function fetchWorkItemAncestors(cfg, id) {
   return ancestors; // 由最近的父項到最上層
 }
 
-let cachedProjectKey = '';
-let cachedProjects = []; // [{ name, description, label }]
-let cachedProjectMap = new Map(); // name -> { name, description, label }
+let cachedProjects = []; // [{ id, name, description, label }]（最後一次取得的專案目錄，供錯誤時沿用）
+let cachedProjectMap = new Map(); // name -> { id, name, description, label }
 
 function normalizeBaseUrl(rawUrl) {
   return String(rawUrl || '').trim().replace(/\/+$/, '');
@@ -411,7 +571,26 @@ async function loadConfig(orca) {
     defaultAgent: String(all.defaultAgent || 'claude').trim() || 'claude',
     authMode: normalizeAuthMode(all.authMode),
     maxLoadedItems: normalizeMaxLoaded(all.maxLoadedItems),
+    ...normalizePerfSettings(all),
     pat: pat || ''
+  };
+}
+
+// ---- 第三階段：效能與快取設定（都有預設值，舊版設定不需要調整即可使用） ----
+export const PERF_DEFAULTS = { cacheEnabled: true, cacheTtlDays: 7, cacheMaxMB: 200, backgroundRefresh: true, autoRefreshMinutes: 0, pageSize: 200 };
+const clampInt = (v, min, max, def) => {
+  const n = Math.trunc(Number(v));
+  if (v === '' || v === null || v === undefined || !Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, n));
+};
+function normalizePerfSettings(all = {}) {
+  return {
+    cacheEnabled: all.cacheEnabled === undefined ? PERF_DEFAULTS.cacheEnabled : all.cacheEnabled !== false,
+    cacheTtlDays: clampInt(all.cacheTtlDays, 1, 90, PERF_DEFAULTS.cacheTtlDays),
+    cacheMaxMB: clampInt(all.cacheMaxMB, 20, 2000, PERF_DEFAULTS.cacheMaxMB),
+    backgroundRefresh: all.backgroundRefresh === undefined ? PERF_DEFAULTS.backgroundRefresh : all.backgroundRefresh !== false,
+    autoRefreshMinutes: clampInt(all.autoRefreshMinutes, 0, 240, PERF_DEFAULTS.autoRefreshMinutes),
+    pageSize: clampInt(all.pageSize, 50, 1000, PERF_DEFAULTS.pageSize)
   };
 }
 
@@ -423,8 +602,23 @@ function normalizeAuthMode(mode) {
 const WINDOWS_AUTH_RETRY_MS = 5 * 60 * 1000;
 const windowsAuthFailedAt = new Map(); // tfsUrl -> timestamp
 
+// 認證失敗（401／203）時的處理（activate 時設定）：解除目前身分與快取的對應，避免繼續顯示前一身分的資料
+let onAuthFailure = () => {};
+
 // 依設定的認證方式送出請求；Windows 驗證失敗時，若有 PAT 就自動改用 PAT
 async function tfsRequest(config, relativePath, options = {}) {
+  try {
+    return await tfsRequestRaw(config, relativePath, options);
+  } catch (err) {
+    if (isAuthFailure(err)) {
+      err.authFailed = true;
+      try { await onAuthFailure(config); } catch { /* 不影響原本的錯誤 */ }
+    }
+    throw err;
+  }
+}
+
+async function tfsRequestRaw(config, relativePath, options = {}) {
   if (config.authMode !== 'windows') {
     const res = await tfsRequestPat(config, relativePath, options);
     config.authUsed = 'pat';
@@ -522,7 +716,7 @@ function tfsRequestPat(config, relativePath, { method = 'GET', body = null, cont
           (raw && raw.length < 300 ? raw : '');
 
         if (res.statusCode === 401 || res.statusCode === 203) {
-          reject(makeError(`TFS 驗證失敗 (HTTP ${res.statusCode})：請確認 PAT 是否正確、未過期，且具備 Work Items (Read & Write) 權限。`, 'not_permitted'));
+          reject(Object.assign(makeError(`TFS 驗證失敗 (HTTP ${res.statusCode})：請確認 PAT 是否正確、未過期，且具備 Work Items (Read & Write) 權限。`, 'not_permitted'), { authFailed: true }));
           return;
         }
         if (res.statusCode === 403) {
@@ -564,30 +758,28 @@ function truncateText(text, maxChars = 20) {
   return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : clean;
 }
 
+// 專案目錄：分頁讀取（每頁 500 筆，不再只取前 500 個專案），並快取（SWR）
 async function fetchProjectsCatalog(cfg, forceRefresh = false) {
-  const cacheKey = `${cfg.tfsUrl}|${cfg.apiVersion}|${cfg.allowInsecureTls}`;
-  if (!forceRefresh && cachedProjectKey === cacheKey && cachedProjects.length > 0) {
-    return { projects: cachedProjects, projectMap: cachedProjectMap };
-  }
-
-  const data = await tfsRequest(cfg, `_apis/projects?$top=500&api-version=${encodeURIComponent(cfg.apiVersion)}`);
-  const list = (data?.value || []).map((p) => {
-    const name = String(p.name || '').trim();
-    const desc = String(p.description || '').replace(/\s+/g, ' ').trim();
-    // Prefer description (truncated to 20 chars) as primary display label instead of cryptic code like pj2014
-    const label = truncateText(desc, 20) || name;
-    return {
-      id: p.id,
-      name,
-      description: desc,
-      label
-    };
-  });
-
-  list.sort((a, b) => a.label.localeCompare(b.label, 'zh-Hant'));
-  cachedProjectKey = cacheKey;
+  const list = await meta(cfg, 'projects', 'catalog', async () => {
+    const out = [];
+    const PAGE = 500;
+    for (let skip = 0; skip < 20000; skip += PAGE) {
+      const data = await tfsRequest(cfg, `_apis/projects?$top=${PAGE}&$skip=${skip}&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+      const rows = data?.value || [];
+      for (const p of rows) {
+        const name = String(p.name || '').trim();
+        const desc = String(p.description || '').replace(/\s+/g, ' ').trim();
+        // Prefer description (truncated to 20 chars) as primary display label instead of cryptic code like pj2014
+        if (name && !out.some((x) => x.name === name)) out.push({ id: p.id, name, description: desc, label: truncateText(desc, 20) || name });
+      }
+      if (rows.length < PAGE) break;
+    }
+    out.sort((a, b) => a.label.localeCompare(b.label, 'zh-Hant'));
+    return out;
+  }, { force: forceRefresh });
   cachedProjects = list;
   cachedProjectMap = new Map(list.map((p) => [p.name, p]));
+  catalogIds = new Map(list.filter((p) => p.id).map((p) => [p.name.toLowerCase(), `id:${String(p.id).toLowerCase()}`]));
   return { projects: cachedProjects, projectMap: cachedProjectMap };
 }
 
@@ -707,34 +899,135 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
+// 清單只取顯示需要的欄位；說明與重現步驟（HTML，通常很大）在開啟詳情時才讀取並快取
+const LIST_FIELDS = WORK_ITEM_FIELDS.split(',').filter((f) => f !== 'System.Description' && f !== 'Microsoft.VSTS.TCM.ReproSteps').join(',');
+const LIST_CACHE_VERSION = 2;
+
+const urlKey = (u) => normalizeBaseUrl(u).toLowerCase();
+function windowsUser() {
+  try { const u = os.userInfo(); return `${os.hostname()}\\${u.username}`.toLowerCase(); } catch { return ''; }
+}
+
 export default function activate(orca) {
   orca.log('TFS Work Items worker activated.');
 
   // 面板 plugin.request 沒帶資料時 Orca 傳 null；統一轉成空物件，避免 handler 讀取 null 的屬性
   const handle = (name, fn) => orca.panels.handle(name, (input, ctx) => fn(input ?? {}, ctx));
+  const post = (event, payload) => { try { orca.panels.post?.(event, payload); } catch { /* 面板未開啟 */ } };
+
+  // 持久化快取：設定在每次讀取設定時套用（啟用、有效期限、容量）
+  store = createCacheStore({ dir: defaultCacheDir(), log: (m) => orca.log(m) });
+  let metaTimer = null;
+  const metaKinds = new Set();
+  notifyMeta = (kind) => {
+    metaKinds.add(kind);
+    clearTimeout(metaTimer);
+    metaTimer = setTimeout(() => { post('tfs.metaUpdated', { kinds: [...metaKinds] }); metaKinds.clear(); }, 400);
+  };
+
+  async function config() {
+    const cfg = await loadConfig(orca);
+    store.configure({ enabled: cfg.cacheEnabled, maxBytes: cfg.cacheMaxMB * 1024 * 1024, ttlMs: cfg.cacheTtlDays * 86400000 });
+    return cfg;
+  }
+
+  // ---- 身分與快取命名空間 ----
+  // 認證指紋：本機鹽 + 網址 + 認證方式 + Windows 帳號 + PAT 雜湊，再雜湊一次（不含可還原的認證資訊）
+  async function credKeyOf(cfg) {
+    if (!cfg.credKey) {
+      cfg.credKey = await store.hash(['cred', urlKey(cfg.tfsUrl), cfg.authMode, cfg.authMode === 'windows' ? windowsUser() : '', cfg.pat ? sha256(cfg.pat) : ''].join('|'));
+    }
+    return cfg.credKey;
+  }
+  const verified = new Map(); // 認證指紋 -> { ns, collectionId, userId, at }
+  const VERIFY_MS = 30 * 60 * 1000;
+
+  // 以 connectionData 確認目前身分（使用者 ID 與 Collection ID），得到命名空間
+  async function verifyIdentity(cfg) {
+    const key = await credKeyOf(cfg);
+    return once(`verify|${key}`, async () => {
+      const conn = await fetchConnectionData(cfg);
+      const userId = String(conn?.authenticatedUser?.id || '').toLowerCase();
+      const collectionId = String(conn?.instanceId || '').toLowerCase();
+      if (!userId) return { ns: '', collectionId, userId: '' };
+      const ns = await store.hash(['ns', urlKey(cfg.tfsUrl), collectionId, userId].join('|'));
+      const prev = await store.getSession(key);
+      verified.set(key, { ns, collectionId, userId, at: Date.now() });
+      if (!prev || prev.ns !== ns || prev.collectionId !== collectionId) {
+        store.setSession(key, ns, { collectionId }).catch(() => {});
+        if (prev && prev.ns !== ns) post('tfs.cacheReset', { reason: 'identity-changed' }); // 同一組設定登入成不同身分
+      }
+      return { ns, collectionId, userId };
+    });
+  }
+
+  /**
+   * 目前設定對應的快取命名空間。
+   * network=false（只讀快取）：用上次確認過的對應，不呼叫 TFS；沒有就不讀快取。
+   * network=true：沒有確認過就先呼叫 connectionData；已有對應時直接使用並在背景重新確認。
+   */
+  async function resolveNs(cfg, { network = true } = {}) {
+    cfg.ns = '';
+    const key = await credKeyOf(cfg); // 記憶體快取也依認證指紋分開（停用磁碟快取時同樣不混用不同身分的資料）
+    if (!cfg.cacheEnabled || !cfg.tfsUrl || (cfg.authMode !== 'windows' && !cfg.pat)) return '';
+    const v = verified.get(key);
+    if (v && Date.now() - v.at < VERIFY_MS) return (cfg.ns = v.ns);
+    const s = await store.getSession(key);
+    if (!network) return (cfg.ns = s ? s.ns : '');
+    if (s) {
+      verifyIdentity(cfg).catch(() => {});
+      return (cfg.ns = s.ns);
+    }
+    // 第一次使用這組認證：與查詢同時確認身分（不多等一次往返）；確認前不讀快取，確認後才寫入
+    cfg.nsReady = verifyIdentity(cfg).then((r) => r.ns || '', () => '');
+    return '';
+  }
+
+  async function ctx({ network = true } = {}) {
+    const cfg = await config();
+    await resolveNs(cfg, { network });
+    return cfg;
+  }
+
+  // 認證失敗：解除這組認證與快取的對應，之後必須重新確認身分才會再讀取快取（不同身分不會讀到）
+  onAuthFailure = async (cfg) => {
+    if (!cfg?.tfsUrl) return;
+    const key = await credKeyOf(cfg);
+    verified.delete(key);
+    await store.deleteSession(key);
+    for (const k of [...mem.keys()]) if (k.startsWith(`${scopeOf(cfg)}|`)) mem.delete(k);
+    post('tfs.cacheReset', { reason: 'auth-failed' });
+  };
 
   // Orca 專案自動關聯（Host 不支援時 supported() 為 false，面板會隱藏相關功能）
   const links = createOrcaLinks(orca, {
     getTfsUrl: async () => (await loadConfig(orca)).tfsUrl,
-    listTfsProjects: async () => (await fetchProjectsCatalog(await loadConfig(orca), false)).projects
+    listTfsProjects: async () => (await fetchProjectsCatalog(await ctx(), false)).projects
   });
 
-  handle('tfs.getConfig', async () => {
-    const cfg = await loadConfig(orca);
-    return {
-      tfsUrl: cfg.tfsUrl,
-      project: cfg.project,
-      apiVersion: cfg.apiVersion,
-      allowInsecureTls: cfg.allowInsecureTls,
-      defaultAgent: cfg.defaultAgent,
-      authMode: cfg.authMode,
-      maxLoadedItems: cfg.maxLoadedItems,
-      hasPat: Boolean(cfg.pat),
-      orcaLinksSupported: links.supported()
-    };
+  const publicConfig = (cfg) => ({
+    tfsUrl: cfg.tfsUrl,
+    project: cfg.project,
+    apiVersion: cfg.apiVersion,
+    allowInsecureTls: cfg.allowInsecureTls,
+    defaultAgent: cfg.defaultAgent,
+    authMode: cfg.authMode,
+    maxLoadedItems: cfg.maxLoadedItems,
+    cacheEnabled: cfg.cacheEnabled,
+    cacheTtlDays: cfg.cacheTtlDays,
+    cacheMaxMB: cfg.cacheMaxMB,
+    backgroundRefresh: cfg.backgroundRefresh,
+    autoRefreshMinutes: cfg.autoRefreshMinutes,
+    pageSize: cfg.pageSize,
+    hasPat: Boolean(cfg.pat),
+    orcaLinksSupported: links.supported()
   });
+
+  handle('tfs.getConfig', async () => publicConfig(await config()));
 
   handle('tfs.saveConfig', async (input = {}) => {
+    const before = await config();
+    await resolveNs(before, { network: false }).catch(() => '');
     if (typeof input.tfsUrl === 'string') {
       await orca.settings.set('tfsUrl', normalizeBaseUrl(input.tfsUrl));
     }
@@ -756,27 +1049,40 @@ export default function activate(orca) {
     if (input.maxLoadedItems !== undefined) {
       await orca.settings.set('maxLoadedItems', normalizeMaxLoaded(input.maxLoadedItems));
     }
+    // 效能與快取設定（沒有傳入的欄位保持原值）
+    const perf = normalizePerfSettings({ ...before, ...input });
+    for (const k of Object.keys(PERF_DEFAULTS)) {
+      if (input[k] !== undefined) await orca.settings.set(k, perf[k]);
+    }
     if (typeof input.pat === 'string' && input.pat.trim()) {
       await orca.secrets.set(SECRET_PAT_KEY, input.pat.trim());
     }
     windowsAuthFailedAt.clear();
-    cachedProjectKey = '';
     clearMetaCache();
+    verified.clear();
     links.invalidate();
-    const cfg = await loadConfig(orca);
+    const cfg = await config();
+    if (!cfg.cacheEnabled && before.cacheEnabled) await store.clear(); // 停用快取時一併刪除已存的資料
     return {
       ok: true,
       hasPat: Boolean(cfg.pat)
     };
   });
 
+  // 清除 PAT（登出）：刪除這個身分的快取，不再顯示前一身分的資料
   handle('tfs.clearPat', async () => {
+    const cfg = await config();
+    const ns = await resolveNs(cfg, { network: false }).catch(() => '');
+    if (ns) await store.dropNamespace(ns);
+    if (cfg.credKey) { verified.delete(cfg.credKey); await store.deleteSession(cfg.credKey); }
+    clearMetaCache();
     await orca.secrets.delete(SECRET_PAT_KEY);
+    post('tfs.cacheReset', { reason: 'logout' });
     return { ok: true };
   });
 
   handle('tfs.testConnection', async (input) => {
-    const baseCfg = await loadConfig(orca);
+    const baseCfg = await config();
     const cfg = {
       ...baseCfg,
       ...(input?.tfsUrl !== undefined ? { tfsUrl: normalizeBaseUrl(input.tfsUrl) } : {}),
@@ -785,8 +1091,11 @@ export default function activate(orca) {
       ...(input?.authMode ? { authMode: normalizeAuthMode(input.authMode) } : {}),
       ...(input?.pat ? { pat: String(input.pat).trim() } : {})
     };
+    cfg.ns = '';
+    cfg.credKey = '';
 
     windowsAuthFailedAt.clear(); // 測試連線時一定重新嘗試 Windows 驗證
+    await resolveNs(cfg, { network: true });
     const { projects } = await fetchProjectsCatalog(cfg, true);
     return {
       ok: true,
@@ -797,7 +1106,7 @@ export default function activate(orca) {
   });
 
   handle('tfs.listProjects', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const { projects } = await fetchProjectsCatalog(cfg, Boolean(input.force));
     return { projects: await withAliases(cfg, projects) };
   });
@@ -816,35 +1125,40 @@ export default function activate(orca) {
   function updateAliasStore(fn) {
     const run = aliasWrite.then(async () => {
       if (!orca.storage) throw makeError('此 Orca 版本不支援外掛儲存區，無法保存專案別名。', 'unsupported');
-      const { store, ...rest } = await fn(await readAliasStore());
-      await orca.storage.set(Aliases.ALIASES_KEY, store);
+      const { store: next, ...rest } = await fn(await readAliasStore());
+      await orca.storage.set(Aliases.ALIASES_KEY, next);
       return rest;
     });
     aliasWrite = run.catch(() => {});
     return run;
   }
-  // Collection 識別：connectionData.instanceId（Collection 的 ID）；取不到時只用網址
-  async function currentCollection(cfg) {
-    const id = await cached(`collection|${cfg.tfsUrl}|${cfg.authMode}`, 24 * 60 * 60 * 1000, async () => {
-      const conn = await fetchConnectionData(cfg);
-      return String(conn?.instanceId || '');
-    }).catch(() => '');
+  // Collection 識別：connectionData.instanceId（Collection 的 ID）；取不到時只用網址。
+  // 已確認過身分時直接使用，只讀快取時（network=false）用上次保存的值，不呼叫 TFS。
+  const collectionIds = new Map();
+  async function currentCollection(cfg, { network = true } = {}) {
+    const key = `${urlKey(cfg.tfsUrl)}|${cfg.authMode}`;
+    if (collectionIds.has(key)) return { id: collectionIds.get(key), url: cfg.tfsUrl };
+    const v = cfg.credKey && verified.get(cfg.credKey);
+    let id = v ? v.collectionId : '';
+    if (!id && cfg.credKey) id = (await store.getSession(cfg.credKey))?.collectionId || '';
+    if (!id && network) id = await fetchConnectionData(cfg).then((c) => String(c?.instanceId || '')).catch(() => '');
+    if (id || network) collectionIds.set(key, id);
     return { id, url: cfg.tfsUrl };
   }
-  async function withAliases(cfg, projects) {
-    const store = await readAliasStore();
-    if (!store.entries.length) return projects.map((p) => ({ ...p, alias: '' }));
-    return Aliases.applyAliases(projects, store, await currentCollection(cfg));
+  async function withAliases(cfg, projects, opts) {
+    const s = await readAliasStore();
+    if (!s.entries.length) return projects.map((p) => ({ ...p, alias: '' }));
+    return Aliases.applyAliases(projects, s, await currentCollection(cfg, opts));
   }
   async function aliasContext() {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const { projects } = await fetchProjectsCatalog(cfg, false);
     return { cfg, projects, coll: await currentCollection(cfg) };
   }
 
   handle('aliases.set', async (input = {}) => {
     const { cfg, projects, coll } = await aliasContext();
-    const res = await updateAliasStore((store) => Aliases.setAliases(store, coll, projects, input.changes));
+    const res = await updateAliasStore((s) => Aliases.setAliases(s, coll, projects, input.changes));
     return { ...res, projects: await withAliases(cfg, projects) };
   });
 
@@ -866,7 +1180,7 @@ export default function activate(orca) {
     const { cfg, projects, coll } = await aliasContext();
     let res;
     try {
-      res = await updateAliasStore((store) => Aliases.applyImport(store, coll, projects, input.data, {
+      res = await updateAliasStore((s) => Aliases.applyImport(s, coll, projects, input.data, {
         conflict: input.conflict === 'replace' ? 'replace' : 'keep',
         exclude: Array.isArray(input.exclude) ? input.exclude : []
       }));
@@ -877,7 +1191,7 @@ export default function activate(orca) {
   });
 
   handle('tfs.getWorkItemTypeStates', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const states = await fetchWorkItemTypeStates(cfg, input.project, input.type);
     return { states };
   });
@@ -887,44 +1201,48 @@ export default function activate(orca) {
     if (!Number.isInteger(id) || id <= 0) {
       throw makeError('缺少有效的工項 ID。', 'invalid_params');
     }
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const ancestors = await fetchWorkItemAncestors(cfg, id);
     return { ancestors };
   });
 
-  // 篩選選項：依查詢的專案動態取得工項類型與狀態（跨專案合併、去重），不寫死類型
+  const budgetOf = (v, def, max) => clampInt(v, 0, max, def);
+  const strArr = (v) => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
+
+  // 篩選選項：依查詢的專案動態取得工項類型與狀態（跨專案合併、去重），不寫死類型。
+  // 已快取的專案不限數量；尚未快取的專案每次同步載入一批，其餘背景載入（pending），面板可「繼續載入」。
   handle('tfs.listFilterOptions', async (input = {}) => {
-    const cfg = await loadConfig(orca);
-    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
-    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
-    const typeScope = metaProjects(cfg, wanted, projects, TYPE_PROJECT_CAP);
-    const t = await collectTypes(cfg, typeScope.list);
-    const selTypes = Array.isArray(input.types) ? input.types.map(String).filter(Boolean) : [];
-    const stateScope = metaProjects(cfg, typeScope.list, projects, STATE_PROJECT_CAP);
-    const st = await collectStates(cfg, selTypes, t.byProject, stateScope.list);
+    const cfg = await ctx();
+    const { projects } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projects: cachedProjects }; });
+    const scope = metaProjects(cfg, strArr(input.projects), projects, strArr(input.priority));
+    const t = await collectTypes(cfg, scope.list, { budget: budgetOf(input.budget, TYPE_SYNC_BUDGET, 500) });
+    const selTypes = strArr(input.types);
+    const loadedProjects = scope.list.filter((p) => t.byProject.has(p));
+    const st = await collectStateTable(cfg, selTypes, t.byProject, loadedProjects, { budget: budgetOf(input.budget, STATE_SYNC_BUDGET, 2000) * (input.budget ? 4 : 1) });
     t.types.sort((a, b) => b.projects - a.projects || a.name.localeCompare(b.name, 'zh-Hant'));
     return {
       types: t.types,
       states: st.states,
       hiddenTypes: t.hidden,
-      projectCount: typeScope.total,
-      typeProjects: typeScope.list.length,
-      stateProjects: stateScope.list,
-      partial: typeScope.partial || typeScope.list.length > stateScope.list.length,
+      projectCount: scope.total,
+      typeProjects: loadedProjects.length,
+      pending: t.pending.length,
+      statePending: st.pending,
+      partial: t.pending.length > 0 || st.pending > 0 || t.errors.length > 0,
       errors: t.errors
     };
   });
 
-  // 人員搜尋（指派對象、建立者）：輸入至少 2 個字才向 TFS 查詢，最多 20 筆
+  // 人員搜尋（指派對象、建立者）：輸入至少 2 個字才向 TFS 查詢，最多 20 筆；結果快取 30 分鐘
   handle('tfs.searchPeople', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     return searchPeople(cfg, input.text);
   });
 
   // 目前登入者（顯示用；查詢條件一律用 WIQL 的 @Me）
   handle('tfs.getMe', async () => {
-    const cfg = await loadConfig(orca);
-    return cached(`me|${cfg.tfsUrl}|${cfg.authMode}`, META_TTL_MS, async () => {
+    const cfg = await ctx();
+    return meta(cfg, 'me', 'me', async () => {
       const conn = await fetchConnectionData(cfg);
       const u = conn?.authenticatedUser || {};
       const raw = prop(u, 'Account');
@@ -941,56 +1259,117 @@ export default function activate(orca) {
     });
   });
 
-  // Iteration／Area 路徑選項
+  // Iteration／Area 路徑選項：已快取的專案全部列出；尚未快取的同步載入一批，其餘背景載入
+  async function perProject(cfg, input, kind, loader) {
+    const { projects } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projects: cachedProjects }; });
+    const scope = metaProjects(cfg, strArr(input.projects), projects, strArr(input.priority));
+    const budget = budgetOf(input.budget, PATH_SYNC_BUDGET, 500);
+    const cachedNames = new Set();
+    await Promise.all(scope.list.map(async (p) => { if (await metaPeek(cfg, kind.kind, kind.key(p))) cachedNames.add(p); }));
+    const missing = scope.list.filter((p) => !cachedNames.has(p));
+    const now = [...scope.list.filter((p) => cachedNames.has(p)), ...missing.slice(0, budget)];
+    const pending = missing.slice(budget);
+    const out = new Map();
+    const failed = await mapSettled(now, 4, async (p) => { out.set(p, await loader(p)); });
+    if (pending.length) warmProjects(cfg, kind.kind, pending, (p) => loader(p, { limit: (fn) => fn() }));
+    return { scope, out, pending, errors: failed.map((f) => ({ project: f.item, message: f.error.message })) };
+  }
+
   handle('tfs.listPaths', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const kind = input.kind === 'areas' ? 'areas' : 'iterations';
-    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
-    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
-    const scope = metaProjects(cfg, wanted, projects, PATH_PROJECT_CAP);
-    const out = [];
-    const errors = [];
-    await mapLimit(scope.list, 6, async (p) => {
-      try { out.push({ project: p, paths: await fetchPaths(cfg, p, kind) }); } catch (e) { errors.push({ project: p, message: e.message }); }
-    });
-    out.sort((a, b) => scope.list.indexOf(a.project) - scope.list.indexOf(b.project));
-    return { kind, projects: out, partial: scope.partial, projectCount: scope.total, errors };
+    const group = kind === 'areas' ? 'Areas' : 'Iterations';
+    const r = await perProject(cfg, input, { kind: 'paths', key: (p) => `${projectKey(p)}|${group}` }, (p, o) => fetchPaths(cfg, p, kind, o));
+    const out = r.scope.list.filter((p) => r.out.has(p)).map((p) => ({ project: p, paths: r.out.get(p) }));
+    return { kind, projects: out, partial: r.pending.length > 0, pending: r.pending.length, projectCount: r.scope.total, errors: r.errors };
   });
 
   // 標籤選項；伺服器不提供標籤清單時回傳 supported:false（面板改為直接輸入標籤）
   handle('tfs.listTags', async (input = {}) => {
-    const cfg = await loadConfig(orca);
-    const { projects } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projects: cachedProjects }));
-    const wanted = Array.isArray(input.projects) ? input.projects.map(String).filter(Boolean) : [];
-    const scope = metaProjects(cfg, wanted, projects, PATH_PROJECT_CAP);
+    const cfg = await ctx();
+    const idOf = (p) => cachedProjects.find((x) => x.name === p)?.id;
+    const r = await perProject(cfg, input, { kind: 'tags', key: (p) => projectKey(p) }, (p, o) => fetchTags(cfg, p, idOf(p), o));
     const tags = new Map();
-    const errors = [];
-    let ok = 0;
-    await mapLimit(scope.list, 6, async (p) => {
-      try {
-        const r = await fetchTags(cfg, p, projects.find((x) => x.name === p)?.id);
-        ok++;
-        for (const t of r.tags) if (!tags.has(t.toLowerCase())) tags.set(t.toLowerCase(), t);
-      } catch (e) {
-        errors.push({ project: p, message: e.message });
-      }
-    });
+    for (const v of r.out.values()) for (const t of v.tags) if (!tags.has(t.toLowerCase())) tags.set(t.toLowerCase(), t);
     return {
-      supported: ok > 0 || scope.list.length === 0,
+      supported: r.out.size > 0 || r.scope.list.length === 0 || r.pending.length > 0,
       tags: [...tags.values()].sort((a, b) => a.localeCompare(b, 'zh-Hant')),
-      partial: scope.partial,
-      errors
+      partial: r.pending.length > 0,
+      pending: r.pending.length,
+      projectCount: r.scope.total,
+      errors: r.errors
     };
   });
 
+  // ---- 工項清單（SWR）----
+  // 每個查詢的結果（排序後的完整 id 清單＋已載入的工項）依「命名空間＋正規化查詢條件」保存；
+  // 面板先用 cache.peekList 立即顯示，再以 tfs.listWorkItems 背景更新；載入更多用 tfs.loadMore。
+  const listMemo = new Map(); // token -> { ns, key, ids, loadedIds:Set }（最近的查詢，載入更多用）
+  const LIST_MEMO_MAX = 20;
+
+  async function fetchDetails(cfg, ids, projectMap, fields = LIST_FIELDS) {
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += WORK_ITEMS_BATCH) chunks.push(ids.slice(i, i + WORK_ITEMS_BATCH));
+    const batches = await mapLimit(chunks, DETAIL_CONCURRENCY, (chunk) =>
+      tfsRequest(cfg, `_apis/wit/workitems?ids=${chunk.join(',')}&fields=${encodeURIComponent(fields)}&api-version=${encodeURIComponent(cfg.apiVersion)}`)
+    );
+    const byId = new Map();
+    for (const batchRes of batches) {
+      for (const item of batchRes?.value || []) byId.set(item.id, normalizeWorkItem(cfg, item, projectMap));
+    }
+    return ids.map((id) => byId.get(id)).filter(Boolean);
+  }
+
+  // 最近被建立或更新的工項（overlay）：讀取舊的清單快取時套用，避免顯示更新前的內容
+  async function readOverlay(cfg) {
+    if (!cfg.ns) return { items: {} };
+    const hit = await store.get(cfg.ns, 'overlay', 'recent').catch(() => null);
+    return hit?.data && typeof hit.data === 'object' ? hit.data : { items: {} };
+  }
+  async function writeOverlay(cfg, item, kind) {
+    if (!cfg.ns || !item?.id) return;
+    const o = await readOverlay(cfg);
+    const items = { ...(o.items || {}) };
+    items[item.id] = { item, kind, at: Date.now() };
+    const keep = Object.entries(items).sort((a, b) => b[1].at - a[1].at).slice(0, 200);
+    await store.set(cfg.ns, 'overlay', 'recent', { items: Object.fromEntries(keep), at: Date.now() });
+    await store.set(cfg.ns, 'item', String(item.id), item);
+  }
+
+  function rememberList(token, entry) {
+    listMemo.delete(token);
+    listMemo.set(token, entry);
+    while (listMemo.size > LIST_MEMO_MAX) listMemo.delete(listMemo.keys().next().value);
+  }
+
+  async function saveList(cfg, key, data) {
+    const ns = await nsForWrite(cfg);
+    if (!ns) return;
+    await store.set(ns, 'list', key, data, { savedAt: data.syncedAt });
+  }
+
   handle('tfs.listWorkItems', async (input = {}) => {
-    const cfg = await loadConfig(orca);
-    const { projects, projectMap } = await fetchProjectsCatalog(cfg, false).catch(() => ({
-      projects: cachedProjects,
-      projectMap: cachedProjectMap
-    }));
+    const cfg = await ctx();
+    const { projects, projectMap } = await fetchProjectsCatalog(cfg, false).catch((e) => {
+      if (isAuthFailure(e)) throw e;
+      return { projects: cachedProjects, projectMap: cachedProjectMap };
+    });
 
     const q = normalizeListInput(input, cfg);
+    const key = canonicalQueryKey(q);
+    const token = store.hashOf('list', key);
+    const paged = Number(input.pageSize) > 0;
+    // 載入筆數：分頁模式為「每頁筆數」與「目前已載入筆數」較大者（背景更新時保留已載入的範圍），上限為設定的最多載入數
+    const want = paged
+      ? Math.min(cfg.maxLoadedItems, Math.max(clampInt(input.pageSize, 1, MAX_LOADED_MAX, cfg.pageSize), clampInt(input.keepLoaded, 0, MAX_LOADED_MAX, 0)))
+      : cfg.maxLoadedItems;
+    const syncedAt = Date.now();
+    let keep = want;
+    if (paged && input.keepCached && cfg.ns) {
+      const prev = await store.get(cfg.ns, 'list', key).catch(() => null);
+      const n = prev?.data?.v === LIST_CACHE_VERSION && Array.isArray(prev.data.items) ? prev.data.items.length : 0;
+      keep = Math.min(cfg.maxLoadedItems, Math.max(want, n));
+    }
 
     // #ID 精確查詢：不套用專案、類型、狀態、指派篩選，直接以使用者的 TFS 權限讀取該筆。
     // 找不到或沒有權限（404／403）時回傳空結果，不當成連線錯誤。
@@ -1005,22 +1384,32 @@ export default function activate(orca) {
           `_apis/wit/workitems/${targetId}?fields=${encodeURIComponent(WORK_ITEM_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`
         );
       } catch (err) {
-        if (!/HTTP 40[34]/.test(err.message || '')) throw err;
+        if (isAuthFailure(err) || !/HTTP 40[34]/.test(err.message || '')) throw err;
         notFound = true;
       }
       const found = item ? [normalizeWorkItem(cfg, item, projectMap)] : [];
-      return { items: found, projects: await withAliases(cfg, projects), total: found.length, loaded: found.length, truncated: false, exactId: targetId, notFound };
+      const res = { items: found, total: found.length, loaded: found.length, truncated: false, hasMore: false, exactId: targetId, notFound, syncedAt, token, v: LIST_CACHE_VERSION };
+      if (found.length) store.set(cfg.ns, 'item', String(targetId), found[0]).catch(() => {});
+      saveList(cfg, key, { ...res, ids: found.map((i) => i.id) }).catch(() => {});
+      return { ...res, projects: await withAliases(cfg, projects) };
     }
 
-    // 類型與狀態分類依查詢的專案動態取得（類型不限時排除各專案的隱藏類型）
-    const typeScope = metaProjects(cfg, q.projects, projects, TYPE_PROJECT_CAP);
+    // 類型與狀態分類依查詢的專案動態取得（類型不限時排除各專案的隱藏類型）。
+    // 狀態依「專案 × 類型」判斷，不假設同名類型在所有專案相同；沒有資料的專案明確降級為常見名稱判斷。
+    const typeScope = metaProjects(cfg, q.projects, projects);
     const typeMeta = await collectTypes(cfg, typeScope.list);
-    let stateInfo = new Map();
+    let stateTable = new Map();
+    let coverage = null;
     if (!q.states.length && q.stateMode !== 'all') {
-      const stateScope = metaProjects(cfg, typeScope.list, projects, STATE_PROJECT_CAP);
-      stateInfo = (await collectStates(cfg, q.types, typeMeta.byProject, stateScope.list)).stateInfo;
+      const known = typeScope.list.filter((p) => typeMeta.byProject.has(p));
+      stateTable = (await collectStateTable(cfg, q.types, typeMeta.byProject, known)).table;
     }
-    const query = buildWiql(q, stateInfo, { hiddenTypes: typeMeta.hidden });
+    const query = buildWiql(q, new Map(), {
+      hiddenTypes: typeMeta.hidden,
+      stateTable,
+      scopeProjects: typeScope.list,
+      onCoverage: (c) => { coverage = c; }
+    });
 
     // 單一專案用專案層級端點；多個或全部專案用 Collection 層級端點
     const wiqlPath = q.projects.length === 1
@@ -1032,40 +1421,121 @@ export default function activate(orca) {
       body: { query }
     });
 
-    // WIQL 在伺服器端依選擇的欄位排序，所以截斷時留下的是「全部符合工項」排序後的前 N 筆
+    // WIQL 在伺服器端依選擇的欄位排序，所以只載入前 N 筆時，留下的是「全部符合工項」排序後的前 N 筆
     const ids = (wiqlRes?.workItems || []).map((w) => w.id);
     const total = ids.length;
-    // 恰好等於查詢上限，代表實際可能更多（伺服器已在上限截斷）
+    // 恰好等於查詢上限，代表實際可能更多（伺服器已在上限截斷），此時不顯示推測的總數
     const queryLimitReached = total >= WIQL_MAX_IDS;
-    const base = { projects: await withAliases(cfg, projects), sort: q.sort, stateMode: q.stateMode, sortedBy: 'server', filteredBy: 'server' };
-    if (total === 0) {
-      return { ...base, items: [], total: 0, loaded: 0, truncated: false };
-    }
-
-    const loadIds = ids.slice(0, cfg.maxLoadedItems);
-    const chunks = [];
-    for (let i = 0; i < loadIds.length; i += WORK_ITEMS_BATCH) chunks.push(loadIds.slice(i, i + WORK_ITEMS_BATCH));
-    const batches = await mapLimit(chunks, DETAIL_CONCURRENCY, (chunk) =>
-      tfsRequest(
-        cfg,
-        `_apis/wit/workitems?ids=${chunk.join(',')}&fields=${encodeURIComponent(WORK_ITEM_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`
-      )
-    );
-
-    const byId = new Map();
-    for (const batchRes of batches) {
-      for (const item of batchRes?.value || []) byId.set(item.id, normalizeWorkItem(cfg, item, projectMap));
-    }
-    const ordered = loadIds.map((id) => byId.get(id)).filter(Boolean);
-    return {
+    const stateCoverage = coverage && coverage.fallback.length
+      ? { fallback: coverage.fallback.slice(0, 50), fallbackCount: coverage.fallback.length, known: coverage.known.length }
+      : null;
+    const base = {
+      sort: q.sort, stateMode: q.stateMode, sortedBy: 'server', filteredBy: 'server', syncedAt, token, v: LIST_CACHE_VERSION,
+      ...(stateCoverage ? { stateCoverage } : {})
+    };
+    const items = total ? await fetchDetails(cfg, ids.slice(0, keep), projectMap) : [];
+    const res = {
       ...base,
-      items: ordered,
+      items,
       total,
-      loaded: ordered.length,
+      loaded: items.length,
       limit: cfg.maxLoadedItems,
-      truncated: total > ordered.length || queryLimitReached,
+      pageSize: paged ? clampInt(input.pageSize, 1, MAX_LOADED_MAX, cfg.pageSize) : null,
+      hasMore: total > items.length && items.length < cfg.maxLoadedItems,
+      truncated: total > items.length || queryLimitReached,
       ...(queryLimitReached ? { queryLimitReached: true } : {})
     };
+    rememberList(token, { ns: cfg.ns, key, ids });
+    if (!cfg.ns && cfg.nsReady) cfg.nsReady.then((ns) => { if (ns) rememberList(token, { ns, key, ids }); });
+    saveList(cfg, key, { ...res, ids }).catch(() => {});
+    return { ...res, projects: await withAliases(cfg, projects) };
+  });
+
+  // 只讀快取：立即回傳相同查詢條件上次的結果（不呼叫 TFS），沒有就回傳 hit:false
+  handle('cache.peekList', async (input = {}) => {
+    const cfg = await ctx({ network: false });
+    if (!cfg.ns) return { hit: false, reason: cfg.cacheEnabled ? 'no-session' : 'disabled' };
+    const q = normalizeListInput(input, cfg);
+    const key = canonicalQueryKey(q);
+    const hit = await store.get(cfg.ns, 'list', key);
+    if (!hit || hit.data?.v !== LIST_CACHE_VERSION) return { hit: false, reason: 'miss' };
+    const { ids, ...data } = hit.data;
+    // 套用最近更新過的工項（overlay），並標示快取是否在更新之後就沒有重新整理過
+    const overlay = await readOverlay(cfg);
+    let invalidated = false;
+    const items = (data.items || []).map((it) => {
+      const o = overlay.items?.[it.id];
+      if (o && o.at > hit.savedAt) { invalidated = true; return { ...it, ...o.item }; }
+      return it;
+    });
+    if (Object.values(overlay.items || {}).some((o) => o.kind === 'created' && o.at > hit.savedAt)) invalidated = true;
+    let projects = null;
+    const cat = await metaPeek(cfg, 'projects', 'catalog');
+    if (cat?.value) projects = await withAliases(cfg, cat.value, { network: false });
+    rememberList(data.token, { ns: cfg.ns, key, ids: ids || [] });
+    return { hit: true, ...data, items, projects, cachedAt: hit.savedAt, ageMs: hit.ageMs, invalidated, fromCache: true };
+  });
+
+  // 載入更多：依上次查詢（同一份排序後的 id 清單）繼續取得明細；Worker 重新啟動後也能從快取找回
+  handle('tfs.loadMore', async (input = {}) => {
+    const cfg = await ctx();
+    const token = String(input.token || '');
+    let memo = listMemo.get(token);
+    if ((!memo || memo.ns !== cfg.ns) && cfg.ns) {
+      const hit = await store.getByHash(cfg.ns, 'list', token);
+      if (hit?.data?.ids) { memo = { ns: cfg.ns, key: hit.key, ids: hit.data.ids }; rememberList(token, memo); }
+    }
+    if (!memo || memo.ns !== cfg.ns) throw makeError('清單已過期，請重新整理後再載入更多。', 'invalid_params');
+    const offset = clampInt(input.offset, 0, WIQL_MAX_IDS, 0);
+    const room = Math.max(0, cfg.maxLoadedItems - offset);
+    const count = Math.min(room, clampInt(input.count, 1, 1000, cfg.pageSize));
+    const { projectMap } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projectMap: cachedProjectMap }; });
+    const slice = memo.ids.slice(offset, offset + count);
+    const items = slice.length ? await fetchDetails(cfg, slice, projectMap) : [];
+    const loaded = offset + items.length;
+    // 快取同步保存新的載入範圍：下次開啟時顯示相同的筆數
+    if (cfg.ns) {
+      const hit = await store.get(cfg.ns, 'list', memo.key);
+      if (hit?.data && Array.isArray(hit.data.items) && hit.data.items.length === offset) {
+        const data = { ...hit.data, items: [...hit.data.items, ...items], loaded };
+        data.hasMore = data.total > loaded && loaded < cfg.maxLoadedItems;
+        await store.set(cfg.ns, 'list', memo.key, data, { savedAt: hit.savedAt }).catch(() => {});
+      }
+    }
+    return { items, offset, loaded, total: memo.ids.length, hasMore: memo.ids.length > loaded && loaded < cfg.maxLoadedItems, limit: cfg.maxLoadedItems };
+  });
+
+  // 工項詳情（含說明、重現步驟）：cacheOnly 只讀快取；否則向 TFS 取得並更新快取
+  handle('tfs.getWorkItem', async (input = {}) => {
+    const id = Number(input.id);
+    if (!Number.isInteger(id) || id <= 0) throw makeError('缺少有效的工項 ID。', 'invalid_params');
+    if (input.cacheOnly) {
+      const cfg = await ctx({ network: false });
+      const hit = cfg.ns ? await store.get(cfg.ns, 'item', String(id)) : null;
+      return hit ? { item: hit.data, cachedAt: hit.savedAt, fromCache: true } : { item: null };
+    }
+    const cfg = await ctx();
+    const { projectMap } = await fetchProjectsCatalog(cfg, false).catch((e) => { if (isAuthFailure(e)) throw e; return { projectMap: cachedProjectMap }; });
+    const raw = await tfsRequest(cfg, `_apis/wit/workitems/${id}?fields=${encodeURIComponent(WORK_ITEM_FIELDS)}&api-version=${encodeURIComponent(cfg.apiVersion)}`);
+    const item = normalizeWorkItem(cfg, raw, projectMap);
+    nsForWrite(cfg).then((ns) => ns && store.set(ns, 'item', String(id), item)).catch(() => {});
+    return { item, cachedAt: Date.now(), fromCache: false };
+  });
+
+  // ---- 快取管理 ----
+  handle('cache.stats', async () => {
+    await config();
+    const st = await store.stats();
+    return { ...st, dir: st.dir };
+  });
+
+  // 清除快取：只刪除快取資料；專案別名、收藏、排序與其他偏好存在外掛儲存區，不受影響
+  handle('cache.clear', async () => {
+    await store.clear();
+    clearMetaCache();
+    verified.clear();
+    listMemo.clear();
+    return { ok: true, stats: await store.stats() };
   });
 
   // ---- 個人查詢偏好（只存在本機的外掛儲存區，不傳送到外部服務） ----
@@ -1103,7 +1573,7 @@ export default function activate(orca) {
   }
 
   handle('tfs.createWorkItem', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const targetProject = String(input.project || cfg.project || '').trim();
     if (!targetProject || targetProject === '__ALL__') {
       throw makeError('請選擇要建立工項的目標專案。', 'invalid_params');
@@ -1171,6 +1641,8 @@ export default function activate(orca) {
 
     const { projectMap } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projectMap: cachedProjectMap }));
     const normalized = normalizeWorkItem(cfg, created, projectMap);
+    // 快取：記錄新建立的工項，舊的清單快取顯示時會標示需重新整理
+    await writeOverlay(cfg, normalized, 'created').catch(() => {});
     orca.host.call('notifications.show', {
       title: `已建立 TFS ${normalized.type} #${normalized.id} (${normalized.projectLabel})`,
       body: normalized.title
@@ -1180,7 +1652,7 @@ export default function activate(orca) {
   });
 
   handle('tfs.updateWorkItem', async (input = {}) => {
-    const cfg = await loadConfig(orca);
+    const cfg = await ctx();
     const id = Number(input.id);
     if (!Number.isInteger(id) || id <= 0) {
       throw makeError('無效的工項 ID。', 'invalid_params');
@@ -1215,7 +1687,10 @@ export default function activate(orca) {
     );
 
     const { projectMap } = await fetchProjectsCatalog(cfg, false).catch(() => ({ projectMap: cachedProjectMap }));
-    return { item: normalizeWorkItem(cfg, updated, projectMap) };
+    const item = normalizeWorkItem(cfg, updated, projectMap);
+    // 快取：更新後的內容覆蓋舊的清單快取與詳情快取
+    await writeOverlay(cfg, item, 'updated').catch(() => {});
+    return { item };
   });
 
   handle('tfs.listCurrentAgents', async () => {
@@ -1233,8 +1708,14 @@ export default function activate(orca) {
   // 把工項內容「放進」Agent 的輸入框但不送出，由使用者確認後自行按 Enter。
   // 有指定現有終端機就送給它；否則開新的 CLI。
   handle('tfs.launchAgent', async (input = {}) => {
-    const cfg = await loadConfig(orca);
-    const cleanDesc = stripHtml(input.reproSteps || input.description || '');
+    const cfg = await ctx();
+    // 清單不含說明欄位；面板未帶說明時向 TFS 讀取（失敗就略過）
+    let descSrc = input.reproSteps || input.description || '';
+    if (!descSrc && Number(input.id) > 0 && !input.descriptionLoaded) {
+      const raw = await tfsRequest(cfg, `_apis/wit/workitems/${Number(input.id)}?fields=${encodeURIComponent('System.Description,Microsoft.VSTS.TCM.ReproSteps')}&api-version=${encodeURIComponent(cfg.apiVersion)}`).catch(() => null);
+      descSrc = raw?.fields?.['Microsoft.VSTS.TCM.ReproSteps'] || raw?.fields?.['System.Description'] || '';
+    }
+    const cleanDesc = stripHtml(descSrc);
     const projPart = input.projectLabel
       ? `${input.projectLabel}${input.projectName && input.projectLabel !== input.projectName ? ` (${input.projectName})` : ''}`
       : '';

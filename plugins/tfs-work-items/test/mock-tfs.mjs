@@ -212,7 +212,8 @@ function itemFields(it) {
     ...(it.createdBy ? { 'System.CreatedBy': it.createdBy } : {}),
     'System.IterationPath': it.iteration || it.project,
     'System.AreaPath': it.area || it.project,
-    ...(it.tags ? { 'System.Tags': it.tags } : {})
+    ...(it.tags ? { 'System.Tags': it.tags } : {}),
+    ...(it.description ? { 'System.Description': it.description } : {})
   };
 }
 
@@ -249,11 +250,14 @@ export const DEFAULT_TYPES = [
  * - tagsApi：'wit'（預設）| 'tagging'（舊版）| 'none'
  * - collectionId：connectionData 的 instanceId（Collection ID；null 模擬沒有回傳）
  * - meAccountNoDomain：connectionData 的 Account 不含網域（內部部署 TFS 實測如此）
+ * - control（第三階段）：可在測試中途改變的行為
+ *     authFail：所有請求回傳 401；offline：直接中斷連線；userId／collectionId：connectionData 回傳的身分與 Collection
+ *     typesIncludeStates：workitemtypes 回應內含 states（新版 TFS）
  */
 export async function startMockTfs({
   items = makeItems(), onRequest, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
   hiddenTypes = ['Shared Steps'], categories = true, identityPicker = true, identities = true, tagsApi = 'wit', today = MOCK_TODAY, meAccountNoDomain = false,
-  collectionId = '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'
+  collectionId = '0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', control = {}
 } = {}) {
   const log = [];
   const server = http.createServer(async (req, res) => {
@@ -272,6 +276,11 @@ export async function startMockTfs({
       res.end(b);
     };
     const p = url.pathname.replace(COLLECTION, '');
+    if (control.offline) { req.socket.destroy(); return; }
+    if (control.authFail) {
+      res.writeHead(401, { 'Content-Type': 'text/plain', 'WWW-Authenticate': 'Basic realm="mock"' });
+      return res.end('Unauthorized');
+    }
 
     if (p === '/_apis/projects') {
       const names = [...new Set(items.map((i) => i.project))];
@@ -287,7 +296,10 @@ export async function startMockTfs({
     if (wt) {
       const proj = decodeURIComponent(wt[1]);
       const list = (projectTypes[proj] || types || DEFAULT_TYPES).map((t) => (typeof t === 'string' ? { name: t } : t));
-      return json(200, { value: list.map((t) => ({ name: t.name, color: t.color, isDisabled: false })) });
+      return json(200, { value: list.map((t) => ({
+        name: t.name, color: t.color, isDisabled: false,
+        ...(control.typesIncludeStates ? { states: (stateMeta[`${proj}|${t.name}`] || stateMeta[proj] || STATE_META).map((s) => ({ name: s.name, category: s.category, color: 'b2b2b2' })) } : {})
+      })) });
     }
     const wc = /^\/([^/]+)\/_apis\/wit\/workitemtypecategories$/.exec(p);
     if (wc) {
@@ -356,7 +368,8 @@ export async function startMockTfs({
       ] });
     }
     if (p === '/_apis/connectionData') {
-      return json(200, { instanceId: collectionId || undefined, deploymentId: 'dep-0001', authenticatedUser: { id: 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
+      const cid = control.collectionId !== undefined ? control.collectionId : collectionId;
+      return json(200, { instanceId: cid || undefined, deploymentId: 'dep-0001', authenticatedUser: { id: control.userId || 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
     }
     if (/\/_apis\/wit\/wiql$/.test(p) && req.method === 'POST') {
       const { query } = JSON.parse(body);
@@ -373,11 +386,33 @@ export async function startMockTfs({
       return json(200, { workItems: rows.map((r) => ({ id: r.id })) });
     }
     const single = /^\/_apis\/wit\/workitems\/(\d+)$/.exec(p);
+    // 更新工項（JSON Patch）：只支援測試需要的欄位
+    if (single && req.method === 'PATCH') {
+      const it = items.find((i) => i.id === Number(single[1]));
+      if (!it) return json(404, { message: 'TF401232: 找不到工項' });
+      for (const op of JSON.parse(body)) {
+        if (op.path === '/fields/System.State') it.state = op.value;
+        if (op.path === '/fields/System.Title') it.title = op.value;
+      }
+      it.changed = new Date().toISOString();
+      return json(200, { id: it.id, rev: 2, fields: itemFields(it) });
+    }
+    const create = /^\/([^/]+)\/_apis\/wit\/workitems\/\$([^/]+)$/.exec(p);
+    if (create && req.method === 'POST') {
+      const fields = Object.fromEntries(JSON.parse(body).map((op) => [op.path.replace('/fields/', ''), op.value]));
+      const it = {
+        id: Math.max(0, ...items.map((i) => i.id)) + 1, project: decodeURIComponent(create[1]), type: decodeURIComponent(create[2]),
+        state: '已提議', title: fields['System.Title'], changed: new Date().toISOString(), created: new Date().toISOString(),
+        ...(fields['System.Description'] ? { description: fields['System.Description'] } : {})
+      };
+      items.unshift(it);
+      return json(200, { id: it.id, rev: 1, fields: itemFields(it) });
+    }
     if (single) {
       const it = items.find((i) => i.id === Number(single[1]));
       if (!it) return json(404, { message: 'TF401232: 找不到工項' });
       if (it.forbidden) return json(403, { message: 'TF237088: 沒有權限讀取工項' });
-      return json(200, { id: it.id, rev: 1, fields: itemFields(it) });
+      return json(200, { id: it.id, rev: 1, fields: pickFields(itemFields(it), url.searchParams.get('fields')) });
     }
     if (p === '/_apis/wit/workitems') {
       const ids = String(url.searchParams.get('ids') || '').split(',').filter(Boolean).map(Number);
@@ -387,7 +422,7 @@ export async function startMockTfs({
         count: ids.length,
         value: ids.filter((i) => byId.has(i)).map((i) => {
           const it = byId.get(i);
-          return { id: it.id, rev: 1, fields: itemFields(it) };
+          return { id: it.id, rev: 1, fields: pickFields(itemFields(it), url.searchParams.get('fields')) };
         })
       });
     }
@@ -397,7 +432,15 @@ export async function startMockTfs({
   return {
     url: `http://127.0.0.1:${server.address().port}${COLLECTION}`,
     items,
+    control,
     log,
     close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(r); })
   };
+}
+
+// 與真實伺服器相同：有指定 fields 時只回傳這些欄位
+function pickFields(fields, list) {
+  if (!list) return fields;
+  const want = new Set(String(list).split(','));
+  return Object.fromEntries(Object.entries(fields).filter(([k]) => want.has(k)));
 }

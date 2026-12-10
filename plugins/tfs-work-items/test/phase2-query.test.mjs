@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 // 第二階段：多選查詢、狀態分類、#ID 精確查詢、排序、指派對象、偏好保存（Worker，模擬 TFS）
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';

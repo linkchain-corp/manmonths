@@ -257,8 +257,63 @@
       autoLink: p.autoLink !== false,
       advOpen: p.advOpen === true, // 進階篩選區預設收合
       // 最近選過的人員（只存名稱、帳號、Email，方便下次一鍵選取）
-      recentPeople: (Array.isArray(p.recentPeople) ? p.recentPeople : []).map(normalizePerson).filter(Boolean).slice(0, MAX_RECENT_PEOPLE)
+      recentPeople: (Array.isArray(p.recentPeople) ? p.recentPeople : []).map(normalizePerson).filter(Boolean).slice(0, MAX_RECENT_PEOPLE),
+      // 第三階段：專案自訂順序（完整順序，含目前沒有顯示的專案；空陣列＝預設依名稱排序）與分組方式
+      projectOrder: strList(p.projectOrder, MAX_ORDER),
+      groupBy: p.groupBy === 'none' ? 'none' : 'project'
     };
+  }
+
+  // ---- 專案自訂順序（與工項排序分開保存） ----
+  const MAX_ORDER = 3000;
+
+  /**
+   * 完整的專案順序：已保存的順序（暫時不存在的專案仍保留位置）＋尚未排序的專案（依顯示名稱附加在最後）。
+   * saved 為空時就是預設順序（依顯示名稱）。
+   */
+  function effectiveProjectOrder(saved, names, labelOf = (n) => n) {
+    const out = [];
+    const seen = new Set();
+    for (const n of Array.isArray(saved) ? saved : []) {
+      if (typeof n === 'string' && n && !seen.has(n)) { seen.add(n); out.push(n); }
+    }
+    const rest = [...new Set((names || []).filter((n) => typeof n === 'string' && n && !seen.has(n)))];
+    rest.sort((a, b) => String(labelOf(a)).localeCompare(String(labelOf(b)), 'zh-Hant') || a.localeCompare(b));
+    return out.concat(rest);
+  }
+
+  /**
+   * 只調整目前看得到的專案：看得到的專案依新順序填回它們原本在完整順序中的位置，其他專案位置不變。
+   * 例：完整 C,D,B,A；畫面 C,A；拖成 A,C → A,D,B,C
+   */
+  function reorderVisible(full, visibleNew) {
+    const vis = new Set(visibleNew);
+    const base = full.slice();
+    for (const n of visibleNew) if (!base.includes(n)) base.push(n);
+    const slots = [];
+    base.forEach((n, i) => { if (vis.has(n)) slots.push(i); });
+    const out = base.slice();
+    slots.forEach((slot, i) => { out[slot] = visibleNew[i]; });
+    return out;
+  }
+
+  /** 把 name 移到 list 的 index 位置（index 以移除後的清單計算），回傳新陣列 */
+  function moveInOrder(list, name, index) {
+    const arr = list.filter((n) => n !== name);
+    const i = Math.max(0, Math.min(arr.length, Number(index) || 0));
+    arr.splice(i, 0, name);
+    return arr;
+  }
+
+  /** 依完整順序排列群組鍵；不在順序中的放最後（依顯示名稱） */
+  function sortByOrder(keys, full, labelOf = (n) => n) {
+    const pos = new Map(full.map((n, i) => [n, i]));
+    return keys.slice().sort((a, b) => {
+      const pa = pos.has(a) ? pos.get(a) : Infinity;
+      const pb = pos.has(b) ? pos.get(b) : Infinity;
+      if (pa !== pb) return pa - pb;
+      return String(labelOf(a)).localeCompare(String(labelOf(b)), 'zh-Hant') || String(a).localeCompare(String(b));
+    });
   }
 
   /** 收藏／取消收藏，回傳新陣列 */
@@ -582,7 +637,11 @@
     parseExactId,
     queryKey,
     createSearchScheduler,
-    compareItems
+    compareItems,
+    effectiveProjectOrder,
+    reorderVisible,
+    moveInOrder,
+    sortByOrder
   };
   root.TfsUi = api;
 })(typeof window !== 'undefined' ? window : globalThis);

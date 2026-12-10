@@ -276,8 +276,10 @@ try {
     await page.click('#btn-refresh');
     await settle();
     const note = await text('.list-note');
-    assert.match(note, /依「最後更新.」排序的前 50 筆/);
-    assert.match(await text('#list-scope'), /依最後更新.取前 50 筆/);
+    assert.match(note, /共 150 筆符合條件.*依「最後更新.」的前 50 筆/);
+    // 第三階段：分別顯示已載入與總數
+    assert.equal(await text('#list-count'), '已載入 50／150 筆');
+    assert.match(await text('#list-scope'), /共 150 筆符合，依最後更新./);
     h.settings.maxLoadedItems = 1000;
     await page.click('#btn-refresh');
     await settle();
@@ -542,8 +544,9 @@ try {
     await settle();
     const groups = await page.eval(`return [...document.querySelectorAll('.group')].map((g) => [g.dataset.key, [...g.classList].find((c) => c.startsWith('pc-'))]);`);
     assert.ok(groups.length >= 3, `分組數 ${groups.length}：${await text('#pk-project')} / ${await text('#pk-type')} / ${await text('#pk-state')} / ${await text('#pk-assignee')} / ${await text('#list-count')}`);
-    // 收藏的專案群組置頂
-    assert.equal(groups[0][0], 'Billing');
+    // 第三階段：收藏只影響專案選單，清單的專案順序預設依顯示名稱（自訂順序另外測試）
+    const labels = await page.eval(`return [...document.querySelectorAll('.group .g-label')].map((e) => e.textContent);`);
+    assert.deepEqual(labels, labels.slice().sort((a, b) => a.localeCompare(b, 'zh-Hant')));
     await page.click('#btn-collapse-all');
     assert.equal(await page.eval(`return document.querySelectorAll('.wi').length;`), 0);
     await page.click('#btn-expand-all');

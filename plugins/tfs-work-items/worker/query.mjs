@@ -289,11 +289,145 @@ function stateClause(q, stateInfo, typeList) {
 }
 
 /**
+ * 依「專案 × 工項類型」的狀態分類產生結案條件（第三階段）。
+ * 不同專案的同名類型可能有不同的狀態與分類（自訂 Process），所以不能把類型的狀態跨專案合併後一起判斷。
+ *
+ * stateTable：Map<專案名稱, Map<類型, { closed: string[], open: string[] }>>（已依 classifyTypeStates 分類）
+ * scopeProjects：查詢範圍內的專案（全部專案時是專案目錄）
+ *
+ * 產生方式：
+ * 1. 範圍內每個專案都有狀態資料，且沒有任何狀態「在某處是結案、在另一處是未結案」→ 單一條件（與舊版相同，最精簡）。
+ * 2. 否則依專案分組：結案狀態集合相同的專案合併成一組；專案內不同類型互相衝突時才依類型細分。
+ * 3. 沒有狀態資料的專案只用常見結案名稱判斷（降級），而且只影響那些專案，不會排除其他專案的工項。
+ * 回傳 { clause, coverage: { known: string[], fallback: string[], mode: 'simple'|'grouped' } }
+ */
+export function buildStateClause(q, stateTable, scopeProjects = []) {
+  const op = q.stateMode === 'open' ? 'NOT IN' : 'IN';
+  const lc = (s) => String(s).toLowerCase();
+  const scope = [];
+  const seenScope = new Set();
+  for (const p of q.projects.length ? q.projects : scopeProjects) {
+    if (p && !seenScope.has(lc(p))) { seenScope.add(lc(p)); scope.push(p); }
+  }
+  const tableKey = new Map([...stateTable.keys()].map((k) => [lc(k), k]));
+  const known = [];
+  const unknown = [];
+  const sets = new Map(); // 專案 -> { closed:Set, open:Set, perType: Map, consistent }
+  for (const p of scope) {
+    const types = stateTable.get(tableKey.get(lc(p)));
+    const pairs = types ? [...types.entries()].filter(([t, v]) => (!q.types.length || q.types.includes(t)) && v && (v.closed.length || v.open.length)) : [];
+    if (!pairs.length) { unknown.push(p); continue; }
+    known.push(p);
+    const closed = new Set();
+    const open = new Set();
+    for (const [, v] of pairs) { v.closed.forEach((x) => closed.add(x)); v.open.forEach((x) => open.add(x)); }
+    const consistent = ![...closed].some((x) => open.has(x));
+    // 沒有狀態資料的類型（或類型不限時的其他類型）：補上不是本專案未結案狀態的常見結案名稱
+    const missingTypes = q.types.length ? q.types.filter((t) => !pairs.some(([pt]) => pt === t)) : null;
+    const needFallback = !q.types.length || missingTypes.length > 0;
+    const extra = needFallback ? [...FALLBACK_CLOSED_STATES].filter((x) => !open.has(x)) : [];
+    sets.set(p, { closed, open, pairs, consistent, extra, missingTypes });
+  }
+
+  // 1) 全部已知、各專案一致、跨專案也沒有衝突 → 單一條件
+  if (!unknown.length && known.length) {
+    const allClosed = new Set();
+    const allOpen = new Set();
+    let ok = true;
+    for (const p of known) {
+      const s = sets.get(p);
+      if (!s.consistent) ok = false;
+      s.closed.forEach((x) => allClosed.add(x));
+      s.extra.forEach((x) => allClosed.add(x));
+      s.open.forEach((x) => allOpen.add(x));
+    }
+    if (ok && ![...allClosed].some((x) => allOpen.has(x))) {
+      return { clause: `[System.State] ${op} (${list([...allClosed])})`, coverage: { known, fallback: [], mode: 'simple' } };
+    }
+  }
+
+  // 2) 依專案分組
+  const parts = [];
+  const groups = new Map(); // 結案集合簽章 -> { projects, states }
+  for (const p of known) {
+    const s = sets.get(p);
+    if (s.consistent) {
+      const states = [...new Set([...s.closed, ...s.extra])].sort();
+      const sig = JSON.stringify(states);
+      if (!groups.has(sig)) groups.set(sig, { projects: [], states });
+      groups.get(sig).projects.push(p);
+      continue;
+    }
+    // 專案內同名狀態在不同類型的分類不同：依類型細分
+    const typeParts = s.pairs.map(([t, v]) => `([System.WorkItemType] = ${quote(t)} AND [System.State] ${op} (${list(v.closed.length ? v.closed : [...FALLBACK_CLOSED_STATES])}))`);
+    const fb = [...FALLBACK_CLOSED_STATES].filter((x) => !s.open.has(x));
+    if (!q.types.length) {
+      typeParts.push(`([System.WorkItemType] NOT IN (${list(s.pairs.map(([t]) => t))}) AND [System.State] ${op} (${list(fb.length ? fb : [...FALLBACK_CLOSED_STATES])}))`);
+    } else if (s.missingTypes.length) {
+      typeParts.push(`([System.WorkItemType] IN (${list(s.missingTypes)}) AND [System.State] ${op} (${list(fb.length ? fb : [...FALLBACK_CLOSED_STATES])}))`);
+    }
+    parts.push(`([System.TeamProject] = ${quote(p)} AND (${typeParts.join(' OR ')}))`);
+  }
+  for (const g of groups.values()) {
+    const proj = g.projects.length === 1 ? `[System.TeamProject] = ${quote(g.projects[0])}` : `[System.TeamProject] IN (${list(g.projects)})`;
+    parts.unshift(`(${proj} AND [System.State] ${op} (${list(g.states)}))`);
+  }
+  // 3) 沒有狀態資料的專案：常見結案名稱（降級）
+  const fallback = `[System.State] ${op} (${list([...FALLBACK_CLOSED_STATES])})`;
+  if (unknown.length) {
+    if (!known.length) return { clause: fallback, coverage: { known, fallback: unknown, mode: 'fallback' } };
+    if (q.projects.length) {
+      const proj = unknown.length === 1 ? `[System.TeamProject] = ${quote(unknown[0])}` : `[System.TeamProject] IN (${list(unknown)})`;
+      parts.push(`(${proj} AND ${fallback})`);
+    } else {
+      // 全部專案：專案目錄以外（或尚未載入）的專案也要涵蓋
+      parts.push(`([System.TeamProject] NOT IN (${list(known)}) AND ${fallback})`);
+    }
+  } else if (!q.projects.length && known.length) {
+    // 全部專案時，查詢期間新建立、目錄中還沒有的專案也要涵蓋
+    parts.push(`([System.TeamProject] NOT IN (${list(known)}) AND ${fallback})`);
+  }
+  if (!parts.length) return { clause: fallback, coverage: { known, fallback: unknown, mode: 'fallback' } };
+  return { clause: parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`, coverage: { known, fallback: unknown, mode: 'grouped' } };
+}
+
+/**
+ * 查詢條件的正規化鍵（快取用）：陣列排序、不分大小寫的欄位轉小寫，
+ * 相同條件不會因為選取順序不同而建立不同的快取。
+ */
+export function canonicalQueryKey(q) {
+  const lc = (a) => [...new Set((a || []).map((x) => String(x).toLowerCase()))].sort();
+  const people = (sel) => [sel.me ? 'me' : '', sel.none ? 'none' : '', ...sel.people.map(personKey).sort()].filter(Boolean).join(',');
+  const range = (r) => (r ? (r.preset === 'custom' ? `${r.from || ''}~${r.to || ''}` : r.preset) : '');
+  const exact = String(q.search || '').match(/^#\s*(\d{1,9})$|^(\d{1,9})$/);
+  if (exact) return JSON.stringify({ v: 1, id: Number(exact[1] || exact[2]) });
+  return JSON.stringify({
+    v: 1,
+    p: lc(q.projects),
+    t: lc(q.types),
+    m: q.states.length ? '' : q.stateMode,
+    s: lc(q.states),
+    a: people(q.assignees),
+    c: people(q.creators),
+    pr: [...q.priorities].sort(),
+    it: lc(q.iterations),
+    ar: lc(q.areas),
+    tg: lc(q.tags),
+    tm: q.tags.length > 1 ? q.tagMode : '',
+    cd: range(q.created),
+    ch: range(q.changed),
+    q: String(q.search || '').trim().toLowerCase(),
+    o: `${q.sort.field}:${q.sort.dir}`
+  });
+}
+
+/**
  * 組 WIQL。
  * stateInfo：Map<類型, { closed, open }> 各工項類型的狀態分類（依 category，含舊版名稱備援）。
  * options.hiddenTypes：類型不限時要排除的隱藏類型。
+ * options.stateTable／scopeProjects：依專案區分的狀態分類（第三階段）；有提供時優先使用。
  */
-export function buildWiql(q, stateInfo = new Map(), { hiddenTypes = [...HIDDEN_TYPES] } = {}) {
+export function buildWiql(q, stateInfo = new Map(), { hiddenTypes = [...HIDDEN_TYPES], stateTable = null, scopeProjects = [], onCoverage = null } = {}) {
   const conditions = [];
   if (q.projects.length === 1) conditions.push(`[System.TeamProject] = ${quote(q.projects[0])}`);
   else if (q.projects.length > 1) conditions.push(`[System.TeamProject] IN (${list(q.projects)})`);
@@ -310,7 +444,13 @@ export function buildWiql(q, stateInfo = new Map(), { hiddenTypes = [...HIDDEN_T
   } else if (q.states.length > 1) {
     conditions.push(`[System.State] IN (${list(q.states)})`);
   } else if (q.stateMode !== 'all') {
-    conditions.push(stateClause(q, stateInfo, q.types));
+    if (stateTable) {
+      const r = buildStateClause(q, stateTable, scopeProjects);
+      if (onCoverage) onCoverage(r.coverage);
+      conditions.push(r.clause);
+    } else {
+      conditions.push(stateClause(q, stateInfo, q.types));
+    }
   }
 
   const creator = identityClause('System.CreatedBy', q.creators, false);

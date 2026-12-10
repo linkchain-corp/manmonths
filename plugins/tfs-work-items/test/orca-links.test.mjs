@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 // Orca 專案自動關聯（使用 Mock Host：模擬 project.list / workspace.list / workspace.readContext 與 storage）
 // 注意：這裡是自動化測試的模擬資料，不代表實際 Orca 環境驗證結果。
 import { test } from 'node:test';

@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 // 第二階段追加：專案自訂別名（Worker 純邏輯 ＋ 透過模擬 TFS 的 handler）
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';

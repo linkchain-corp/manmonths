@@ -80,10 +80,10 @@ export function demoItems() {
   return items;
 }
 
-export async function startHarness({ items = demoItems(), storageFile, delay = null } = {}) {
+export async function startHarness({ items = demoItems(), storageFile, delay = null, cacheDir = null, control = {} } = {}) {
   const projectTypes = Object.fromEntries(Object.entries(PROJECT_TYPES).map(([k, v]) => [k, v.map(([name, color]) => ({ name, color }))]));
   const tfs = await startMockTfs({
-    items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10',
+    items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10', control,
     delay: (req, url, body) => (state.delay ? state.delay(req, url, body) : 0)
   });
   // 用真的本機 Git 儲存庫模擬 Orca 專案：shop-web 的 remote 指向模擬 TFS 的 WebShop 專案（測試自動偵測），
@@ -98,9 +98,13 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
   git(ORCA_PROJECTS[0].path, 'remote', 'add', 'origin', `${tfs.url}/WebShop/_git/shop-web`);
   git(ORCA_PROJECTS[1].path, 'remote', 'add', 'origin', tfs.url.replace('DefaultCollection', 'OtherCollection') + '/ERP/_git/erp-core');
   for (const w of ORCA_WORKSPACES) w.path = ORCA_PROJECTS.find((p) => p.id === w.projectId).path;
+  // 持久化快取放在測試用的暫存資料夾（同一個 harness 重新啟動 worker 時沿用，模擬重新開啟 Orca）
+  const cacheRoot = cacheDir || path.join(root, 'cache');
+  process.env.TFS_WORK_ITEMS_CACHE_DIR = cacheRoot;
   const state = {
     focused: 'ws-shop',
     delay,
+    pat: 'mock-pat',
     storage: new Map(storageFile && fs.existsSync(storageFile) ? Object.entries(JSON.parse(fs.readFileSync(storageFile, 'utf8'))) : []),
     sse: new Set(),
     workerEvents: new Map(),
@@ -122,7 +126,7 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
     mod.default({
       log() {},
       settings: { get: async (k) => (k ? settings[k] : { ...settings }), set: async (k, v) => { settings[k] = v; } },
-      secrets: { get: async () => 'mock-pat', set: async () => {}, delete: async () => {} },
+      secrets: { get: async () => state.pat, set: async (k, v) => { state.pat = v; }, delete: async () => { state.pat = null; } },
       storage: {
         get: async (k) => (state.storage.has(k) ? state.storage.get(k) : null),
         set: async (k, v) => { state.storage.set(k, v); persist(); }
@@ -231,6 +235,7 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       state.workerEvents.get('workspace.changed')?.({ context: w ? { workspaceId: w.id, branch: w.branch || '', displayName: w.name, terminals: [] } : null });
     },
     restartWorker: bootWorker,
+    cacheDir: cacheRoot,
     async close() {
       for (const r of state.sse) r.end();
       await new Promise((r) => server.close(r));

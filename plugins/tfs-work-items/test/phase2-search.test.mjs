@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 // 第二階段追加：完整工項搜尋與篩選（動態類型與狀態、人員搜尋、進階篩選），Worker ＋ 模擬 TFS
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -103,7 +104,12 @@ test('跨 Process 的未結案／已結案：類型不限時也正確，同名�
   assert.deepEqual(ids(open), idsOf(items.filter((i) => !closedOf(i))));
   assert.ok(open.items.some((i) => i.type === '客戶回報' && i.state === 'Done'), '自訂類型的 Done 是進行中，要出現在未結案');
   assert.ok(!open.items.some((i) => i.type !== '客戶回報' && i.state === 'Done'), 'Scrum 的 Done 已結案，不出現');
-  assert.match(lastWiql(tfs), /\[System\.WorkItemType\] = '客戶回報' AND \[System\.State\] NOT IN \('已結案'\)/);
+  // 第三階段：狀態依「專案 × 類型」判斷；CmmiProj 的已結案狀態不含 Done，ScrumProj 的含 Done
+  const w = lastWiql(tfs);
+  const cmmi = /\[System\.TeamProject\] = 'CmmiProj' AND \[System\.State\] NOT IN \(([^)]*)\)/.exec(w);
+  assert.ok(cmmi, w);
+  assert.ok(cmmi[1].includes("'已結案'") && !cmmi[1].includes("'Done'"), cmmi[1]);
+  assert.match(w, /'ScrumProj'\)? AND \[System\.State\] NOT IN \([^)]*'Done'/);
   const closed = await list({ assignee: 'all', stateMode: 'closed' });
   assert.deepEqual(ids(closed), idsOf(items.filter(closedOf)));
   const all = await list({ assignee: 'all', stateMode: 'all' });
