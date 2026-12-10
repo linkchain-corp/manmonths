@@ -222,6 +222,6 @@ test('設定頁區塊收合：預設全部展開，只保存字串清單；每�
   const html = read('index.html');
   const settings = html.slice(html.indexOf('id="view-settings"'), html.indexOf('id="view-create"'));
   const sections = [...settings.matchAll(/<div([^>]*)class="form-section"[^>]*>\s*<h3 class="form-section-title">([^<]+)<\/h3>/g)];
-  assert.ok(sections.length >= 7, `找到 ${sections.length} 個區塊`);
+  assert.ok(sections.length >= 5, `找到 ${sections.length} 個區塊`);
   for (const m of sections) assert.match(m[1], /id="[a-z-]+-section"/, `「${m[2]}」需要 id 才能記住收合狀態`);
 });

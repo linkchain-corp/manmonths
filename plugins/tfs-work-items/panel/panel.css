@@ -521,8 +521,8 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .alias-tools > .control { flex: 1 1 160px; min-width: 0; height: 26px; }
 .alias-tools .seg { height: 26px; }
 .alias-io { display: inline-flex; gap: 2px; margin-left: auto; }
-.alias-list { display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
-.alias-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; min-width: 0; }
+.alias-list { position: relative; display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+.alias-row { display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 4px; min-width: 0; }
 .alias-row + .alias-row { border-top: 1px solid var(--line-soft); }
 .alias-row.is-dirty { background: color-mix(in srgb, var(--ring) 8%, transparent); }
 .alias-row .pk-dot { flex: none; }
@@ -731,7 +731,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .g-handle:hover { color: var(--fg); }
 .g-handle .ic { width: 12px; height: 12px; }
 @media (hover: none) { .g-handle { opacity: 0.6; } }
-.grp.is-dragging, .order-row.is-dragging { opacity: 0.45; }
+.grp.is-dragging, .alias-row.is-dragging { opacity: 0.45; }
 body.is-sorting, body.is-sorting * { cursor: grabbing !important; user-select: none; }
 .drop-line {
   position: absolute;
@@ -771,20 +771,14 @@ body.is-sorting, body.is-sorting * { cursor: grabbing !important; user-select: n
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
 /* 設定頁：專案顯示順序 */
-.order-tools { display: flex; gap: 8px; align-items: center; }
-.order-tools .control { flex: 1; min-width: 0; }
-.order-list { position: relative; display: flex; flex-direction: column; border: 1px solid var(--line-soft); border-radius: var(--radius); max-height: 360px; overflow-y: auto; overflow-x: hidden; background: var(--surface); margin-top: 6px; }
-.order-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; min-width: 0; }
-.order-row + .order-row { border-top: 1px solid var(--line-soft); }
-.order-row .g-handle { opacity: 0.6; height: 22px; }
-.order-row:hover .g-handle { opacity: 1; }
-.order-row .pdot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--pc); }
-.or-idx { flex: none; width: 2.2em; text-align: right; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.or-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; overflow: hidden; }
-.or-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.or-code { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.or-absent { font-size: 10.5px; color: var(--warn); white-space: nowrap; }
-.order-row.is-absent .or-label { color: var(--muted); }
+.alias-row .ar-handle { opacity: 0.55; height: 24px; padding: 0; border: 0; background: transparent; border-radius: var(--r-sm); }
+.alias-row:hover .ar-handle, .ar-handle:focus-visible { opacity: 1; }
+.ar-handle:focus-visible { outline: 2px solid var(--ring); outline-offset: 0; }
+.ar-idx { flex: none; min-width: 1.6em; text-align: right; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.alias-row.is-absent .ar-desc { color: var(--muted); }
+.alias-row.is-absent .ar-code { color: var(--warn); }
+.fs-sub { font-size: 12px; font-weight: 650; color: var(--sub); margin-top: 2px; }
+.fs-sub + .field, .fs-sub + .hint { margin-top: -4px; }
 .cache-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 4px 0 8px; }
 .group .chev, .pv-group .chev { width: 12px; height: 12px; transition: transform 0.12s; opacity: 0.9; }
 .group[aria-expanded="true"] .chev, .pv-group[aria-expanded="true"] .chev { transform: rotate(90deg); }

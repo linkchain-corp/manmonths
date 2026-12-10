@@ -127,10 +127,6 @@
   const btnAliasSave = $('btn-alias-save');
 
   // 專案顯示順序（設定頁）
-  const orderSection = $('order-section');
-  const orderSearch = $('order-search');
-  const orderSummary = $('order-summary');
-  const orderList = $('order-list');
   const btnOrderReset = $('btn-order-reset');
   const pcModeSeg = $('pc-mode');
   const pcHues = $('pc-hues');
@@ -612,7 +608,6 @@
     if (settingsCombo) settingsCombo.setValue(settingsCombo.getValue());
     if (currentView === 'settings') {
       renderAliases();
-      renderOrder();
       renderColorPreview();
     }
   }
@@ -3235,7 +3230,7 @@
     prefs.projectOrder = next;
     savePrefs();
     renderList();
-    if (currentView === 'settings') { renderOrder(); renderColorPreview(); }
+    if (currentView === 'settings') { renderAliases(); renderColorPreview(); }
     if (announce) liveRegion.textContent = '已更新專案順序';
     return true;
   }
@@ -3346,83 +3341,10 @@
     });
   }
 
-  // ---- 設定頁：專案顯示順序管理（含目前沒有工項、暫時看不到的專案）----
-  function orderRows() {
-    const q = orderSearch.value.trim().toLowerCase();
-    const full = fullProjectOrder();
-    const known = new Set(projects.map((p) => p.name));
-    return full
-      .map((name) => ({ name, p: findProjectByName(name), present: known.has(name) }))
-      .filter((r) => !q || (r.p ? projectHaystack(r.p).some((t) => t.includes(q)) : r.name.toLowerCase().includes(q)));
-  }
-
-  function renderOrder() {
-    const rows = orderRows();
-    const custom = prefs.projectOrder.length > 0;
-    orderSummary.textContent = projects.length
-      ? `${custom ? '自訂順序' : '預設順序（依名稱）'} · ${fullProjectOrder().length} 個專案`
-      : '尚未載入專案清單';
-    btnOrderReset.disabled = !custom;
-    orderList.textContent = '';
-    const visibleKeys = rows.map((r) => r.name);
-    const rowEls = new Map();
-    const LIMIT = 400;
-    rows.slice(0, LIMIT).forEach((r, i) => {
-      const row = el('div', `order-row ${projectColorClass(r.name)}${r.present ? '' : ' is-absent'}`);
-      row.setAttribute('role', 'listitem');
-      row.dataset.name = r.name;
-      const handle = el('span', 'g-handle or-handle');
-      handle.appendChild(icon('grip'));
-      handle.title = '拖曳調整順序';
-      handle.addEventListener('pointerdown', (e) => beginDrag(e, {
-        key: r.name,
-        keys: visibleKeys.slice(0, LIMIT),
-        elOf: (k) => rowEls.get(k),
-        container: orderList,
-        scroller: orderList,
-        onDrop: (keys) => applyProjectOrder(keys.concat(visibleKeys.slice(LIMIT)))
-      }));
-      const idx = el('span', 'or-idx', String(i + 1));
-      const dot = el('span', 'pdot');
-      const text = el('span', 'or-text');
-      const label = r.p ? projectDisplayText(r.p) : r.name;
-      text.appendChild(el('span', 'or-label', label));
-      if (r.p && projectSubText(r.p)) text.appendChild(el('span', 'or-code', projectSubText(r.p)));
-      if (!r.present) text.appendChild(el('span', 'or-absent', '目前不在專案清單（保留位置）'));
-      text.title = r.p ? projectTitle(r.p) : r.name;
-      const mv = (delta) => {
-        const j = i + delta;
-        if (j < 0 || j >= visibleKeys.length) return;
-        applyProjectOrder(UI.moveInOrder(visibleKeys, r.name, j));
-        const again = orderList.querySelector(`.order-row[data-name="${CSS.escape(r.name)}"] .or-${delta < 0 ? 'up' : 'down'}`);
-        if (again && !again.disabled) again.focus();
-      };
-      const up = el('button', 'btn btn-icon btn-sm or-up');
-      up.type = 'button';
-      up.title = `上移 ${label}`;
-      up.setAttribute('aria-label', up.title);
-      up.appendChild(icon('arrow-up'));
-      up.disabled = i === 0;
-      up.addEventListener('click', () => mv(-1));
-      const down = el('button', 'btn btn-icon btn-sm or-down');
-      down.type = 'button';
-      down.title = `下移 ${label}`;
-      down.setAttribute('aria-label', down.title);
-      down.appendChild(icon('arrow-down'));
-      down.disabled = i === visibleKeys.length - 1;
-      down.addEventListener('click', () => mv(1));
-      row.append(handle, idx, dot, text, up, down);
-      rowEls.set(r.name, row);
-      orderList.appendChild(row);
-    });
-    if (rows.length > LIMIT) orderList.appendChild(el('div', 'lr-empty', `還有 ${rows.length - LIMIT} 個專案，請輸入關鍵字縮小範圍`));
-    if (!rows.length) orderList.appendChild(el('div', 'lr-empty', projects.length ? '找不到符合的專案' : '尚未載入專案清單，請先完成連線設定。'));
-  }
-
   async function openOrderSettings() {
     await openSettings();
-    expandSection('order-section');
-    orderSection.scrollIntoView({ block: 'start' });
+    expandSection('alias-section');
+    $('alias-order-head').scrollIntoView({ block: 'start' });
   }
 
   function openExternalUrl(url) {
@@ -3808,7 +3730,6 @@
     }
     showView('settings');
     renderAliases();
-    renderOrder();
     renderColorSettings();
     loadLinks();
     loadCacheStats();
@@ -3869,15 +3790,54 @@
     aliasActions.classList.toggle('hidden', !n);
     aliasDirty.textContent = n ? `${n} 個專案的名稱尚未儲存` : '';
     const named = projects.filter((p) => savedAlias(p)).length;
-    aliasSummary.textContent = projects.length ? `${named}／${projects.length} 個專案已自訂名稱` : '';
+    const custom = prefs.projectOrder.length > 0;
+    aliasSummary.textContent = projects.length
+      ? `${named}／${projects.length} 個專案已自訂名稱 · ${custom ? '自訂順序' : '預設順序（依名稱）'}`
+      : '';
+    btnOrderReset.disabled = !custom;
   }
 
-  function aliasRow(p) {
-    const row = el('div', `alias-row ${projectColorClass(p.name)}`);
+  // 一列＝一個專案：拖曳把手（順序）、色點、原始名稱、自訂名稱。r = { name, p, present, pos }
+  function projectRow(r, i, ctx) {
+    const { p } = r;
+    const row = el('div', `alias-row ${projectColorClass(r.name)}${r.present ? '' : ' is-absent'}`);
     row.setAttribute('role', 'listitem');
-    row.dataset.id = pid(p);
-    row.appendChild(el('span', 'pk-dot'));
+    row.dataset.name = r.name;
+    if (p) row.dataset.id = pid(p);
+    const label = p ? projectDisplayText(p) : r.name;
+    const move = (delta, refocus) => {
+      const j = i + delta;
+      if (j < 0 || j >= ctx.keys.length) return;
+      applyProjectOrder(UI.moveInOrder(ctx.keys, r.name, j));
+      liveRegion.textContent = `${label} 移到第 ${j + 1} 位`;
+      const again = aliasList.querySelector(`.alias-row[data-name="${CSS.escape(r.name)}"] ${refocus}`);
+      if (again) again.focus();
+    };
+    const handle = el('button', 'g-handle ar-handle');
+    handle.type = 'button';
+    handle.title = '拖曳調整顯示順序（選取後可按 ↑／↓）';
+    handle.setAttribute('aria-label', `${label}：第 ${r.pos} 位，按 ↑／↓ 調整順序`);
+    handle.appendChild(icon('grip'));
+    handle.addEventListener('pointerdown', (e) => beginDrag(e, {
+      key: r.name,
+      keys: ctx.keys,
+      elOf: (k) => ctx.rowEls.get(k),
+      container: aliasList,
+      scroller: content,
+      onDrop: (keys) => applyProjectOrder(keys)
+    }));
+    handle.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); move(e.key === 'ArrowUp' ? -1 : 1, '.ar-handle'); }
+    });
+    row.append(handle, el('span', 'ar-idx', String(r.pos)), el('span', 'pk-dot'));
     const orig = el('div', 'ar-orig');
+    if (!p) {
+      orig.appendChild(el('span', 'ar-desc', r.name));
+      orig.appendChild(el('span', 'ar-code', '目前不在專案清單（保留位置）'));
+      orig.title = r.name;
+      row.appendChild(orig);
+      return row;
+    }
     orig.appendChild(el('span', 'ar-desc', p.description ? truncateChars(p.description, 40) : p.name));
     orig.appendChild(el('span', 'ar-code', p.name));
     orig.title = `TFS 專案：${p.name}${p.description ? `\n描述：${p.description}` : ''}`;
@@ -3888,7 +3848,7 @@
     input.spellcheck = false;
     input.autocomplete = 'off';
     input.placeholder = '自訂名稱';
-    input.title = '未設定時顯示原始名稱；Enter 儲存';
+    input.title = '未設定時顯示原始名稱；Enter 儲存；Alt+↑／↓ 調整順序';
     input.setAttribute('aria-label', `${p.name} 的自訂名稱`);
     input.value = draftAlias(p);
     const reset = el('button', 'btn btn-ghost btn-sm ar-reset');
@@ -3906,6 +3866,7 @@
     };
     input.addEventListener('input', sync);
     input.addEventListener('keydown', (e) => {
+      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); move(e.key === 'ArrowUp' ? -1 : 1, '.ar-input'); return; }
       if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveAliasDrafts(); }
       if (e.key === 'Escape' && aliasDrafts.has(pid(p))) { e.stopPropagation(); input.value = savedAlias(p); sync(); }
     });
@@ -3916,6 +3877,7 @@
     return row;
   }
 
+  // 專案清單依「顯示順序」排列（含暫時不在專案清單、保留位置的專案），全部列出、不另外捲動
   function renderAliases() {
     aliasList.textContent = '';
     updateAliasActions();
@@ -3924,19 +3886,27 @@
       return;
     }
     const k = aliasSearch.value.trim().toLowerCase();
-    const rows = projects.filter((p) => {
-      const a = draftAlias(p);
-      if (aliasFilterMode === 'set' && !a) return false;
-      if (aliasFilterMode === 'unset' && a) return false;
-      return !k || [p.name, p.description || '', a, savedAlias(p)].some((t) => t.toLowerCase().includes(k));
-    });
+    const known = new Set(projects.map((p) => p.name));
+    const rows = fullProjectOrder()
+      .map((name, n) => ({ name, p: findProjectByName(name), present: known.has(name), pos: n + 1 }))
+      .filter((r) => {
+        if (!r.p) return aliasFilterMode === 'all' && (!k || r.name.toLowerCase().includes(k));
+        const a = draftAlias(r.p);
+        if (aliasFilterMode === 'set' && !a) return false;
+        if (aliasFilterMode === 'unset' && a) return false;
+        return !k || [r.p.name, r.p.description || '', a, savedAlias(r.p)].some((t) => t.toLowerCase().includes(k));
+      });
     if (!rows.length) {
       aliasList.appendChild(el('div', 'alias-empty', k ? '找不到符合的專案（可搜尋案號、專案名稱、描述或自訂名稱）' : '沒有符合的專案'));
       return;
     }
+    const ctx = { keys: rows.map((r) => r.name), rowEls: new Map() };
     const frag = document.createDocumentFragment();
-    // 全部列出，清單高度隨專案數量延伸（不在區塊內另外捲動）
-    rows.forEach((p) => frag.appendChild(aliasRow(p)));
+    rows.forEach((r, i) => {
+      const row = projectRow(r, i, ctx);
+      ctx.rowEls.set(r.name, row);
+      frag.appendChild(row);
+    });
     aliasList.appendChild(frag);
   }
 
@@ -4258,7 +4228,6 @@
     linksSearch.addEventListener('input', () => renderLinks());
     btnLinksRefresh.addEventListener('click', () => loadLinks(true));
     setupAliasEvents();
-    orderSearch.addEventListener('input', renderOrder);
     pcModeSeg.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-mode]');
       if (b && b.dataset.mode !== prefs.colorMode) setProjectColorPrefs({ colorMode: b.dataset.mode });
@@ -4278,7 +4247,8 @@
     btnOrderReset.addEventListener('click', () => {
       prefs.projectOrder = [];
       savePrefs();
-      renderOrder();
+      renderAliases();
+      renderColorPreview();
       renderList();
       liveRegion.textContent = '已恢復預設專案順序';
     });

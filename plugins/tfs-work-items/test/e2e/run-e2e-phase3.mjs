@@ -343,18 +343,32 @@ try {
     // 只查 WebShop 的 Bug，其他專案沒有工項
     await page.click('#pk-project');
     await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '排序管理').click();`);
-    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && document.querySelectorAll('#order-list .order-row').length > 0`, { label: '排序管理' });
-    const names = await page.eval(`return [...document.querySelectorAll('#order-list .order-row')].map((r) => r.dataset.name);`);
+    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden') && document.querySelectorAll('#alias-list .alias-row').length > 0`, { label: '排序管理' });
+    const names = await page.eval(`return [...document.querySelectorAll('#alias-list .alias-row')].map((r) => r.dataset.name);`);
     assert.deepEqual(names, ['Billing', 'Infra', 'DataHub', 'ERP', 'Mobile', 'WebShop']);
-    await page.eval(`document.querySelector('#order-list .order-row[data-name="WebShop"] .or-up').click();`);
+    assert.ok(await page.eval(`const r = document.querySelector('#alias-order-head').getBoundingClientRect(); return r.top >= 0 && r.top < innerHeight;`), '捲到名稱與順序');
+    // 鍵盤：選取把手後按 ↑
+    await page.eval(`document.querySelector('#alias-list .alias-row[data-name="WebShop"] .ar-handle').focus();`);
+    await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await sleep(100);
+    assert.equal(await page.eval(`return document.activeElement?.closest('.alias-row')?.dataset.name;`), 'WebShop', '移動後焦點留在同一個專案');
     let order = (await prefsGet()).projectOrder;
     assert.deepEqual(order.slice(-2), ['WebShop', 'Mobile']);
     // 拖曳排序管理的列
-    const firstTop = await page.eval(`return document.querySelector('#order-list .order-row').getBoundingClientRect().top;`);
-    await drag('#order-list .order-row[data-name="Mobile"] .g-handle', firstTop + 2);
+    const firstTop = await page.eval(`return document.querySelector('#alias-list .alias-row').getBoundingClientRect().top;`);
+    await drag('#alias-list .alias-row[data-name="Mobile"] .ar-handle', firstTop + 2);
     order = (await prefsGet()).projectOrder;
     assert.equal(order[0], 'Mobile');
-    await page.eval(`document.querySelector('#perf-section').scrollIntoView(); document.querySelector('#order-section').scrollIntoView();`);
+    // 自訂名稱欄位按 Alt+↓ 也可調整順序
+    await page.eval(`document.querySelector('#alias-list .alias-row[data-name="Mobile"] .ar-input').focus();`);
+    await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, modifiers: 1 });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, modifiers: 1 });
+    await sleep(100);
+    order = (await prefsGet()).projectOrder;
+    assert.equal(order[1], 'Mobile', 'Alt+↓ 下移一位');
+    assert.equal(await page.eval(`return document.activeElement?.classList.contains('ar-input') && document.activeElement.closest('.alias-row').dataset.name;`), 'Mobile');
+    await page.eval(`document.querySelector('#alias-section').scrollIntoView();`);
     await shot('p3-06-order-manager');
     // 別名：改名後順序不變
     const projects = (await rpc('tfs.listProjects')).projects;
@@ -524,7 +538,7 @@ try {
         await shot(`p3-10-color-${mode}-${theme}`);
         await page.click('#btn-settings');
         await page.waitFor(`document.querySelector('#pc-preview .pv-group')`, { label: '配色預覽' });
-        await page.eval(`document.querySelector('#appearance-section').scrollIntoView();`);
+        await page.eval(`document.querySelector('#alias-section').scrollIntoView();`);
         await sleep(100);
         await shot(`p3-11-color-settings-${mode}-${theme}`);
       }
@@ -540,9 +554,9 @@ try {
     await page.waitFor(`document.querySelector('#perf-section .fs-toggle')`, { label: '區塊標題' });
     const expanded = (id) => page.eval(`const b = document.getElementById(${JSON.stringify(id + '-body')}); return document.querySelector('#' + ${JSON.stringify(id)} + ' .fs-toggle').getAttribute('aria-expanded') === 'true' && !b.hidden && b.offsetHeight > 0;`);
     const ids = await page.eval(`return [...document.querySelectorAll('#view-settings .form-section .fs-toggle')].map((b) => b.closest('.form-section').id);`);
-    assert.deepEqual(ids, ['conn-section', 'alias-section', 'links-section', 'list-section', 'appearance-section', 'order-section', 'perf-section']);
+    assert.deepEqual(ids, ['conn-section', 'alias-section', 'links-section', 'list-section', 'perf-section']);
     for (const id of ids) assert.ok(await expanded(id), `${id} 預設展開`);
-    for (const id of ['alias-section', 'links-section', 'perf-section', 'order-section']) await page.click(`#${id} .fs-toggle`);
+    for (const id of ['alias-section', 'links-section', 'perf-section']) await page.click(`#${id} .fs-toggle`);
     assert.ok(!(await expanded('perf-section')));
     assert.ok(await expanded('conn-section'));
     await shot('p3-12-settings-collapsed');
@@ -552,7 +566,7 @@ try {
     await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await sleep(100);
     assert.ok(await expanded('perf-section'), 'Enter 展開');
-    assert.deepEqual([...(await prefsGet()).settingsCollapsed].sort(), ['alias-section', 'links-section', 'order-section']);
+    assert.deepEqual([...(await prefsGet()).settingsCollapsed].sort(), ['alias-section', 'links-section']);
     // 重新開啟後保留
     await h.restartWorker();
     await openPanel();
@@ -567,9 +581,9 @@ try {
     await page.eval(`[...document.querySelectorAll('#pk-pop .pk-act')].find((b) => b.textContent === '排序管理').click();`);
     await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden')`, { label: '排序管理' });
     await sleep(200);
-    assert.ok(await expanded('order-section'), '排序管理入口自動展開');
+    assert.ok(await expanded('alias-section'), '排序管理入口自動展開');
     // 恢復全部展開
-    for (const id of ['alias-section', 'links-section']) await page.click(`#${id} .fs-toggle`);
+    for (const id of ['links-section']) await page.click(`#${id} .fs-toggle`);
     assert.deepEqual([...(await prefsGet()).settingsCollapsed], []);
   });
 
