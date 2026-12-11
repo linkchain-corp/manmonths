@@ -13,7 +13,7 @@ import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 
-export const VERSION = '0.5.7'
+export const VERSION = '0.5.8'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -43,6 +43,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.settings.onDidChange(({ key }) => { if (key === BASE_SETTING) { ready = loadBase(); void ready.then(reviewCounter.refresh) } })
   void ready.then(reviewCounter.refresh)
   timers.push(setInterval(() => { void ready.then(reviewCounter.refresh) }, 5 * 60000))
+  timers.push(setInterval(() => { void reviewCounter.rotate() }, 4000))
   const loadPrefs = async () => { try { const p: any = await orca.storage.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)) } catch {} }
   void loadPrefs()
   orca.storage.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })

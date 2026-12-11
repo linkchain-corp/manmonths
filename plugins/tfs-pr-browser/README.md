@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.5.7
+# TFS PR 清單 v0.5.8
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 
@@ -6,7 +6,7 @@
 
 可在面板「設定與診斷」確認或修改 HTTPS 的 TFS Collection 網址。預設留空；首次使用須在快速入門填入並儲存 HTTPS Collection 網址，才能關閉教學開始使用。既有明確儲存的設定沿用。使用 Windows 整合驗證，對 TFS 唯讀。
 
-Orca 狀態列顯示整個 Collection 作用中「待我審核」PR 數，每五分鐘更新，不受面板搜尋、篩選或頁碼影響。`N+` 表示至少 N 筆（部分資料或群組身分未能確認）；`—` 表示尚未設定或讀取失敗。側欄圖示目前不支援數字徽章。
+Orca 狀態列每四秒依序輪播整個 Collection 作用中的「全部 PR／待我審核／我建立的」數量，使用主題強調色／提醒色／綠色區分（實際顏色隨 Orca 主題）。滑鼠停留可同時看三種數量。資料每五分鐘更新，輪播不增加 TFS 查詢，也不受面板搜尋、篩選或頁碼影響。`N+` 表示至少 N 筆（部分資料或群組身分未能確認）；`—` 表示尚未設定或無法確認。Orca 目前支援文字切換與主題色調，尚未提供狀態列上下滑動動畫或側欄數字徽章 API。
 
 主畫面以單一選單整合「全部 TFS」「Orca 專案」「目前 Workspace」、收藏與指定專案，首次使用預設全部 TFS。右上角設定 →「Orca 專案關聯」可管理手動／自動關聯、重新偵測及選擇已存在的 Workspace 開啟。關聯預設唯讀，點修改才編輯；返回清單保留搜尋、分頁與展開狀態。無關聯不影響全部 TFS 與 Bot 送審。Bot、TFS 連線、效能、快取與診斷均集中至設定。
 
