@@ -258,9 +258,9 @@
       ],
       "releases": [
         {
-          "version": "0.5.6",
-          "commit": "5a7f8e449f47a39e44a6a896a15c02fd5c80bbb2",
-          "contentHash": "8780f67989d7dcc2b131709be84b78fc55f40c06e00e99f3a847c889752be72e",
+          "version": "0.5.7",
+          "commit": "e9fa39d0d4e64fb9055bc5a2ef2c8990205e44ca",
+          "contentHash": "f8c508b7715d4f97eb4d6c90a2c2ca7a3780d0499111e2ae8f5237fc95441b0c",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.274",
           "name": "TFS PR 清單",
@@ -275,7 +275,7 @@
             },
             {
               "kind": "statusBarItems",
-              "name": "TFS PR"
+              "name": "待我審核 —"
             }
           ],
           "capabilities": [
