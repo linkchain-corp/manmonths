@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.6.2
+# TFS PR 清單 v0.7.0
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 
@@ -65,6 +65,15 @@ PR 審核歷程改存在資料中心審核歷程資料夾內的單一 SQLite 檔
 - **轉換遇到無法讀取的舊紀錄**：不會自動切換；「資料儲存」列出筆數與原因，確認後才略過這些紀錄轉換其餘資料，原始檔案保留。（v0.6.2）
 - **審核 Bot 中繼**：中繼優先以 Orca 本身的執行檔當 Node 執行（`ELECTRON_RUN_AS_NODE=1`），不需安裝 Node.js；無法使用時才改用系統 Node.js 22.13 以上（需有內建 SQLite）。中繼與外掛共用同一個資料庫與寫入邏輯；關閉中繼分頁即結束中繼。更新後若 v0.6.0 的中繼仍在執行，轉換會等它閒置結束；執行中的中繼與目前的儲存方式不一致時，外掛不送出，並提示先關閉中繼。
 - **搬移資料中心**：資料庫以 SQLite 備份 API 複製（不直接複製寫入中的主檔與 WAL），完成後檢查完整性、比對內容，搬移後保留原資料中心識別碼。網路磁碟機不可使用；OneDrive、Dropbox 等同步資料夾可使用但會提示風險。
+
+## Bot 範本與建立（v0.7.0）
+
+「設定 → 審核 Bot → Bot 範本與建立」可以從範本建立新的審核 Bot。範本放在外掛的 `bot-templates/<範本>/`：`template.json`（識別碼、名稱、說明、版本、預設值）與 `package/`（Orca 官方 Bot 套件格式：`dev.orca.bot-sharing/bot.json`、`SOUL.md`、`skills/`、`memory/`）。目前內建「PR 審核」範本，新增範本不需修改 UI 或核心程式，見 `bot-templates/README.md`。
+
+- **建立流程**：Orca 沒有讓外掛建立 Bot 的 API，所以採引導方式：選擇範本、輸入 Bot 名稱與 Agent，按「保留名稱並繼續」→ 在 Orca 新增同名 Bot → 外掛每 5 秒尋找保留之後才出現的 Bot → 確認要寫入的內容後按「套用範本」。名稱不同或有多個新 Bot 時由你選擇。保留超過 24 小時需重新建立。
+- **不覆寫既有資料**：同名 Bot（不分大小寫）、已存在的 Skills 或記憶檔都會拒絕；SOUL.md 原內容備份到資料中心 `bots/bindings/<botId>/`。套用任一步驟失敗即復原，中斷時下次開啟設定頁會自動復原或完成。
+- **資料中心關聯**：存在資料中心 `bots/bindings/<botId>.json`，只記 storageId 與相對路徑。Bot 透過 Skill `tfspr-data-center` 讀取 `%LOCALAPPDATA%\Orca-TFSPR\data-center-location.json` 與 `manifest.json` 找到資料中心及審核歷程，搬移資料中心後不需重設；重新安裝外掛後關聯由資料中心恢復。Bot 不寫入資料中心或資料庫。
+- **Model**：Orca 目前沒有 Bot 的模型設定，Bot 使用 agent 自己的預設模型。
 
 ## Bot 獨立審核與重審
 

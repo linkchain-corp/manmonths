@@ -1,6 +1,6 @@
 {
   "name": "tfs-pr-browser",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "TFS PR 清單外掛的開發測試設定（執行時不需要 node_modules；只有跑測試要 npm install）。",

@@ -41,7 +41,34 @@
     <section id="botIssue" class="alert warn" hidden role="status"><span id="botIssueText"></span> <button type="button" id="botIssueHelp" class="btn small">查看 Bot 設定</button></section>
     <section id="relayIssue" class="alert warn" hidden role="status"><span id="relayIssueText"></span><p class="hint">先檢查 Bot 工作區的「TFSPR-Bot-Relay」分頁與 Bot chat，確認是否已收件，避免重複送審。可重新檢查；已知中繼停止時可關閉後再送出，讓外掛重建。建立結果不明時，先檢查並關閉多餘分頁，再按「重設中繼」。</p><button type="button" id="relayRecheck" class="btn small">重新檢查中繼</button></section>
     <p class="hint">送 Bot 審核會經由「TFSPR-Bot-Relay」送到 Bot Home Chat，由 Home Chat 主控，在該 Bot 底下為每次審核開獨立審核 chat，再將進度與結果回覆清單。外掛對 TFS 只讀取；已接單不代表審核完成。</p>
-    <section id="botGuide" class="botguide" hidden aria-labelledby="botGuideTitle"><strong id="botGuideTitle">還沒有可用的審核 Bot</strong><p class="hint">建立 Bot 之前無法「送 Bot 審核」；仍可用「複製審核訊息」。</p><ol><li>在 Orca 新增一個 Bot，名稱建議「<span id="botGuideName">PR 審核</span>」，選擇要使用的 agent。</li><li>打開這個 Bot 的 <code>SOUL.md</code>（在 <code>%USERPROFILE%\.orca\bots\</code> 底下），換成下方的預設 SOUL 後存檔。</li><li>確認 Bot 能存取公司 TFS（例如已加入 TFS MCP 工具），否則 Bot 會回報「無法完成審核」。</li><li>回到這裡按「重新讀取 Bot」，選擇剛建立的 Bot。</li></ol><div class="row"><button type="button" id="copySoul" class="btn">複製預設 SOUL</button></div><div id="soulSlot"></div><details><summary>預設 SOUL 內容</summary><textarea id="soulText" readonly aria-label="預設 SOUL"></textarea></details></section>
+    <section id="botGuide" class="botguide" hidden aria-labelledby="botGuideTitle"><strong id="botGuideTitle">還沒有可用的審核 Bot</strong><p class="hint">建立 Bot 之前無法「送 Bot 審核」；仍可用「複製審核訊息」。建議用下方「建立 Bot」從「<span id="botGuideName">PR 審核</span>」範本建立。</p><details class="manualsetup"><summary>手動設定（不使用範本）</summary><ol><li>在 Orca 新增一個 Bot，選擇要使用的 agent。</li><li>打開這個 Bot 的 <code>SOUL.md</code>（在 Orca 的 Bot 資料夾），換成下方的預設 SOUL 後存檔。</li><li>確認 Bot 能存取 TFS（例如已加入 TFS MCP 工具），否則 Bot 會回報「無法完成審核」。</li><li>回到這裡按「重新讀取 Bot」，選擇剛建立的 Bot。</li></ol><p class="hint">手動設定的 Bot 不會與資料中心關聯，也沒有範本的 Skills。</p><div class="row"><button type="button" id="copySoul" class="btn">複製預設 SOUL</button></div><div id="soulSlot"></div><details><summary>預設 SOUL 內容</summary><textarea id="soulText" readonly aria-label="預設 SOUL"></textarea></details></details></section>
+    <section id="botFactory" class="botfactory" aria-labelledby="botFactoryTitle">
+      <div class="factoryhead"><div><strong id="botFactoryTitle">Bot 範本與建立</strong><p class="hint">從範本建立的 Bot 會取得範本的 SOUL.md 與 Skills，並與目前的資料中心關聯。同一個範本可以建立多個獨立的 Bot；既有的 Bot、Soul、Skills 與設定不會被變更。</p></div><button type="button" id="botCreateOpen" class="btn small primary" aria-controls="botCreateForm" aria-expanded="false">建立 Bot</button></div>
+      <section id="botFactoryIssue" class="alert warn" hidden role="status"></section>
+      <ul id="botTemplateList" class="templatelist" aria-label="Bot 範本"></ul>
+      <form id="botCreateForm" class="createform" hidden aria-labelledby="botCreateTitle" novalidate>
+        <strong id="botCreateTitle">建立 Bot</strong>
+        <div class="formgrid">
+          <label for="bcTemplate">範本</label><div><select id="bcTemplate"></select><p id="bcTemplateDesc" class="hint"></p></div>
+          <label for="bcName">Bot 名稱</label><div><input id="bcName" type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-describedby="bcNameHint"><p id="bcNameHint" class="hint">在 Orca 新增 Bot 時要用同一個名稱；不可與既有的 Bot 同名。</p></div>
+          <label for="bcAgent">Agent</label><div><select id="bcAgent"></select><p class="hint">在 Orca 新增 Bot 時選擇同一個 agent；建立後以 Orca 的設定為準。</p></div>
+          <label for="bcModel">Model</label><div><select id="bcModel" disabled><option>依 agent 預設模型</option></select><p class="hint">Orca 目前沒有提供 Bot 的模型設定，審核使用 agent 自己的預設模型。</p></div>
+        </div>
+        <dl id="bcDataCenter" class="diag dc-status" aria-label="即將使用的資料中心">
+          <dt>資料中心</dt><dd><code id="bcDcRoot" class="dc-path">讀取中…</code></dd>
+          <dt>storageId</dt><dd><code id="bcDcId">—</code></dd>
+          <dt>審核歷程</dt><dd><code id="bcDcHistory" class="dc-path">—</code></dd>
+          <dt>Bot 關聯設定</dt><dd><code id="bcDcBots" class="dc-path">—</code></dd>
+        </dl>
+        <p class="hint">Bot 不記錄上面的絕對路徑；資料中心搬移後，Bot 依 storageId 與 manifest 重新取得位置。</p>
+        <div id="bcInstall" class="bcinstall"></div>
+        <ul id="bcRequirements" class="hint requirements"></ul>
+        <p id="bcError" class="alert bad" role="alert" hidden></p>
+        <div class="row"><button type="submit" id="bcSubmit" class="btn primary">保留名稱並繼續</button><button type="button" id="bcCancel" class="btn">取消</button></div>
+      </form>
+      <div id="botReservations" class="reservations" aria-live="polite"></div>
+      <div id="botBindings" class="bindings"></div>
+    </section>
   </div>
 </details>
 
@@ -115,7 +142,7 @@
 <div class="drawerhead"><strong>使用說明</strong><button type="button" class="btn small" id="replayIntro">重看快速入門</button><button type="button" class="btn ghost small" data-close="helpPanel">返回 PR 清單</button></div>
 <p>先連線 TFS 並搜尋 PR，再選擇是否使用 Bot。Orca 專案關聯完全選用。</p>
 <details open><summary>基本操作與搜尋語法</summary><p>設定 Collection 後，以「專案 → 存放庫 → PR」瀏覽；點標題看詳情。可依專案、存放庫、狀態、建立者篩選（四個欄位皆可複選：同一欄位符合任一項即可，不同欄位須同時符合；勾選後關閉選單才查詢），切換排序、分頁及精簡／詳細／表格檢視。★ 只代表收藏，不代表 Orca 關聯。</p><p>拖拉專案或存放庫標題左側的握把（或在標題上按 Alt+↑／↓）可調整群組順序；排序選單只排列群組內的 PR。專案別名與完整順序在「設定 → 專案與存放庫管理」調整，別名只影響畫面顯示。</p><p><code>#12345</code> 只找編號完全相同的 PR；<code>12345</code> 會比對包含這段數字的編號或文字。<code>登入 修正</code> 代表兩個關鍵字都需符合，可跨標題、建立者、專案、存放庫比對，不分大小寫。已完成或已放棄的 PR 請切換「全部狀態」。</p><div class="row"><button type="button" class="btn small" data-search-example="#12345">試試 #12345 精確搜尋</button><button type="button" class="btn small" data-search-example="登入 修正">試試關鍵字搜尋</button></div><p class="hint">按範例會更新搜尋內容並立即查詢；不會送 Bot。</p></details>
-<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇可用 Bot。沒有 Bot 時，先依設定引導在 Orca 建立 Bot、設定預設 SOUL，確認 Bot 有 TFS 存取能力，再重新讀取。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>「派送中」請等待；「已送達 Bot」代表收到，並不代表審核完成。點清單列的 Bot 狀態標籤可直接開啟審核 chat（多個時開最後活動的），或查看 TFS 審核結果。出現新 Commit 時可再送複審。</li></ol><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定引導</button></details>
+<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇可用 Bot。沒有 Bot 時，到「設定 → 審核 Bot」按「建立 Bot」從範本建立（或依引導手動設定預設 SOUL），確認 Bot 有 TFS 存取能力。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>「派送中」請等待；「已送達 Bot」代表收到，並不代表審核完成。點清單列的 Bot 狀態標籤可直接開啟審核 chat（多個時開最後活動的），或查看 TFS 審核結果。出現新 Commit 時可再送複審。</li></ol><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定引導</button></details>
 <details><summary>Orca 專案關聯（選用）</summary><p>預設「全部 TFS」可搜尋所有可讀取 PR。「Orca 專案」只查已關聯的存放庫；「目前 Workspace」只查目前工作區對應的存放庫。按「專案關聯」可偵測、手動選擇 TFS Project／Repository、解除及重新確認。名稱相同只作候選，多個候選需自行選擇。</p><p>沒有 Git Remote、非 TFS 或遠端專案可維持未關聯；不會禁止送審。找不到關聯時不會自動擴大範圍，可主動選「瀏覽全部 TFS」。開啟 Workspace 只開啟既有工作區，不建立 Worktree、切分支或啟動 Agent。</p><button type="button" class="btn small" data-guide="links">管理專案關聯</button></details>
 <details><summary>如何選擇效能模式</summary><p><b>平衡（建議）</b>：適合大多數人，保留少量記憶體快取，切換搜尋更順暢。<b>低資源</b>：同時開很多工具或記憶體吃緊時使用，少留快取，查詢可能較慢。<b>效能</b>：經常跨大量 PR 搜尋時使用，保留較多快取並使用較多記憶體。</p><p>三種模式都會查詢完整符合範圍，保留歷史搜尋；不會因省記憶體而省略舊 PR。快取只在記憶體，閒置會釋放。</p><button type="button" class="btn small" data-guide="performance">選擇快取模式</button></details>
 <details><summary>匯出／匯入設定（換安裝方式或換電腦）</summary><p>Orca 依安裝來源分開保存外掛資料，從資料夾安裝改成 Git 安裝（或換電腦）時，設定不會自動帶過去。先在舊的安裝開「設定 → 匯出／匯入設定」按「匯出（複製 JSON）」，或按「另存 JSON 檔…」選位置存成檔案；再到新的安裝貼上（或按「從檔案讀入…」選那個檔），按「預覽」、勾選項目後「確認匯入」。</p><p>包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或密碼。格式錯誤時不會變更任何設定；Orca 專案關聯只匯入這台電腦找得到的專案。</p></details>

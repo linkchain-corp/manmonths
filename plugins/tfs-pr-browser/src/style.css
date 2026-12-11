@@ -829,3 +829,40 @@ html.light .drag-src{filter:drop-shadow(0 6px 14px rgba(0,0,0,.18))}
 .dc-bad{color:var(--bad)}.dc-warn{color:var(--warn)}
 .dc-history{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px;font-size:12px}.dc-history>div>label{display:block;font-size:12px;margin:8px 0 4px}
 .dc-history .row{flex-wrap:nowrap}.dc-history select,.dc-history input{min-width:0;flex:1}.dc-history>p{margin:4px 0;overflow-wrap:anywhere;white-space:pre-line}
+/* v0.7.0 Bot templates and creation (existing tokens only; follows Orca's light and dark themes). */
+.botfactory{margin:14px 0 4px;padding-top:12px;border-top:1px solid var(--line)}
+.factoryhead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.factoryhead strong{font-size:13px}.factoryhead .hint{margin:4px 0 8px;line-height:1.6}
+.factoryhead>.btn{white-space:nowrap}
+.templatelist{list-style:none;margin:4px 0 10px;padding:0;display:grid;gap:6px}
+.templatelist .template{border:1px solid var(--line);border-radius:var(--radius);padding:8px 10px;background:var(--card)}
+.templatehead{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}.templatehead .badge{color:var(--proj)}
+.templatelist .template .hint{margin:4px 0 0;line-height:1.6}
+.createform{border:1px solid var(--proj-bar);border-radius:var(--radius);padding:10px 12px;margin:0 0 12px;background:var(--g-proj-bg)}
+.createform>strong{display:block;font-size:13px;margin-bottom:8px}
+.formgrid{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 12px;align-items:start}
+.formgrid>label{padding-top:5px;font-size:12px;color:var(--sub)}
+.formgrid select,.formgrid input{width:100%;max-width:28em;box-sizing:border-box}
+.formgrid .hint{margin:3px 0 0}
+.createform .requirements{margin:6px 0;padding-left:1.3em}
+.createform .bcinstall .hint{margin:6px 0}
+.sectiontitle{font-size:12.5px;font-weight:650;margin:14px 0 6px}
+.reservation{border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);border-radius:var(--radius);padding:8px 12px;margin:0 0 8px;background:var(--card)}
+.reservation h4{font-size:13px;margin:0}.reservation h4:focus{outline:2px solid var(--ring,var(--proj-bar));outline-offset:2px}
+.reservation>.hint{margin:2px 0 6px}
+.reservation .steps{margin:6px 0;padding-left:1.4em;font-size:12px;line-height:1.7}
+.reservation .steps .hint{margin:2px 0}
+.checkresult{border-top:1px solid var(--line-soft);padding-top:6px;margin-top:6px;font-size:12px}
+.checkresult>p{margin:4px 0}.checkresult .ok{color:var(--ok);font-weight:600}
+.checkresult .plan{margin:4px 0;padding-left:1.3em;color:var(--sub);overflow-wrap:anywhere}
+.checkresult .choices{display:grid;gap:4px;margin:6px 0}
+.checkresult label.check{display:flex;align-items:center;gap:6px;margin:6px 0}
+.checkresult label.check input,.checkresult .choices input{width:auto;min-height:0;margin:0;padding:0;flex:none}
+.bindinglist{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:var(--radius)}
+.bindinglist .binding{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:7px 10px;font-size:12px}
+.bindinglist .binding+.binding{border-top:1px solid var(--line-soft)}
+.bindinglist .badge{color:var(--proj)}.bindinglist .bstate{color:var(--ok)}
+.bindinglist .s-bot_missing .bstate,.bindinglist .s-other_data_center .bstate,.bindinglist .s-unknown .bstate{color:var(--warn)}
+.manualsetup{margin-top:6px}.manualsetup>summary{cursor:pointer;font-size:12px}
+@media (max-width:520px){.factoryhead{flex-direction:column}.formgrid{grid-template-columns:minmax(0,1fr)}.formgrid>label{padding-top:0}}
+.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 55%,transparent)}

@@ -35,7 +35,11 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   /** v0.6.0: where the chosen Bot is kept (the data center); the send ledgers stay in Orca storage. */
   settings?: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
   /** v0.6.0: a reason no send may start now (the data center is switching), or ''. */
-  paused?: () => string } = {}) {
+  paused?: () => string
+  /** v0.7.0: the PR review template's SOUL.md for the manual setup guide (falls back to soul.ts). */
+  defaultSoul?: () => { name: string; soul: string } | null
+  /** v0.7.0: Bots created from a template (bindings in the data center), by Bot ID. */
+  boundBots?: () => Record<string, { template: { id: string; version: string; name: string }; installedAt: string; sameDataCenter: boolean }> } = {}) {
   const d = options.dispatcher ?? createDispatcher()
   const settings = options.settings ?? orca.storage
   const paused = options.paused ?? (() => '')
@@ -239,11 +243,13 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       // The saved choice is optional: an unreadable data center falls back to the default Bot name.
       const bots = await d.bots(), saved = String(await settings.get(BOT).catch(() => '') ?? '')
       const selected = bots.find(b => b.id === saved && !b.paused) ?? bots.find(b => b.name === DEFAULT_BOT && !b.paused) ?? null
-      return { ok: true, bots, selected: selected?.id ?? '', relay: d.relayStatus() }
+      let bound: Record<string, any> = {}
+      try { bound = options.boundBots?.() ?? {} } catch {}
+      return { ok: true, bots: bots.map(b => bound[b.id] ? { ...b, template: bound[b.id].template, sameDataCenter: bound[b.id].sameDataCenter } : b), selected: selected?.id ?? '', relay: d.relayStatus() }
     } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
   })
   handle('bot.orca', async () => d.orcaSupport())
-  handle('bot.defaultSoul', async () => ({ name: SUGGESTED_BOT_NAME, soul: DEFAULT_SOUL }))
+  handle('bot.defaultSoul', async () => { try { const t = options.defaultSoul?.(); if (t) return t } catch {} return { name: SUGGESTED_BOT_NAME, soul: DEFAULT_SOUL } })
   handle('bot.select', async (input: any) => {
     const id = String(input?.botId ?? '')
     if (!UUID.test(id)) throw new Error('Bot ID 格式不正確')

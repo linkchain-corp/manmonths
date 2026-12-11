@@ -1,5 +1,18 @@
 # 變更紀錄
 
+## 0.7.0（2026-12-12）
+
+第三階段：Bot 範本與建立功能。審核流程、中繼協定 v5、SQLite 儲存架構、Outbox 與回補機制未變更；Bot 不寫入 SQLite。
+
+- 新增 `bot-templates/`：每個資料夾一個範本（`template.json`：識別碼、名稱、說明、版本、預設值、需求），`package/` 依 Orca 官方 Bot 套件格式（`dev.orca.bot-sharing/bot.json`、`SOUL.md`、`skills/<name>/`、`memory/<topic>.md`）存放。外掛啟動時掃描並驗證，新增範本不需修改 UI 或核心程式（只需把檔案列入發佈清單）。
+- 內建「PR 審核」範本 v1.0.0：沿用既有 PR 審核 SOUL（台灣繁體中文、Home Chat 主控、每次審核與複審各開獨立審核 chat、Relay 派送與回報協定、嚴重／高／中／低分級與結果格式），審核行為不變；新增 Skills `tfspr-data-center`（找資料中心）與 `tfspr-review-relay`（協定對照）。不含本機路徑、帳號、Token、內網網址或專案資料。
+- Orca 1.4.302 沒有供外掛建立或匯入 Bot 的 API（`bot create` 只能在 Bot chat 提出、由使用者在 Orca 按建立）。因此「建立 Bot」採引導流程，不修改 Orca 內部資料庫：在外掛保留名稱 → 使用者在 Orca 新增 Bot → 外掛偵測保留之後才出現的 Bot → 確認後套用範本。
+- 「審核 Bot」設定頁新增「Bot 範本與建立」：範本清單、建立表單（範本、Bot 名稱、Agent；Orca 沒有 Bot 模型設定，Model 顯示為不支援）、將使用的資料中心位置、建立中的 Bot、由範本建立的 Bot。同一範本可建立多個獨立 Bot；同名（不分大小寫）、保留中的名稱、已存在的 Skills 或記憶檔一律拒絕並說明。成功後重新讀取 Bot 清單，可選擇設為送審 Bot。
+- 套用範本：檔案先寫入 Bot 資料夾內的暫存區，SOUL.md 原內容備份到資料中心，逐一移入並比對雜湊，最後寫入關聯設定作為完成點。任一步驟失敗即復原；中途被中斷時，下次讀取會依紀錄復原或完成。不覆寫既有 Bot、SOUL、Skills 或使用者設定，不修改 Orca 管理的 `bot.json`、`AGENTS.md`、`CLAUDE.md`。
+- 資料中心關聯存於資料中心 `bots/bindings/<botId>.json`（只有 storageId、範本、相對路徑，沒有絕對路徑），Bot Home 不另存位置。Bot 依 `%LOCALAPPDATA%\Orca-TFSPR\data-center-location.json` → `manifest.json`（核對 storageId）→ 關聯設定 → manifest 的審核歷程位置取得資料，資料中心搬移後仍可找到；重新安裝外掛後由資料中心恢復關聯，Orca 已沒有的 Bot 標示為「Orca 已沒有此 Bot」。
+- Bot 清單標示由範本建立的 Bot；「複製預設 SOUL」改用範本內容。
+- 新增 `tests/plugin/bot-factory.test.ts`（16 項）與面板測試 5 項。
+
 ## 0.6.2（2026-12-12）
 
 SQLite 審核歷程資料可靠性補強。資料庫 Schema、自適應 Gzip、審核流程、中繼協定與 UI 架構未變更；未新增 Inbox、背景服務或第三方套件。

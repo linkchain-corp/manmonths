@@ -13,12 +13,13 @@ import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
+import { createBotFactory, registerBotFactory } from './bot-factory'
 import { migrateHistory, migration, backupHistory, listBackups, restoreHistory, exportJson, exportSuggestion, historyFigures, type HistoryHost } from './history-ops'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.6.1'
+export const VERSION = '0.7.0'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -208,9 +209,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('pr.extra', async (input: any) => { await ready; return engine.extra(String(input?.key ?? ''), String(input?.part ?? ''), input?.force === true) })
   orca.panels.handle('pr.unpin', async (_input: any, ctx) => { engine.unpin(panelOf(ctx)); return { ok: true } })
   orca.panels.handle('clipboard.write', async (input: any) => writeClipboard(String(input?.text ?? '')))
-  orca.panels.handle('clipboard.writeSoul', async () => writeClipboard(DEFAULT_SOUL))
+  // v0.7.0: Bots created from bot-templates/ (bindings in the data center's bots directory). Created lazily: the
+  // dispatcher it reads Bots through is made just below.
+  const botDispatcher = createDispatcher({ historyTarget: () => dataCenter.historyTarget() })
+  const botFactory = createBotFactory({ dataCenter, version: VERSION, bots: () => botDispatcher.bots(), botHome: bot => botDispatcher.botHome(bot as any), selectBot: id => store.set('dispatchBot', id), log: m => orca.log(m) })
+  registerBotFactory(orca, { ...botFactory, status: async () => { await dcReady; return botFactory.status() } })
+  const templateSoul = () => { try { return botFactory.defaultSoul() } catch { return null } }
+  orca.panels.handle('clipboard.writeSoul', async () => writeClipboard(templateSoul()?.soul ?? DEFAULT_SOUL))
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
-    dispatcher: createDispatcher({ historyTarget: () => dataCenter.historyTarget() }), settings: store,
+    dispatcher: botDispatcher, settings: store, defaultSoul: templateSoul, boundBots: () => botFactory.boundBots(),
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.

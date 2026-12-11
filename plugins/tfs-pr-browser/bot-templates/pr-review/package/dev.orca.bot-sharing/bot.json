@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "{{botName}}",
+  "purpose": "你是資深 Code Reviewer，負責審查 TFS Pull Request。",
+  "agentHint": "claude",
+  "skills": [
+    { "name": "tfspr-data-center" },
+    { "name": "tfspr-review-relay" }
+  ],
+  "tools": [],
+  "connectors": [],
+  "schedules": [],
+  "eventSuggestions": [],
+  "memory": [],
+  "setupNote": "需要能讀取並留言 TFS／Azure DevOps Server PR 的工具（例如在 Orca 為這個 Bot 加入 TFS MCP）。審核請求由「TFS PR 清單」外掛經中繼送到 Home Chat。"
+}

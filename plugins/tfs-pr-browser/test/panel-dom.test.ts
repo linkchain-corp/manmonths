@@ -13,7 +13,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any}
+type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;factory?:(name:string,input:any)=>any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -89,6 +89,7 @@ async function setup(opts:Opts={}){
       if(name==='meta.projects')return {projects:opts.projects||[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'}]}
       if(name==='meta.repos'){const all=[{id:G(11),name:'web',projectId:G(1)},{id:G(12),name:'api',projectId:G(1)},{id:G(21),name:'web',projectId:G(2)}];return {project:input.project,repos:input.project?all.filter(r=>r.projectId===input.project):all}}
       if(name==='people.list')return {state:'complete',people:[{id:G(101),name:'同名',account:'DOMAIN\\one'},{id:G(102),name:'同名',account:'DOMAIN\\two'}]}
+      if(name.startsWith('bots.factory.')&&opts.factory)return opts.factory(name,input)
       if(name==='bot.list')return botList
       if(name==='settings.export')return {text:'{"format":"orca-tfs-pr-settings"}',copied:false,reason:''}
       if(name==='settings.importPreview')return {ok:false,error:'測試用'}
@@ -2242,4 +2243,119 @@ test('v0.6.0 data storage styles use the theme variables only (light and dark fo
  assert.ok(block.length>100)
  assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours: only var(--…)')
  assert.match(block,/var\(--line\)/);assert.match(block,/var\(--radius\)/)
+})
+
+// ---- v0.7.0 Bot templates and creation (panel side; the worker side is in bot-factory.test.ts) ----------------
+const FACTORY_TEMPLATE={id:'pr-review',name:'PR 審核',description:'審查 TFS Pull Request。',version:'1.0.0',defaults:{botName:'PR 審核',agent:'claude',agents:['claude','codex'],selectForDispatch:true},requirements:['Bot 要能讀取並留言 TFS PR。'],purpose:'你是資深 Code Reviewer，負責審查 TFS Pull Request。',setupNote:'',skills:['tfspr-data-center','tfspr-review-relay'],memory:[],agents:[{id:'claude',label:'Claude Code'},{id:'codex',label:'Codex'}],files:[{to:'SOUL.md',bytes:100},{to:'skills/tfspr-data-center/SKILL.md',bytes:10},{to:'skills/tfspr-review-relay/SKILL.md',bytes:10}]}
+const FACTORY_DC={ready:true,root:'D:\\Demo\\TFSPR-Data',isDefault:false,storageId:'11111111-2222-4333-8444-555555555555',botsDir:'D:\\Demo\\TFSPR-Data\\bots',bindingsDir:'D:\\Demo\\TFSPR-Data\\bots\\bindings',history:{dir:'D:\\Demo\\TFSPR-Data\\pr-logs',engine:'sqlite',file:'D:\\Demo\\TFSPR-Data\\pr-logs\\reviews.sqlite'}}
+function fakeFactory(){
+  const s:any={reservations:[] as any[],bindings:[] as any[],checks:[] as any[],applyReply:null as any,prepareReply:null as any}
+  const hook=(name:string,input:any)=>{
+    if(name==='bots.factory.status')return {templates:[FACTORY_TEMPLATE],templateErrors:[],dataCenter:FACTORY_DC,agentLabels:{claude:'Claude Code',codex:'Codex'},reservations:s.reservations,bindings:s.bindings,botsError:null,error:null}
+    if(name==='bots.factory.prepare'){if(s.prepareReply)return s.prepareReply;const r={id:'aaaaaaaa-0000-4000-8000-000000000001',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:input.botName,agent:input.agent,createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:FACTORY_TEMPLATE.purpose};s.reservations.push(r);return {reservation:r}}
+    if(name==='bots.factory.check')return s.checks.shift()||{state:'waiting',candidates:[]}
+    if(name==='bots.factory.apply'){const r=s.applyReply||{ok:true,bot:{id:G(700),name:'PR 審核',agent:'claude'},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},selected:input.select};if(r.ok){s.reservations=[];s.bindings=[{botId:G(700),botName:'PR 審核',savedName:'PR 審核',agent:'claude',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},installedAt:'2026-12-12T01:05:00Z',state:'ok',storageId:FACTORY_DC.storageId}]}return r}
+    if(name==='bots.factory.cancel'){s.reservations=s.reservations.filter((r:any)=>r.id!==input.reservationId);return {ok:true}}
+    return {}
+  }
+  return {s,hook}
+}
+const openBotPage=async(t:any)=>{t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0)}
+
+test('v0.7.0 Bot page lists the templates and shows the data center that a new Bot will use',async()=>{
+ const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook})
+ try{
+  await t.complete();await openBotPage(t)
+  assert.equal(t.callsOf('bots.factory.status').length,1)
+  assert.match(t.by('botTemplateList').textContent,/PR 審核.*v1\.0\.0/);assert.match(t.by('botTemplateList').textContent,/tfspr-data-center/)
+  t.by('botCreateOpen').click();await t.tick(0)
+  assert.equal(t.by('botCreateForm').hidden,false);assert.equal(t.by('botCreateOpen').getAttribute('aria-expanded'),'true')
+  assert.equal(t.by('bcName').value,'PR 審核 2','default name, avoiding the Bot named PR 審核 that already exists');assert.equal(t.by('bcAgent').value,'claude')
+  assert.deepEqual([...t.by('bcAgent').options].map((o:any)=>o.textContent),['Claude Code','Codex'])
+  assert.equal(t.by('bcModel').disabled,true,'Orca has no Bot model setting')
+  assert.equal(t.by('bcDcRoot').textContent,'D:\\Demo\\TFSPR-Data');assert.equal(t.by('bcDcId').textContent,FACTORY_DC.storageId)
+  assert.match(t.by('bcDcHistory').textContent,/reviews\.sqlite（SQLite，依 manifest 解析）/);assert.equal(t.by('bcDcBots').textContent,FACTORY_DC.bindingsDir)
+  assert.match(t.by('bcInstall').textContent,/SOUL\.md.*skills\/tfspr-data-center/)
+  t.by('bcCancel').click();await t.tick(0);assert.equal(t.by('botCreateForm').hidden,true)
+ }finally{t.close()}
+})
+
+test('v0.7.0 creating: an existing name is refused in the panel; a free one reserves, guides the Orca step, finds the new Bot and applies the template',async()=>{
+ const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook,bots:{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:false}}})
+ try{
+  await t.complete();await openBotPage(t)
+  t.by('botCreateOpen').click();await t.tick(0)
+  assert.equal(t.by('bcName').value,'PR 審核 2','the default name avoids an existing Bot')
+  t.by('bcName').value='pr 審核';t.by('botCreateForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.equal(t.by('bcError').hidden,false);assert.match(t.by('bcError').textContent,/已經有名為/);assert.equal(t.callsOf('bots.factory.prepare').length,0)
+  t.by('bcName').value='PR 審核 2';t.by('bcAgent').value='codex';t.by('botCreateForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('bots.factory.prepare')[0].input)),{templateId:'pr-review',botName:'PR 審核 2',agent:'codex'})
+  assert.equal(t.by('botCreateForm').hidden,true)
+  const card=t.win.document.querySelector('[data-reservation]')
+  assert.match(card.textContent,/在 Orca 新增 Bot，名稱填「PR 審核 2」，agent 選「Codex」/)
+  assert.match(card.textContent,/尚未檢查/)
+  assert.equal(t.win.document.activeElement,card.querySelector('h4'),'focus moves to the new reservation')
+  t.buttons(card,'複製名稱')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('clipboard.write').at(-1)!.input.text,'PR 審核 2')
+  // Still waiting, then found.
+  t.buttons(card,'尋找新 Bot')[0].click();await t.tick(0)
+  assert.match(t.win.document.querySelector('[data-reservation] .checkresult').textContent,/還沒有新出現的 Bot/)
+  f.s.checks.push({state:'found',candidates:[{id:G(700),name:'PR 審核 2',agent:'codex',paused:false,exact:true}],bot:{id:G(700),name:'PR 審核 2',agent:'codex',paused:false},homeError:'',conflicts:[],warnings:[],plan:{soul:'replace',files:[],skills:['tfspr-data-center','tfspr-review-relay'],memory:[],binding:'bots/bindings/'+G(700)+'.json',backup:'bots/bindings/'+G(700)+'/SOUL.before-template.md'},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
+  t.buttons(t.win.document.querySelector('[data-reservation]'),'尋找新 Bot')[0].click();await t.tick(0)
+  const result=t.win.document.querySelector('[data-reservation] .checkresult')
+  assert.match(result.textContent,/找到新的 Bot「PR 審核 2」（Codex）/);assert.match(result.textContent,/原內容備份到資料中心/);assert.match(result.textContent,/skills\/tfspr-review-relay：新增/)
+  assert.equal(result.querySelector('input[type=checkbox]').checked,true,'select for dispatch by default')
+  const before=t.callsOf('bot.list').length
+  t.buttons(result,'套用範本')[0].click();await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('bots.factory.apply')[0].input)),{reservationId:'aaaaaaaa-0000-4000-8000-000000000001',botId:G(700),select:true})
+  assert.equal(t.callsOf('bot.list').length>before,true,'the Bot list is read again after creating')
+  assert.equal(t.win.document.querySelector('[data-reservation]'),null)
+  assert.match(t.by('botBindings').textContent,/由範本建立的 Bot.*PR 審核.*v1\.0\.0.*已關聯目前資料中心/)
+ }finally{t.close()}
+})
+
+test('v0.7.0 creating: a failed apply shows the reason and keeps the reservation; a renamed Bot can be chosen; cancelling asks once more',async()=>{
+ const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook})
+ try{
+  f.s.reservations.push({id:'aaaaaaaa-0000-4000-8000-000000000002',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:'PR 審核',agent:'claude',createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:''})
+  await t.complete();await openBotPage(t)
+  f.s.checks.push({state:'choose',candidates:[{id:G(701),name:'New bot',agent:'claude',paused:false,exact:false}]})
+  t.buttons(t.win.document.querySelector('[data-reservation]'),'尋找新 Bot')[0].click();await t.tick(0)
+  const card=()=>t.win.document.querySelector('[data-reservation]')
+  assert.match(card().textContent,/名稱不是「PR 審核」/)
+  const radio=card().querySelector('input[type=radio]');radio.checked=true;radio.dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  f.s.checks.push({state:'found',candidates:[],bot:{id:G(701),name:'New bot',agent:'claude',paused:false},homeError:'',conflicts:['skills/tfspr-review-relay'],warnings:['這個 Bot 的名稱是「New bot」'],plan:{soul:'create',files:[],skills:['tfspr-data-center','tfspr-review-relay'],memory:[],binding:'bots/bindings/x.json',backup:null},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
+  t.buttons(card(),'使用所選 Bot')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('bots.factory.check').at(-1)!.input.botId,G(701))
+  assert.match(card().textContent,/不會覆蓋既有的 Skills/);assert.equal(t.buttons(card(),'套用範本')[0].disabled,true,'a conflict blocks the apply')
+  f.s.checks.push({state:'found',candidates:[],bot:{id:G(701),name:'New bot',agent:'claude',paused:false},homeError:'',conflicts:[],warnings:[],plan:{soul:'create',files:[],skills:[],memory:[],binding:'b',backup:null},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
+  t.buttons(card(),'尋找新 Bot')[0].click();await t.tick(0)
+  f.s.applyReply={ok:false,error:{code:'EIO',message:'套用範本失敗（EIO）。 已復原，Bot 資料夾維持套用前的內容。'}}
+  t.buttons(card(),'套用範本')[0].click();await t.tick(0)
+  assert.match(card().textContent,/套用範本失敗（EIO）。 已復原/)
+  t.buttons(card(),'取消建立')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('bots.factory.cancel').length,0,'first click only asks')
+  t.buttons(card(),'確定取消這筆建立')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('bots.factory.cancel').length,1);assert.equal(t.win.document.querySelector('[data-reservation]'),null)
+ }finally{t.close()}
+})
+
+test('v0.7.0 waiting reservations are checked every 5 seconds only while the Bot page is open',async()=>{
+ const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook,virtualTimers:true})
+ try{
+  f.s.reservations.push({id:'aaaaaaaa-0000-4000-8000-000000000003',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:'PR 審核',agent:'claude',createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:''})
+  await t.complete();await openBotPage(t)
+  await t.tick(5000);await t.tick(5000)
+  assert.equal(t.callsOf('bots.factory.check').length,2)
+  t.by('pageBack').click();await t.tick(0)
+  await t.tick(5000);await t.tick(5000)
+  assert.equal(t.callsOf('bots.factory.check').length,2,'no polling after leaving the page')
+ }finally{t.close()}
+})
+
+test('v0.7.0 Bot template styles use the theme variables only (light and dark follow Orca)',async()=>{
+ const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8')
+ const block=css.slice(css.indexOf('/* v0.7.0 Bot templates'))
+ assert.ok(block.length>500)
+ assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours: only var(--…)')
 })

@@ -12,7 +12,7 @@ export const RELAY_TITLE = 'TFSPR-Bot-Relay'
 export const DEFAULT_BOT = 'PR 審核'
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const subjectOf = (prId: number) => 'PR ' + prId + ' Code Review'
-export type Bot = { id: string; name: string; paused: boolean }
+export type Bot = { id: string; name: string; paused: boolean; agent?: string }
 /** `at` is Orca's lastActivityAt (ms); when several chats match, the latest one wins. */
 export type Chat = { id: string; title: string; home?: boolean; at?: number }
 export type Phase = 'accepted' | 'reviewing' | 'needs_confirmation' | 'completed' | 'failed'
@@ -262,7 +262,7 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
   async function bots(): Promise<Bot[]> {
     const json = await cli(['bot', 'list'])
     const list = Array.isArray(json.result?.bots) ? json.result.bots : []
-    return list.filter((b: any) => UUID.test(String(b?.id)) && typeof b?.name === 'string').map((b: any) => ({ id: String(b.id), name: String(b.name), paused: b.paused === true }))
+    return list.filter((b: any) => UUID.test(String(b?.id)) && typeof b?.name === 'string').map((b: any) => ({ id: String(b.id), name: String(b.name), paused: b.paused === true, ...(typeof b.agent === 'string' && b.agent ? { agent: b.agent } : {}) }))
   }
   /** Exactly one unpaused Bot with this id, whose name is not shared. */
   async function resolveBot(botId: string): Promise<Bot> {
@@ -449,6 +449,6 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     for (const d of relayDirs()) for (const sub of ['queue', 'claimed']) { try { n += readdirSync(join(d, sub)).filter(x => /^[0-9a-f-]{36}\.json$/i.test(x)).length } catch {} }
     return n
   }
-  return { cli, orcaSupport, bots, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, get history() { return historyOf() }, historyError, closeHistory, relayRuntime, relayCommand, migrateHistory, queued }
+  return { cli, orcaSupport, bots, botHome, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, get history() { return historyOf() }, historyError, closeHistory, relayRuntime, relayCommand, migrateHistory, queued }
 }
 export type Dispatcher = ReturnType<typeof createDispatcher>

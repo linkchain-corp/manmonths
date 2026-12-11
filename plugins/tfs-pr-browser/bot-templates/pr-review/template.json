@@ -1,0 +1,19 @@
+{
+  "format": "orca-tfs-pr-browser.bot-template",
+  "schemaVersion": 1,
+  "id": "pr-review",
+  "name": "PR 審核",
+  "description": "審查 TFS Pull Request：Home Chat 接收外掛送審並主控，每次審核與複審各開獨立審核 chat，依嚴重／高／中／低分級在 PR 留言，再把結構化結果回報外掛。",
+  "version": "1.0.0",
+  "package": "package",
+  "defaults": {
+    "botName": "PR 審核",
+    "agent": "claude",
+    "agents": ["claude", "codex"],
+    "selectForDispatch": true
+  },
+  "requirements": [
+    "Bot 要能讀取並留言 TFS PR（例如在 Orca 為這個 Bot 加入 TFS MCP 工具），否則會回報「無法完成審核」。",
+    "送審經由外掛的「TFSPR-Bot-Relay」中繼送到這個 Bot 的 Home Chat，不需要另外設定。"
+  ]
+}

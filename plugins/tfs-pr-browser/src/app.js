@@ -1479,6 +1479,7 @@ function showManagement(id){
   for(const b of $('settingsNav').querySelectorAll('button'))b.setAttribute('aria-current',String(b.dataset.settings===id))
   $('pageTitle').focus();window.scrollTo(0,0)
   if(id==='linksPanel')loadLinks()
+  if(id==='botPanel')loadFactory()
 }
 function closeManagement(){
   for(const id of Object.keys(DRAWERS)){$(id).open=false;$(DRAWERS[id]).setAttribute('aria-expanded','false')}
@@ -2171,6 +2172,203 @@ $('copySoul').onclick=async()=>{
   b.disabled=false
   if(r.copied){$('soulSlot').replaceChildren();b.textContent='已複製 ✓';setTimeout(()=>{b.textContent=label},2500)}
   else{const box=node('div',undefined,'manual'),field=node('textarea');field.readOnly=true;field.value=$('soulText').value;const p=node('p','未複製（'+r.reason+'）。'+manualCopy(field,field.value),'hint');box.append(field,p);$('soulSlot').replaceChildren(box);field.focus();field.select()}
+}
+
+// ---- v0.7.0 Bot templates: reserve a name, the person creates the Bot in Orca, then the template is applied ----
+// Orca offers plugins no way to create a Bot; every write happens in the worker after its own checks.
+let factory=null,factoryTimer=0,factoryBusy=false,factoryPollUntil=0
+const factoryChecks=new Map(),factoryApplying=new Set(),factoryPicks=new Map(),factoryCancelAsk=new Set()
+const BINDING_STATE={ok:'已關聯目前資料中心',bot_missing:'Orca 中已找不到這個 Bot',other_data_center:'關聯於其他資料中心',unknown:'無法確認 Bot 狀態'}
+const agentName=id=>(factory&&factory.agentLabels&&factory.agentLabels[id])||id||'—'
+const sameBotName=(a,b)=>String(a).trim().toLowerCase()===String(b).trim().toLowerCase()
+function botNameIssue(n){
+  if(!n)return '請輸入 Bot 名稱。'
+  if(n.length>60)return 'Bot 名稱最多 60 個字。'
+  if(/[\\/:*?"<>|{}\u0000-\u001f\u007f]/.test(n))return 'Bot 名稱不能包含 \\ / : * ? " < > | { } 或控制字元。'
+  if(bots.some(b=>sameBotName(b.name,n)))return '已經有名為「'+n+'」的 Bot，請換一個名稱；既有的 Bot 不會被變更。'
+  if((factory?.reservations||[]).some(r=>!r.expired&&sameBotName(r.botName,n)))return '「'+n+'」已在建立中，請先完成或取消那一筆。'
+  return ''
+}
+function freeBotName(base){
+  const taken=[...bots.map(b=>b.name),...(factory?.reservations||[]).filter(r=>!r.expired).map(r=>r.botName)]
+  if(!taken.some(t=>sameBotName(t,base)))return base
+  for(let i=2;i<100;i++){const n=base+' '+i;if(!taken.some(t=>sameBotName(t,n)))return n}
+  return base
+}
+async function loadFactory(){
+  let r=null
+  try{r=await bridge.request('bots.factory.status')}catch(e){r={error:{code:'request',message:'無法讀取 Bot 範本（'+e.message+'）'}}}
+  factory=r||{}
+  for(const id of [...factoryChecks.keys()])if(!(factory.reservations||[]).some(x=>x.id===id))factoryChecks.delete(id)
+  renderFactory()
+  factoryPollUntil=Date.now()+30*60000
+  scheduleFactoryPoll()
+}
+function renderFactory(){
+  const f=factory||{},issue=$('botFactoryIssue'),notes=[]
+  if(f.error)notes.push(f.error.message)
+  for(const e of f.templateErrors||[])notes.push('範本'+(e.id?'「'+e.id+'」':'')+'無法使用：'+e.message)
+  if(f.botsError)notes.push('無法讀取 Orca Bot 清單：'+f.botsError.message)
+  issue.replaceChildren(...notes.map(t=>node('p',t)));issue.hidden=!notes.length
+  const list=$('botTemplateList'),templates=f.templates||[]
+  list.replaceChildren(...templates.map(t=>{const li=node('li',undefined,'template'),head=node('div',undefined,'templatehead');head.append(node('strong',t.name),node('span','v'+t.version,'badge'));if(t.skills.length)head.append(node('span','Skills：'+t.skills.join('、'),'muted'));li.append(head,node('p',t.description,'hint'));return li}))
+  if(!templates.length&&!f.error)list.append(node('li','沒有可用的 Bot 範本。','muted'))
+  $('botCreateOpen').disabled=!templates.length||!!f.error||!f.dataCenter?.ready
+  fillCreateForm(false)
+  renderReservations();renderBindings()
+}
+function fillCreateForm(reset){
+  const f=factory||{},sel=$('bcTemplate'),cur=sel.value
+  sel.replaceChildren(...(f.templates||[]).map(t=>new Option(t.name+'（v'+t.version+'）',t.id)))
+  if(cur&&[...sel.options].some(o=>o.value===cur))sel.value=cur
+  const dc=f.dataCenter||{}
+  $('bcDcRoot').textContent=dc.ready?dc.root+(dc.isDefault?'（預設位置）':''):'資料中心目前無法使用'
+  $('bcDcId').textContent=dc.storageId||'—'
+  $('bcDcHistory').textContent=dc.history?(dc.history.file||dc.history.dir)+(dc.history.engine==='sqlite'?'（SQLite，依 manifest 解析）':'（JSON，依 manifest 解析）'):'—'
+  $('bcDcBots').textContent=dc.bindingsDir||'—'
+  templateChanged(reset)
+}
+function templateChanged(reset){
+  const t=(factory?.templates||[]).find(x=>x.id===$('bcTemplate').value),agent=$('bcAgent'),prev=agent.value
+  $('bcTemplateDesc').textContent=t?t.description:''
+  agent.replaceChildren(...(t?t.agents:[]).map(a=>new Option(a.label,a.id)))
+  if(t)agent.value=reset||!prev||!t.agents.some(a=>a.id===prev)?t.defaults.agent:prev
+  if(t&&(reset||!$('bcName').value.trim()))$('bcName').value=freeBotName(t.defaults.botName)
+  $('bcRequirements').replaceChildren(...(t?t.requirements:[]).map(r=>node('li',r)))
+  $('bcInstall').replaceChildren(...(t?[node('p','套用時寫入新 Bot 的資料夾：'+t.files.map(x=>x.to).join('、')+'。SOUL.md 原內容先備份到資料中心；已存在的 Skills 不會被覆蓋。','hint')]:[]))
+}
+function closeCreateForm(focus=true){$('botCreateForm').hidden=true;$('botCreateOpen').setAttribute('aria-expanded','false');if(focus)$('botCreateOpen').focus()}
+$('botCreateOpen').onclick=()=>{
+  if(!$('botCreateForm').hidden){closeCreateForm();return}
+  $('botCreateForm').hidden=false;$('botCreateOpen').setAttribute('aria-expanded','true');$('bcError').hidden=true
+  fillCreateForm(true);$('bcName').focus();$('bcName').select()
+}
+$('bcCancel').onclick=()=>closeCreateForm()
+$('bcTemplate').onchange=()=>templateChanged(true)
+$('bcName').oninput=()=>{$('bcError').hidden=true}
+$('botCreateForm').onsubmit=async e=>{
+  e.preventDefault();if(factoryBusy)return
+  const name=$('bcName').value.trim(),err=$('bcError'),issue=botNameIssue(name)
+  if(issue){err.textContent=issue;err.hidden=false;$('bcName').focus();return}
+  factoryBusy=true;$('bcSubmit').disabled=true;err.hidden=true
+  let r
+  try{r=await bridge.request('bots.factory.prepare',{templateId:$('bcTemplate').value,botName:name,agent:$('bcAgent').value})}catch(x){r={ok:false,error:{message:'沒有收到結果（'+x.message+'）'}}}
+  factoryBusy=false;$('bcSubmit').disabled=false
+  if(!r||r.ok===false||!r.reservation){err.textContent=(r&&r.error&&r.error.message)||'建立失敗，未保留名稱。';err.hidden=false;$('bcName').focus();return}
+  closeCreateForm(false)
+  await loadFactory()
+  document.querySelector('[data-reservation="'+r.reservation.id+'"] h4')?.focus()
+}
+async function copyFactoryText(text,label){let r={copied:false};try{r=await bridge.request('clipboard.write',{text})}catch{}toast(r.copied?'已複製'+label:'未複製'+label+'，請手動選取')}
+function renderReservations(){
+  const box=$('botReservations'),list=factory?.reservations||[]
+  box.replaceChildren()
+  if(!list.length)return
+  box.append(node('h3','建立中的 Bot','sectiontitle'))
+  for(const r of list)box.append(reservationCard(r))
+}
+function reservationCard(r){
+  const c=node('article',undefined,'reservation');c.dataset.reservation=r.id
+  const h=node('h4','「'+r.botName+'」');h.tabIndex=-1
+  c.append(h,node('p','範本 '+r.template.name+' v'+r.template.version+' · Agent '+agentName(r.agent)+' · 保留於 '+fullTime(r.createdAt),'hint'))
+  if(r.lastError)c.append(node('p',r.lastError.message,'alert warn'))
+  const steps=node('ol',undefined,'steps'),s1=node('li')
+  s1.append('在 Orca 新增 Bot，名稱填「',node('strong',r.botName),'」，agent 選「'+agentName(r.agent)+'」。 ')
+  const copyName=btn('複製名稱','small link');copyName.onclick=()=>copyFactoryText(r.botName,'Bot 名稱');s1.append(copyName)
+  if(r.purpose){const p=node('p','用途（需要時可貼到 Orca）：'+r.purpose+' ','hint'),cp=btn('複製用途','small link');cp.onclick=()=>copyFactoryText(r.purpose,'用途');p.append(cp);s1.append(p)}
+  steps.append(s1,node('li','建立後回到這裡：外掛每 5 秒自動尋找新出現的 Bot，也可以按「尋找新 Bot」。只會使用保留名稱之後才出現的 Bot。'),node('li','確認後按「套用範本」：寫入 SOUL.md 與 Skills，並在資料中心建立關聯。'))
+  c.append(steps)
+  const result=node('div',undefined,'checkresult');result.setAttribute('role','status');c.append(result)
+  paintCheck(c,r)
+  return c
+}
+function paintCheck(card,r){
+  const box=card.querySelector('.checkresult'),check=factoryChecks.get(r.id),bar=node('div',undefined,'row')
+  box.replaceChildren()
+  const find=btn('尋找新 Bot','small');find.onclick=()=>checkReservation(r.id,true)
+  const cancel=btn(factoryCancelAsk.has(r.id)?'確定取消這筆建立':'取消建立','small'+(factoryCancelAsk.has(r.id)?' danger':''))
+  cancel.onclick=()=>cancelReservation(r.id,cancel)
+  if(factoryApplying.has(r.id)){box.append(node('p','正在套用範本…'));return}
+  if(r.expired){box.append(node('p','這筆建立已超過 24 小時。為避免把無關的 Bot 當成新 Bot，請取消後重新建立。','alert warn'));bar.append(cancel);box.append(bar);return}
+  if(r.state==='installing'){box.append(node('p','上次套用尚未完成，重新讀取時會自動復原或完成。'));bar.append(find);box.append(bar);return}
+  if(!check||check.state==='waiting'){box.append(node('p',check?'還沒有新出現的 Bot（'+new Date(check.at).toLocaleTimeString('zh-TW',{hour12:false})+' 檢查）。':'尚未檢查。','muted'));bar.append(find,cancel);box.append(bar);return}
+  if(check.state==='error'||check.state==='expired'){box.append(node('p',check.message,'alert warn'));bar.append(find,cancel);box.append(bar);return}
+  if(check.state==='choose'){
+    box.append(node('p',(check.message?check.message+' ':'')+'有新出現的 Bot，但名稱不是「'+r.botName+'」（或有多個同名）。請選擇要套用範本的 Bot：'))
+    const group=node('div',undefined,'choices');group.setAttribute('role','radiogroup');group.setAttribute('aria-label','新出現的 Bot')
+    for(const b of check.candidates){const label=node('label'),radio=node('input');radio.type='radio';radio.name='pick-'+r.id;radio.value=b.id;radio.checked=factoryPicks.get(r.id)===b.id;radio.onchange=()=>factoryPicks.set(r.id,b.id);label.append(radio,' '+b.name+(b.agent?'（'+agentName(b.agent)+'）':'')+(b.paused?'（已暫停）':''));group.append(label)}
+    const use=btn('使用所選 Bot','small primary');use.onclick=()=>{const id=factoryPicks.get(r.id);if(id)checkReservation(r.id,true,id);else toast('請先選擇一個 Bot')}
+    box.append(group);bar.append(use,find,cancel);box.append(bar);return
+  }
+  // found
+  const b=check.bot,plan=check.plan
+  box.append(node('p','找到新的 Bot「'+b.name+'」（'+agentName(b.agent)+'）。','ok'))
+  for(const w of check.warnings||[])box.append(node('p',w,'alert warn'))
+  if(check.homeError)box.append(node('p',check.homeError,'alert warn'))
+  if(check.conflicts&&check.conflicts.length)box.append(node('p','Bot 資料夾已經有 '+check.conflicts.join('、')+'。外掛不會覆蓋既有的 Skills 或記憶，無法套用此範本。','alert bad'))
+  const ul=node('ul',undefined,'plan')
+  ul.append(node('li',plan.soul==='replace'?'SOUL.md：換成範本內容（原內容備份到資料中心 '+plan.backup+'）':'SOUL.md：建立'))
+  for(const s of plan.skills)ul.append(node('li','skills/'+s+'：新增'))
+  for(const m of plan.memory)ul.append(node('li','memory/'+m+'.md：新增'))
+  ul.append(node('li','資料中心：建立關聯設定 '+plan.binding))
+  box.append(ul)
+  const t=(factory?.templates||[]).find(x=>x.id===check.template.id),sel=node('label',undefined,'check'),cb=node('input');cb.type='checkbox';cb.checked=card.dataset.select?card.dataset.select==='1':t?t.defaults.selectForDispatch!==false:true;cb.onchange=()=>{card.dataset.select=cb.checked?'1':'0'}
+  sel.append(cb,' 套用後設為送審 Bot');box.append(sel)
+  const go=btn('套用範本','small primary');go.disabled=!!check.homeError||!!(check.conflicts&&check.conflicts.length);go.onclick=()=>applyReservation(r.id,b.id,cb.checked)
+  bar.append(go,find,cancel);box.append(bar)
+}
+function repaintReservation(id){const r=(factory?.reservations||[]).find(x=>x.id===id),card=document.querySelector('[data-reservation="'+id+'"]');if(r&&card)paintCheck(card,r)}
+async function checkReservation(id,manual=false,botId=''){
+  let r
+  try{r=await bridge.request('bots.factory.check',{reservationId:id,...(botId?{botId}:{})})}catch(e){r={state:'error',message:'無法檢查（'+e.message+'）'}}
+  if(r&&r.ok===false)r={state:r.error?.code==='no_reservation'?'gone':'error',message:r.error?.message||'無法檢查'}
+  if(r.state==='gone'){await loadFactory();return}
+  const prev=factoryChecks.get(id),next={...r,at:Date.now()}
+  factoryChecks.set(id,next)
+  // Polls repaint only when something changed, so a focused control is not replaced every 5 seconds.
+  if(manual||!prev||JSON.stringify({...prev,at:0})!==JSON.stringify({...next,at:0})||next.state==='waiting')repaintReservation(id)
+  if(manual)document.querySelector('[data-reservation="'+id+'"] .checkresult')?.focus?.()
+}
+async function applyReservation(id,botId,select){
+  if(factoryApplying.has(id))return
+  factoryApplying.add(id);repaintReservation(id)
+  let r
+  try{r=await bridge.request('bots.factory.apply',{reservationId:id,botId,select},{timeoutMs:120000})}catch(e){r={ok:false,error:{message:'沒有收到結果（'+e.message+'）。重新開啟本頁時會自動復原未完成的套用。'}}}
+  factoryApplying.delete(id)
+  if(!r||r.ok!==true){factoryChecks.set(id,{state:'error',message:(r&&r.error&&r.error.message)||'套用失敗。',at:Date.now()});await loadFactory();return}
+  factoryChecks.delete(id)
+  toast('已建立「'+r.bot.name+'」並套用「'+r.template.name+'」範本'+(r.selected?'，已設為送審 Bot':''))
+  await loadFactory();await loadBots()
+  $('botBindings').querySelector('[data-bot="'+r.bot.id+'"]')?.focus()
+}
+async function cancelReservation(id,button){
+  if(!factoryCancelAsk.has(id)){factoryCancelAsk.add(id);repaintReservation(id);document.querySelector('[data-reservation="'+id+'"] .btn.danger')?.focus();return}
+  factoryCancelAsk.delete(id)
+  let r;try{r=await bridge.request('bots.factory.cancel',{reservationId:id})}catch(e){r={ok:false,error:{message:e.message}}}
+  if(r&&r.ok===false)toast(r.error?.message||'無法取消')
+  factoryChecks.delete(id);await loadFactory();$('botCreateOpen').focus()
+}
+function renderBindings(){
+  const box=$('botBindings'),list=factory?.bindings||[]
+  box.replaceChildren()
+  if(!list.length)return
+  const ul=node('ul',undefined,'bindinglist')
+  for(const b of list){
+    const li=node('li',undefined,'binding s-'+b.state);li.dataset.bot=b.botId;li.tabIndex=-1
+    li.append(node('strong',b.botName),node('span',b.template.name+' v'+b.template.version,'badge'),node('span',BINDING_STATE[b.state]||b.state,'bstate'),node('span',fullTime(b.installedAt),'muted'))
+    if(b.savedName&&b.savedName!==b.botName)li.title='建立時名稱：'+b.savedName
+    ul.append(li)
+  }
+  box.append(node('h3','由範本建立的 Bot','sectiontitle'),ul)
+}
+function scheduleFactoryPoll(){
+  clearTimeout(factoryTimer);factoryTimer=0
+  const waiting=(factory?.reservations||[]).some(r=>!r.expired&&r.state==='awaiting_bot'&&factoryChecks.get(r.id)?.state!=='found'&&!factoryApplying.has(r.id))
+  if(managementPage==='botPanel'&&waiting&&Date.now()<factoryPollUntil)factoryTimer=setTimeout(pollFactory,5000)
+}
+async function pollFactory(){
+  for(const r of factory?.reservations||[])if(!r.expired&&r.state==='awaiting_bot'&&factoryChecks.get(r.id)?.state!=='found'&&!factoryApplying.has(r.id)&&managementPage==='botPanel')await checkReservation(r.id)
+  scheduleFactoryPoll()
 }
 
 // Searchable controls adapt the existing select values and change handlers; queries stay unchanged.
