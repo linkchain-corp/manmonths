@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 2,
+  "id": "tfs-pr-browser",
+  "publisher": "linkchain-corp",
+  "name": "TFS PR 清單",
+  "version": "0.5.6",
+  "description": "在 Orca 集中瀏覽與搜尋 TFS／Azure DevOps Server 的 PR，掌握待審核、建立者與處理狀態；可選用 AI Bot 協助審核及 Orca 專案關聯。",
+  "repository": "https://github.com/linkchain-corp/manmonths",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tfs-pr-browser",
+        "title": "TFS PR 清單",
+        "icon": {
+          "path": "M3 1h5v1H6v4H5V2H3z M10 1h4v1h-3v1h2.5v1H11v2h-1z M16 1h5v1h-4v1h4v3h-5V5h4V4h-4z M2 8h5.5Q11 8 11 11.5V13q0 3.5-3.5 3.5H5V23H2z M5 11v2.5h2.5q.5 0 .5-.5v-1.5q0-.5-.5-.5z M13 8h5.5Q22 8 22 11.5V13q0 2.5-2.5 3L23 23h-3.5l-3-6.5H16V23h-3z M16 11v2.5h2.5q.5 0 .5-.5v-1.5q0-.5-.5-.5z",
+          "viewBox": "0 0 24 24",
+          "mode": "fill"
+        },
+        "entry": "src/panel.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tfs-reader",
+        "tooltip": "唯讀 TFS PR 清單",
+        "icon": "branch",
+        "text": "TFS PR"
+      }
+    ],
+    "settings": [
+      {
+        "key": "tfsCollectionUrl",
+        "title": "TFS Collection 網址",
+        "description": "TFS／Azure DevOps Server 的 Collection 網址（必須是 https）。預設為公司 TFS，通常不用修改；清空時外掛不會連線。",
+        "type": "string",
+        "default": "https://tfs.lingcheng.tw/tfs/DefaultCollection",
+        "maxLength": 300,
+        "placeholder": "https://tfs.example.com/tfs/DefaultCollection"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.webp",
+    "alt": "TFS PR 外掛封面，以藍色及青綠色 PR 與 AI 圖示，搭配實際深色介面的 DEMO 清單，介紹分層瀏覽、搜尋篩選與選用的 AI 審核。"
+  },
+  "screenshots": [
+    {
+      "path": "assets/dark.webp",
+      "alt": "深色主題下的 DEMO PR 清單，以藍色 Project 與青綠色 Repository 分層，顯示審核角色及 Bot 派送狀態。",
+      "caption": "深色主題：依專案與存放庫掌握 PR 全貌。"
+    },
+    {
+      "path": "assets/light.webp",
+      "alt": "淺色主題下的 DEMO PR 清單，保留專案與存放庫層級、待審核標籤及清楚的操作按鈕。",
+      "caption": "淺色主題：明亮環境下也能清楚閱讀。"
+    },
+    {
+      "path": "assets/detail.webp",
+      "alt": "DEMO PR 詳情面板與清單並列，顯示分支、Commit、建立者、審核者與說明。",
+      "caption": "PR 詳情：查看審核資訊，再決定下一步。"
+    },
+    {
+      "path": "assets/search.webp",
+      "alt": "以發票關鍵字、DEMO 專案、shop-web 存放庫及全部狀態交叉篩選，摘要顯示實際生效條件。",
+      "caption": "搜尋篩選：多條件聚焦，清楚掌握查詢範圍。"
+    },
+    {
+      "path": "assets/links.webp",
+      "alt": "Orca 專案關聯管理頁，呈現 DEMO 自動、手動與尚未關聯的專案及管理入口。",
+      "caption": "專案關聯（選用）：依 Orca 專案與工作區縮小查詢範圍。"
+    },
+    {
+      "path": "assets/bot.webp",
+      "alt": "審核 Bot 設定頁顯示已選取的 DEMO Bot、中繼狀態及管理入口。",
+      "caption": "AI 審核（選用）：選擇 Bot 並管理送審中繼。"
+    }
+  ]
+}

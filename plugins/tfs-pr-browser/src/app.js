@@ -1,0 +1,2168 @@
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder} from './ui-helpers.js'
+const $=id=>document.getElementById(id), bridge=orca.plugin
+const INTRO_KEY='onboarding.v1.dismissed'
+const introState={connection:'loading',botsLoaded:false,linksKnown:false,linksSupported:true,relay:null}
+let introStamp=''
+let connectionConfigured=true,introDismissed=false,connectionPending=false,botReadFailed=false,orcaLow=false,orcaWarned=false
+const ALL={id:'',name:'全部建立者',account:''}
+const SCOPE_LABEL={all:'全部 PR',review:'待我審核',mine:'我建立的'},STATUS_LABEL={active:'作用中',completed:'已完成',abandoned:'已放棄',all:'全部狀態'}
+const GROUP_LABEL={tree:'專案 → 存放庫',project:'僅依專案',none:'混合清單'}
+const node=(tag,text,cls)=>{const el=document.createElement(tag);if(text!==undefined&&text!==null)el.textContent=text;if(cls)el.className=cls;return el}
+const btn=(text,cls,title)=>{const b=node('button',text,'btn '+(cls||''));b.type='button';if(title)b.title=title;return b}
+const reviewText=row=>row.web+' 請審核'
+const shortSha=sha=>sha?sha.slice(0,8):'—'
+
+// ---- State --------------------------------------------------------------
+const RANGE_LABEL={all:'全部 TFS',orca:'已關聯 Orca 專案',workspace:'目前 Workspace'}
+let linkRows=[],linksSequence=0,linkRevision=0,linkStamp='',integrationWarning='',currentRangeWarning=''
+let prefs=normalizePrefs(null),prefsTimer=0
+let activeWorkspace=null
+let scope='all',selectedCreators=[],people=[],peopleState='none',pickerSerial=0
+/** Names of chosen creators (shown while the creator list is not loaded), by identity id. */
+const creatorLabels=new Map()
+let summary=null,lastPage=null,page=0,collapsed=new Set(),selectedKey='',selectedRow=null,projects=[],repos=[],reposLoaded=false,projectsReady=false,repoSeq=0,pageSeq=0,detailSeq=0
+let det=null,forceNext=false,conflictRetry=0,projectsLoaded=false
+const activityTried=new Set(),manualCopies=new Map(),pickers=new Map()
+const clock=createQueryClock(run)
+
+// ---- v0.5.3 project aliases and custom group order --------------------------------------------------------------
+// Kept by the worker per TFS collection (layout.v1) and shared by every panel: the list drag, the management page and
+// the group order the worker applies before paging all read and write the same copy. Aliases are display text only:
+// TFS calls, the Bot, review history and project links keep using project ids and TFS names.
+let layout={aliases:{},projects:[],repos:{},custom:false,loaded:false},layoutStamp='',layoutRevision=0
+const aliasOf=id=>layout.aliases[id]||''
+/** Display name of a project: its alias, else the TFS name. */
+const pname=(id,name)=>aliasOf(id)||name
+/** Hover text of a project name: the alias with the TFS name it stands for. */
+const ptitle=(id,name)=>aliasOf(id)?aliasOf(id)+'（原始名稱：'+name+'）':name
+function applyLayout(dto){
+  if(!dto||typeof dto!=='object')return
+  const next={aliases:dto.aliases||{},projects:dto.projects||[],repos:dto.repos||{},custom:!!dto.custom,loaded:dto.loaded!==false}
+  const stamp=JSON.stringify([next.aliases,next.projects,next.repos])
+  if(stamp===layoutStamp){layout.loaded=next.loaded;return}
+  const aliasesChanged=JSON.stringify(next.aliases)!==JSON.stringify(layout.aliases)
+  layout=next;layoutStamp=stamp;layoutRevision++
+  fillContext();fillRepos()
+  if(det)renderDetail()
+  renderLayoutManager()
+  if(drag)return
+  // A search may match by alias: an alias change runs the search again; an order change only redraws the page.
+  if(aliasesChanged&&$('search').value.trim())schedule(true,prefs.cacheMode==='low')
+  else if(lastPage)loadPage()
+}
+async function loadLayout(){try{applyLayout(await bridge.request('layout.get'))}catch{}}
+
+// ---- Icons: CSS masks (style.css .i-*), no external assets and no extra DOM inside rows ---------------
+/** A standalone icon element; `label` makes it an image with a name, otherwise it is decoration. */
+function icon(name,cls,label){
+  const el=document.createElement('span');el.className='ic i-'+name+(cls?' '+cls:'')
+  if(label){el.setAttribute('role','img');el.setAttribute('aria-label',label)}else el.setAttribute('aria-hidden','true')
+  return el
+}
+/** Draws the icon on an existing element (::before), so a button or badge needs no child for it. */
+const withIcon=(el,name)=>{el.classList.add('ix');for(const c of [...el.classList])if(c.startsWith('i-'))el.classList.remove(c);el.classList.add('i-'+name);return el}
+const iconBtn=(name,label,cls)=>{const b=btn('', 'icon '+(cls||''),label);b.setAttribute('aria-label',label);return withIcon(b,name)}
+
+function chevron(){const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');svg.setAttribute('class','chevron');svg.setAttribute('viewBox','0 0 16 16');svg.setAttribute('aria-hidden','true');path.setAttribute('d','M4 6l4 4 4-4');path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');path.setAttribute('stroke-width','1.5');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');svg.append(path);return svg}
+
+// ---- Preferences (Orca storage) ------------------------------------------
+// v0.4.6 repository colours (classification only): { projectId: { repoId: colour index } } in this plugin's Orca
+// storage. Eight colours dealt round robin per project in the order repositories first appear in the list (by name
+// within the project), then kept through collapse, search, sort, refresh, rename, restart or theme switch. On a page,
+// a repository whose stored colour equals the header right before it shows another one (displayRepoColors).
+// repoColors.v1 (24 colours) and repoColors.v2 (dealt over the complete TFS list, which let neighbours share a colour)
+// are dropped once and dealt again.
+const REPO_COLORS_KEY='repoColors.v3',LEGACY_REPO_COLORS=['repoColors.v1','repoColors.v2']
+let repoColors={},repoColorRevision=0,repoColorsTimer=0,repoShown=new Map()
+function saveRepoColors(){clearTimeout(repoColorsTimer);repoColorsTimer=setTimeout(async()=>{repoColorsTimer=0;try{const r=mergeRepoColors(await orca.storage.get(REPO_COLORS_KEY),repoColors);repoColors=r.map;await orca.storage.set(REPO_COLORS_KEY,repoColors);if(r.changed){repoColorRevision++;if(lastPage)renderPage(lastPage)}}catch{}},300)}
+async function loadRepoColors(){
+  try{repoColors=normalizeRepoColors(await orca.storage.get(REPO_COLORS_KEY))}catch{repoColors={}}
+  for(const key of LEGACY_REPO_COLORS){try{if(await orca.storage.get(key)!=null)await orca.storage.set(key,null)}catch{}}
+}
+const storedColour=(projectId,repoId)=>repoColors[projectId]?.[repoId]??0
+/** Before a page is drawn: deal colours to repositories seen for the first time, then decide what each header shows. */
+function prepareRepoColors(pg){
+  const headers=pg.items.filter(it=>it.type==='group').map(it=>({level:it.group.level,projectId:it.group.projectId,repoId:it.group.repoId}))
+  if(dealRepoColors(repoColors,headers.filter(h=>h.level==='repo'&&h.projectId&&h.repoId).map(h=>({projectId:h.projectId,id:h.repoId}))))saveRepoColors()
+  repoShown=displayRepoColors(headers,storedColour)
+}
+const shownColour=(projectId,repoId)=>repoShown.get(projectId+'/'+repoId)??-1
+/** Colour a repository header or PR group: the palette shades become CSS variables the stylesheet maps per theme. */
+function paintRepo(el,projectId,repoId){
+  const index=shownColour(projectId,repoId);if(index<0)return
+  const c=repoShades(index);el.classList.add('rc');el.dataset.color=String(index)
+  for(const [k,v] of [['bg-d',c.bgD],['fg-d',c.fgD],['hover-d',c.hoverD],['body-d',c.bodyD],['bg-l',c.bgL],['fg-l',c.fgL],['hover-l',c.hoverL],['body-l',c.bodyL]])el.style.setProperty('--rc-'+k,v)
+}
+function savePrefs(){mirrorLegacy(prefs);clearTimeout(prefsTimer);prefsTimer=setTimeout(()=>{orca.storage.set('prefs',prefs).catch(()=>{})},300)}
+function saveCollapsed(){prefs.collapsed=[...collapsed].slice(-MAX_COLLAPSED);collapsed=new Set(prefs.collapsed);savePrefs()}
+function applyPrefsToControls(){
+  $('queryRange').value=prefs.range
+  $('sort').value=prefs.sort;$('pageSize').value=String(prefs.pageSize);$('cacheMode').value=prefs.cacheMode
+  collapsed=new Set(prefs.collapsed)
+  for(const b of $('viewMode').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.view===prefs.viewMode))
+  paintGroupMenu()
+  // Chosen projects and repositories not loaded yet show as "loading" items, so the restored choice is kept.
+  fillStatus();fillContext();fillRepos();updateFavorite();updateFilterState()
+}
+
+// ---- Optional Orca project integration -----------------------------------
+function updateLinks(rows){const stamp=JSON.stringify(rows);if(stamp!==linkStamp){linkRows=rows;linkStamp=stamp;linkRevision++}if(rows.length)introState.linksKnown=true;renderIntro()}
+function workspaceSelect(workspaces,tfsProjectId,repoId){
+  const sel=node('select');sel.className='workspace-open';sel.title='開啟對應 Workspace（不建立或切換 Git 分支）';sel.setAttribute('aria-label','開啟對應 Workspace');sel.append(new Option('開啟 Workspace…',''))
+  sel.options[0].disabled=true
+  for(const w of workspaces)sel.append(new Option(w.name,w.id))
+  sel.onclick=e=>e.stopPropagation()
+  sel.onchange=async e=>{e.stopPropagation();if(!sel.value)return;sel.disabled=true;try{await bridge.request('links.open',{workspaceId:sel.value,tfsProjectId,repoId})}catch(error){const status=managementPage?$('linksStatus'):$('rangeWarning');status.hidden=false;status.textContent='開啟 Workspace 失敗：'+error.message}finally{sel.value='';sel.disabled=false}}
+  const wrap=node('span',undefined,'workspace-action'),toggle=iconBtn('open','開啟對應 Workspace','small'),popup=node('span',undefined,'workspace-popup')
+  popup.hidden=true;popup.id='workspace-popup-'+(++pickerSerial);toggle.setAttribute('aria-expanded','false');toggle.setAttribute('aria-haspopup','dialog');toggle.setAttribute('aria-controls',popup.id)
+  popup.setAttribute('role','dialog');popup.setAttribute('aria-label','選擇要開啟的 Workspace');popup.append(sel);wrap.append(toggle,popup)
+  const picker=searchableSelect(sel,{clearable:false})
+  const position=()=>{
+    if(popup.hidden)return
+    const list=picker.wrap.querySelector('.picker-options');popup.style.maxHeight='';list.style.maxHeight=''
+    const box=popup.getBoundingClientRect(),place=popupPosition(toggle.getBoundingClientRect(),{width:box.width||280,height:box.height||160},{width:window.innerWidth,height:window.innerHeight})
+    Object.assign(popup.style,{left:place.left+'px',top:place.top+'px',width:place.width+'px',maxHeight:place.maxHeight+'px'})
+    list.style.maxHeight=Math.max(0,Math.min(240,place.maxHeight-52))+'px'
+  }
+  let portaled=false,closing=false
+  const owns=target=>target instanceof Node&&(wrap.contains(target)||popup.contains(target))
+  const outside=e=>{if(!owns(e.target))close()}
+  const scrolled=e=>{if(!(e.target instanceof Node)||!popup.contains(e.target))close()}
+  const close=()=>{
+    if(closing)return
+    closing=true;picker.close()
+    popup.hidden=true
+    if(portaled){wrap.append(popup);portaled=false}
+    toggle.setAttribute('aria-expanded','false')
+    document.removeEventListener('pointerdown',outside,true);document.removeEventListener('scroll',scrolled,true);window.removeEventListener('resize',position)
+    if(activeWorkspace?.owner===wrap)activeWorkspace=null
+    closing=false
+  }
+  const open=()=>{
+    if(sel.disabled||!wrap.isConnected)return
+    activeWorkspace?.close();activeWorkspace={owner:wrap,close}
+    popup.style.width=Math.max(0,Math.min(280,window.innerWidth-16))+'px';popup.style.maxHeight='';popup.hidden=false
+    const list=picker.wrap.querySelector('.picker-options');list.style.maxHeight=''
+    // Outside sticky headers and list overflow: one opaque, viewport-positioned overlay.
+    $('app').append(popup);portaled=true
+    toggle.setAttribute('aria-expanded','true');picker.wrap.querySelector('input').focus();picker.open()
+    position()
+    document.addEventListener('pointerdown',outside,true);document.addEventListener('scroll',scrolled,true);window.addEventListener('resize',position)
+  }
+  toggle.onclick=e=>{e.stopPropagation();if(popup.hidden)open();else close()}
+  const escape=e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();e.stopPropagation();close();toggle.focus()}}
+  popup.addEventListener('keydown',escape,true);wrap.onkeydown=e=>{escape(e);e.stopPropagation()}
+  sel.onkeydown=e=>{escape(e);e.stopPropagation()}
+  const blur=e=>{if(!owns(e.relatedTarget))close()}
+  wrap.addEventListener('focusout',blur);popup.addEventListener('focusout',blur)
+  sel.addEventListener('change',()=>{close();toggle.focus()})
+  return wrap
+}
+function rangeChanged(){
+  activeWorkspace?.close()
+  currentRangeWarning=''
+  $('queryRange').value=prefs.range;savePrefs();$('queryRange').classList.toggle('set',prefs.range!=='all')
+  bridge.request('view.release').catch(()=>{})
+  projects=[];repos=[];reposLoaded=false;projectsLoaded=false;projectsReady=false;++repoSeq;people=[];peopleState='none';fillPeople()
+  // A query range and chosen projects never combine across ranges: a new range starts without projects or repositories.
+  prefs.projects=[];prefs.repos=[];savePrefs();summary=null;lastPage=null
+  $('detail').hidden=true;selectedKey='';selectedRow=null;det=null;$('layout').classList.remove('hasDetail');$('rows').replaceChildren()
+  fillProjects();schedule(true)
+}
+$('queryRange').onchange=()=>{prefs.range=$('queryRange').value;rangeChanged()}
+$('browseAll').onclick=()=>{closeManagement();prefs.range='all';rangeChanged()}
+$('linksToggle').onclick=()=>openDrawer('linksPanel')
+$('redetect').onclick=()=>loadLinks(true)
+async function loadLinks(force=false){
+  activeWorkspace?.close()
+  const seq=++linksSequence;$('linksStatus').textContent='正在讀取專案關聯…'
+  try{
+    const data=await bridge.request('links.list',{force});if(seq!==linksSequence)return
+    introState.linksKnown=true;updateLinks(data.rows||[]);if(lastPage)renderPage(lastPage);$('linksRows').replaceChildren()
+    $('linksStatus').textContent=data.warning||(!linkRows.length?'Orca 尚未加入專案；仍可瀏覽全部 TFS。':linkRows.filter(r=>r.state==='linked').length+' / '+linkRows.length+' 個專案已關聯')
+    if(!data.supported)return
+    const [ps,rs]=await Promise.all([bridge.request('meta.projects',{}),bridge.request('meta.repos',{})]);if(seq!==linksSequence)return
+    for(const row of linkRows){
+      const box=node('div',undefined,'linkrow'),header=node('strong',row.name+' · '+(row.state==='linked'?'已關聯（'+(row.link.source==='manual'?'手動':'自動')+'）':row.state==='invalid'?'關聯失效':'未關聯'))
+      header.title=row.hostId||'未提供主機';box.append(header);box.classList.add('state-'+row.state)
+      if(row.reason)box.append(node('p',row.reason,'hint'))
+      const controls=node('div',undefined,'row'),project=node('select'),repo=node('select')
+      project.setAttribute('aria-label',row.name+' 的 TFS 專案');repo.setAttribute('aria-label',row.name+' 的 TFS 存放庫')
+      project.append(new Option('選擇 TFS Project',''));for(const p of ps.projects||[])project.append(new Option(projectLabel(p),p.id))
+      const fill=()=>{repo.replaceChildren(new Option('選擇 Repository',''));for(const r of rs.repos||[]){if(r.projectId!==project.value)continue;const label=r.name+(row.candidates?.includes(r.id)?'（Remote 候選）':row.suggested?.includes(r.id)?'（同名建議）':'');repo.append(new Option(label,r.id))}}
+      project.value=row.link?.tfsProjectId||'';fill();repo.value=row.link?.repoId||'';project.onchange=fill
+      const save=btn('儲存關聯','small'),remove=btn('解除','small');remove.disabled=row.state==='unlinked'
+      const change=async(unlink)=>{save.disabled=true;remove.disabled=true;try{await bridge.request('links.set',{projectId:row.id,hostId:row.hostId,tfsProjectId:project.value,repoId:unlink?'':repo.value});await loadLinks()}catch(e){$('linksStatus').textContent='關聯更新失敗：'+e.message}finally{save.disabled=false;remove.disabled=false}}
+      save.onclick=()=>{if(!repo.value){$('linksStatus').textContent='請先選擇專案及存放庫。';return}change(false)};remove.onclick=()=>change(true)
+      const p=ps.projects?.find(p=>p.id===row.link?.tfsProjectId),r=rs.repos?.find(r=>r.id===row.link?.repoId)
+      box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary'))
+      const actions=node('div',undefined,'linkactions'),edit=btn(row.state==='unlinked'?'建立關聯':'修改','small'),cancel=btn('取消','small')
+      controls.hidden=true;controls.append(project,repo,save,cancel);searchableSelect(project,{clearable:false});searchableSelect(repo,{clearable:false})
+      edit.onclick=()=>{controls.hidden=false;edit.hidden=true;project.focus()}
+      cancel.onclick=()=>{project.value=row.link?.tfsProjectId||'';fill();repo.value=row.link?.repoId||'';controls.hidden=true;edit.hidden=false;edit.focus()}
+      actions.append(edit)
+      if(row.state!=='unlinked'||row.workspaces.length){const more=node('details',undefined,'linkmore'),label=node('summary','更多');more.append(label);if(row.state!=='unlinked')more.append(remove);if(row.state==='linked'&&row.workspaces.length)more.append(workspaceSelect(row.workspaces,row.link.tfsProjectId,row.link.repoId));actions.append(more)}
+      box.append(actions,controls);$('linksRows').append(box)
+    }
+    $('linksSearch').oninput();if(force&&prefs.range!=='all')rangeChanged()
+  }catch(e){if(seq===linksSequence)$('linksStatus').textContent='關聯偵測失敗（不代表沒有 PR）：'+e.message}
+}
+bridge.on('links.changed',data=>{if(data?.rows)updateLinks(data.rows);if(prefs.range!=='all')rangeChanged();else if(lastPage)renderPage(lastPage)})
+bridge.on('links.workspaceChanged',()=>{if(prefs.range==='workspace')rangeChanged()})
+
+// ---- Optional onboarding and local help ---------------------------------
+// Derive welcome states from existing responses only; opening this dialog never requests data.
+function renderIntro(){
+  const state=introState.connection,missing=!connectionConfigured
+  const stamp=JSON.stringify([introState,missing,botReadFailed,botId,bots,linkRevision])
+  if(stamp===introStamp)return
+  introStamp=stamp
+  const tfs=missing?['尚未設定','設定 TFS Collection 後即可查詢。','設定連線','warn']:state==='ok'?['可使用','已成功查詢 TFS，可以開始瀏覽與搜尋 PR。','','ready']:state==='partial'?['部分可使用','已連線，部分專案查詢失敗；可先瀏覽已取得的 PR。','檢查設定','warn']:state==='error'?['查詢失敗','目前查詢未成功，請查看清單中的錯誤詳情及連線設定。','檢查設定','warn']:['查詢中','正在查詢 TFS，結果會自動更新；無須再次確認。','','']
+  $('introTfsState').textContent=tfs[0];$('introTfsText').textContent=tfs[1];$('introTfsAction').hidden=!tfs[2];$('introTfsAction').textContent=tfs[2];$('introTfsRow').dataset.tone=tfs[3]
+  const bot=bots.find(b=>b.id===botId&&!b.paused),relay=introState.relay,abnormal=!!(relay&&(relay.pendingCreate||!relay.running&&relay.terminal?.handle))
+  $('introBotState').textContent=botReadFailed?'讀取失敗':!introState.botsLoaded?'讀取中':abnormal?'需檢查中繼':bot?'已就緒':'尚未設定'
+  $('introBotText').textContent=botReadFailed?'暫時無法讀取 Bot；仍可搜尋、瀏覽 PR。':bot?'已選擇「'+bot.name+'」。'+(abnormal?'請到 Bot 設定檢查中繼。':'可將 PR 交給 Bot 協助審核。'):'將 PR 交給 Bot 協助審核；不影響搜尋與瀏覽。'
+  $('introBotAction').textContent=botReadFailed||bot?'管理 Bot':'設定 Bot';$('introBotAction').hidden=!introState.botsLoaded
+  $('introBotRow').dataset.tone=botReadFailed||abnormal?'warn':bot?'ready':''
+  const linked=linkRows.filter(r=>r.state==='linked').length,invalid=linkRows.some(r=>r.state==='invalid')
+  $('introLinksState').textContent=!introState.linksSupported?'目前版本不支援':invalid?(linked?'部分關聯需確認':'關聯需確認'):linked?'已就緒 · '+linked+' 個':introState.linksKnown?'尚未關聯':'尚未載入'
+  $('introLinksText').textContent=!introState.linksSupported?'仍可直接使用全部 TFS 查詢。':linked?'已關聯的專案可用於縮小查詢範圍；也可繼續查詢全部 TFS。':introState.linksKnown?'可直接查詢全部 TFS；需要時再關聯 Orca 專案或 Workspace。':'尚未載入關聯資料。可直接查詢 TFS，或進入管理查看既有設定。'
+  $('introLinksAction').textContent=introState.linksKnown&&!linked?'設定關聯':'管理關聯';$('introLinksAction').hidden=!introState.linksSupported;$('introLinksRow').dataset.tone=invalid?'warn':linked?'ready':''
+  $('introReadiness').textContent=missing?'尚需設定 TFS 連線；你仍可先進入主畫面。':state==='ok'?'已可使用，從 PR 清單開始。':state==='partial'?'可以開始瀏覽；部分專案目前無法讀取。':state==='error'?'可先進入主畫面，查看查詢錯誤並調整設定。':'可先進入清單，TFS 查詢會繼續進行。'
+}
+function openDrawer(id){showManagement(id)}
+function guideTo(action){
+  if(!$('onboarding').hidden)$('dismissIntro').click()
+  if(action==='search'){closeManagement();$('onboarding').hidden=true;$('search').focus();return}
+  if(action==='links'){openDrawer('linksPanel');return}
+  if(action==='bot'){openDrawer('botPanel');$('bot').focus();return}
+  openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'collectionUrl').focus()
+}
+for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
+$('dismissIntro').onclick=async()=>{introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await orca.storage.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
+$('startIntro').onclick=()=>{$('dismissIntro').click();$('search').focus()}
+$('replayIntro').onclick=()=>{closeManagement();renderIntro();$('onboarding').hidden=false;$('introTitle').focus()}
+$('searchHelp').onclick=()=>{openDrawer('helpPanel');$('helpPanel').querySelector('summary:not([hidden])').focus()}
+for(const button of document.querySelectorAll('[data-search-example]'))button.onclick=()=>{$('search').value=button.dataset.searchExample;guideTo('search');schedule(true)}
+const CACHE_EXPLANATIONS={low:'低資源：同時開很多工具或記憶體吃緊時選用。少留快取，查詢可能較慢，仍會搜尋完整符合範圍。',balanced:'平衡（建議）：適合大多數人。保留少量快取，兼顧記憶體與搜尋速度。',performance:'效能：經常跨大量 PR 搜尋時選用。保留較多快取，切換條件更順暢，也會使用較多記憶體。'}
+function explainCacheMode(){$('cacheModeHint').textContent=CACHE_EXPLANATIONS[$('cacheMode').value]}
+function showConnectionNeeded(){
+  $('connectionNotice').hidden=false;$('listPane').classList.remove('loading');$('rows').setAttribute('aria-busy','false')
+  $('rows').replaceChildren(node('div','尚未設定 TFS 連線；請先確認上方連線設定。Bot 與專案關聯皆為選用。','empty'))
+  $('count').textContent='尚未連線';setSync('idle','尚未設定 TFS');$('error').hidden=true
+}
+$('connectionForm').onsubmit=async e=>{
+  e.preventDefault();const button=$('saveConnection');button.disabled=true;$('connectionStatus').textContent='正在儲存連線設定…'
+  try{const result=await bridge.request('connection.save',{base:$('collectionUrl').value});connectionConfigured=result.configured===true;$('connectionNotice').hidden=connectionConfigured;connectionPending=true;$('connectionStatus').textContent='已儲存，正在確認 TFS 存取權限。';$('collectionUrl').value=result.base||'';schedule(true,true)}
+  catch(error){$('connectionStatus').textContent='未儲存：'+(error.message||'無法更新連線設定，請稍後重試。')}
+  finally{button.disabled=false}
+}
+$('botIssueHelp').onclick=()=>{if(botReadFailed){openDrawer('helpPanel');$('helpTroubleshooting').open=true;$('helpTroubleshooting').querySelector('summary').focus();return}if(!bots.some(b=>!b.paused)){showGuide(true);$('botGuideTitle').tabIndex=-1;$('botGuideTitle').focus()}else $('bot').focus()}
+$('relayRecheck').onclick=()=>refreshRelay()
+
+// ---- Queries (stale-while-revalidate) -------------------------------------
+// v0.5.1: projects, repositories (ids; their projects stay in prefs), creators and statuses are sets; the worker sorts them.
+const query=()=>({range:prefs.range,text:$('search').value,projects:prefs.projects,repos:prefs.repos.map(x=>x.split('/')[1]),creators:selectedCreators,scope,statuses:prefs.statuses})
+const pageOpts=()=>({groupMode:prefs.groupMode,...sortOptions(prefs.sort),pageSize:prefs.pageSize,page,collapsed:[...collapsed],pinned:prefs.favorites})
+function schedule(immediate=false,force=false){page=0;if(force)forceNext=true;clock.schedule(immediate);pending();updateFilterState()}
+function pending(){setSync('loading',clock.composing?'中文組字中，尚未查詢':'等待查詢…');$('listPane').classList.add('loading');$('hiddenHint').hidden=true}
+async function run(version){
+  if(!connectionConfigured){showConnectionNeeded();return}
+  const seq=++pageSeq
+  const force=forceNext;forceNext=false
+  // A new search, refresh or range: an activity read of the previous list never reorders this one.
+  cancelActivity()
+  setSync('loading','向 TFS 查詢中…')
+  try{
+    const r=await bridge.request('view.query',{requestId:String(version),query:query(),force,page:pageOpts()})
+    if(!clock.current(version))return
+    currentRangeWarning=r.rangeWarning||''
+    if(r.links)updateLinks(r.links)
+    $('rangeWarning').hidden=!(r.rangeWarning||integrationWarning);$('rangeWarning').textContent=r.rangeWarning||integrationWarning
+    if(seq!==pageSeq)return
+    summary=r;conflictRetry=0;activityTried.clear()
+    applySummary(r);renderPage(r.page)
+    if(r.progress&&r.state==='loading')showProgress(r.progress)
+  }catch(e){if(clock.current(version)&&seq===pageSeq)failRequest(e)}
+}
+function showProgress(p){setSync('loading','同步中 · '+p.done+'/'+(p.total||'?')+' 專案 · 已讀 '+p.read.toLocaleString()+' 筆')}
+async function loadPage(){
+  const seq=++pageSeq,version=String(clock.version)
+  try{
+    const r=await bridge.request('view.page',{requestId:version,page:pageOpts()})
+    if(seq!==pageSeq||version!==String(clock.version))return
+    summary=r;applySummary(r);renderPage(r.page)
+  }catch(e){if(seq===pageSeq&&version===String(clock.version))failRequest(e)}
+}
+function failRequest(e){
+  // The worker restarted or forgot this list: ask again once instead of showing an empty list.
+  if(e&&e.code==='conflict'&&conflictRetry++<1){schedule(true);return}
+  setSync('error','同步失敗');$('listPane').classList.remove('loading')
+  showError('同步失敗，顯示目前資料',e&&e.message||'未知錯誤',[])
+}
+function setSync(state,text){introState.connection=state;renderIntro();const el=$('sync');el.className='sync '+state;$('syncText').textContent=text}
+function showError(title,text,errors){$('error').hidden=false;$('errorTitle').textContent=title;$('errorText').textContent=text;$('errorDetails').hidden=!errors.length;$('errorScopes').textContent=errors.map(e=>(e.projectId?pname(e.projectId,e.project):e.project)+'：'+e.message).join('\n')}
+function applySummary(s){
+  if(connectionPending&&['complete','partial','error'].includes(s.state)){connectionPending=false;$('connectionStatus').textContent=s.state==='complete'?'連線成功，可以開始搜尋 PR。':s.state==='partial'?'已連線，但部分專案無法讀取；請檢查同步錯誤與存取權限。':'設定已儲存，但 TFS 查詢失敗；請檢查網路、網址與 Windows 帳號權限。'}
+  const loading=s.state==='loading'
+  $('listPane').classList.toggle('loading',loading);$('rows').classList.toggle('cached',loading);$('rows').setAttribute('aria-busy',String(loading))
+  if(s.state==='complete')setSync('ok','已同步')
+  else if(s.state==='partial')setSync('partial','部分同步失敗')
+  else if(s.state==='error')setSync('error','同步失敗')
+  else if(loading)setSync('loading',$('syncText').textContent.startsWith('同步中')?$('syncText').textContent:'同步中…')
+  // Only a read without failed projects counts as a successful sync.
+  $('lastSync').textContent=s.syncedAt?'最後成功同步 '+fullTime(s.syncedAt).replace(/^\d+\/\d+\/\d+\s*/,''):s.lastSync?'上次完整同步 '+fullTime(s.lastSync):''
+  $('lastSync').title=s.syncedAt?fullTime(s.syncedAt):s.lastSync?'這次同步未完整完成；上次完整同步 '+fullTime(s.lastSync):''
+  if(s.state==='error')showError(s.error?'同步失敗，顯示快取資料':'同步失敗',s.error||'',[])
+  else if(s.state==='partial')showError('部分專案同步失敗（'+s.errors.length+' 個）','這些專案顯示的是先前的快取資料，可能不是最新。',s.errors)
+  else if(!loading)$('error').hidden=true
+  if(s.me){$('account').textContent=s.me.name?'帳號：'+s.me.name:'';$('identityWarning').hidden=!s.me.warning;$('identityWarning').textContent=s.me.warning||''}
+  renderStats(s.stats)
+  if(s.state==='complete'||s.state==='partial'){
+    if(!projectsLoaded)loadProjects()
+    if(peopleState==='none'&&!$('people').hidden)loadPeople()
+    if(prefs.sort==='updated-desc')sortByActivity()
+  }
+}
+function renderStats(stats){
+  for(const [id,field]of [['statAll','all'],['statReview','review'],['statMine','mine']]){
+    const t=statText(stats,field),el=$(id);el.textContent=t.text;el.title=t.title+'；保留目前專案、存放庫、建立者、PR 狀態與搜尋條件，切換此角色後的筆數（所有頁）';el.classList.toggle('inexact',!t.exact)
+  }
+}
+
+// ---- Rendering --------------------------------------------------------------
+// TFS mergeStatus (PullRequestAsyncStatus); unknown values are shown as TFS sent them.
+const MERGE_LABEL={succeeded:'可合併',conflicts:'有衝突',queued:'檢查中',notSet:'尚未檢查',rejectedByPolicy:'原則不允許',failure:'檢查失敗'}
+function stateIcon(row){const st=prState(row),box=withIcon(node('span',undefined,'sicon s-'+st.key),st.key);box.title=st.label;box.setAttribute('role','img');box.setAttribute('aria-label',st.label);return box}
+const timeSpan=(prefix,value)=>{const s=node('span',value?prefix+relTime(value):'');s.title=value?fullTime(value):'';return s}
+function activityText(row){return row.updated?'活動 '+relTime(row.updated):''}
+const activityTip=(row,error)=>row.updated?activityTitle(row):error||''
+/** Badges: TFS state (only when not plain active), waiting-for-me, the AI review summary (kept apart from TFS), stale. */
+function badges(row,withState){
+  const box=node('span',undefined,'badges'),st=prState(row)
+  if(withState||st.key!=='active')box.append(node('span',st.label,'badge st-'+st.key))
+  if(row.waitingMe)box.append(node('span','待我審核','badge me'))
+  // The AI review summary (the PR detail shows the full result in its own section instead of a badge).
+  if(!withState){const review=reviewBadge(row);if(review)box.append(review)}
+  if(row.stale){const s=node('span','快取','badge stale');s.title='此專案本次同步失敗，顯示的是先前讀到的資料';box.append(s)}
+  return box
+}
+// ---- AI review summary badge and its hover card -------------------------------------------------------------------
+// One summary per PR (ui-helpers reviewSummary over the review history digest and the live dispatch record) feeds both.
+// The card only reads what the list already holds: hovering, expanding or copying never calls TFS, Orca or a Bot.
+// "尚未送審" shows only once a Bot is chosen.
+const reviewTips=new Map()
+function reviewBadge(row){
+  const entry=dispatchInfo.get(row.key),digest=reviewInfo.get(row.key)
+  if(!entry&&!botId&&!digest){reviewTips.delete(row.key);return null}
+  const sum=reviewSummary(entry,row,digest);reviewTips.set(row.key,sum)
+  const chat=chatName(entry),b=withIcon(node(chat?'button':'span',sum.label,'badge review rv-'+sum.key+(chat?' chatlink':'')),sum.icon)
+  b.dataset.review=row.key;b.setAttribute('aria-label','AI 審核：'+sum.label+(chat?'，點擊'+chat:''))
+  if(chat){b.type='button';b.onclick=e=>{e.stopPropagation();hideReviewTip(true);openChat(row,b)};b.onkeydown=e=>{e.stopPropagation();reviewBadgeKey(e,b)}}
+  else{b.tabIndex=0;b.onkeydown=e=>{if(e.key==='Tab'||e.key==='Escape'||e.key==='ArrowDown')reviewBadgeKey(e,b)}}
+  return b
+}
+/* The card is one non-modal layer in <body> (position:fixed), so opening it never moves the rows. It stays open while
+   the pointer is on the badge or on the card; the 200 ms close delay also covers the gap between the two. */
+const reviewTip=node('div',undefined,'reviewtip rv-result');reviewTip.id='reviewTip';reviewTip.setAttribute('role','dialog');reviewTip.setAttribute('aria-modal','false');reviewTip.setAttribute('aria-label','AI 審核詳情');reviewTip.hidden=true;document.body.append(reviewTip)
+const TIP_OPEN_MS=300,TIP_CLOSE_MS=200,TIP_ISSUES=5
+let reviewTipMuted=null,reviewTipTimer=0,reviewTipCloseTimer=0,reviewTipFor=null,reviewTipKey='',reviewTipSig='',reviewTipExpanded=false,reviewTipSkipTab=false
+const shaFull=v=>/^[0-9a-f]{40}$/i.test(String(v||''))?String(v).toLowerCase():''
+/** A short SHA that shows (and selects, for Ctrl+C) the full value on click or Enter; the full value is also its title. */
+function shaCode(sha,label,onToggle=placeReviewTip){
+  const full=shaFull(sha);if(!full)return null
+  const c=node('code',full.slice(0,8),'rt-sha');c.tabIndex=0;c.title=full;c.setAttribute('role','button');c.setAttribute('aria-label',label+' '+full+'（按 Enter 顯示完整值並選取）')
+  const show=()=>{const open=c.classList.toggle('full');c.textContent=open?full:full.slice(0,8);if(open){const r=document.createRange();r.selectNodeContents(c);const sel=getSelection();sel?.removeAllRanges();sel?.addRange(r)}onToggle()}
+  c.onclick=e=>{e.stopPropagation();if(!c.classList.contains('full')||getSelection()?.isCollapsed!==false)show()}
+  c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();show()}}
+  return c
+}
+function sevGrid(counts,total){
+  const grid=node('div',undefined,'rt-sev')
+  for(const [k,label] of SEVERITIES){
+    const n=counts?counts[k]:null,unknown=!Number.isInteger(n),cell=node('div',undefined,'rt-cell sev-'+k+(unknown?' unknown':n?'':' zero'))
+    cell.append(node('b',unknown?'—':String(n)),node('span',label));cell.title=label+'：'+(unknown?'數量未知':n+' 項');grid.append(cell)
+  }
+  return grid
+}
+/** Issue list of the shared result view; `ui.limit` items until expanded (the container owns its own expanded state). */
+function issueList(issues,ui){
+  const box=node('div',undefined,'rt-issues'),list=node('ol',undefined,'rt-issue-list'),more=issues.length-ui.limit
+  const shown=ui.expanded?issues:issues.slice(0,ui.limit)
+  for(const it of shown){const li=node('li'),lv=SEVERITIES.find(([k])=>k===it.severity)
+    li.append(node('span',lv?lv[1]:'—','rt-lv sev-'+it.severity),node('span',it.title,'rt-issue'));list.append(li)}
+  box.append(list)
+  if(more>0){
+    const t=btn(ui.expanded?'收合問題摘要':'顯示其餘 '+more+' 項問題','rt-more');t.setAttribute('aria-expanded',String(ui.expanded))
+    if(ui.focusKey)t.dataset.focus=ui.focusKey
+    t.onclick=e=>{e.stopPropagation();ui.toggle()}
+    box.append(t)
+  }
+  return box
+}
+const VERSION_TEXT={current:'最新版本（Source 與 Target 皆與最新相同）',outdated:'不是最新版本',unknown:'無法確認'}
+/** The result block (conclusion, counts, issues) of one review record; `title` names whose result it is. */
+function resultBlock(out,r,{title,counts,total,issues,verdict,legacy,passedClean},ui){
+  if(title)out.push(node('p',title,'rt-section'))
+  if(verdict)out.push(node('p','審核結論：'+verdict,'rt-line'))
+  const totalKnown=Number.isInteger(total)
+  if(r==='changes'||r==='passed'||r==='inconsistent'){
+    out.push(node('p','問題總數：'+(totalKnown?total+' 項':'未知'),'rt-line'+(totalKnown?'':' rt-muted')))
+    if(counts)out.push(sevGrid(counts,total))
+    if(Array.isArray(issues)&&issues.length)out.push(issueList(issues,ui))
+    else if(passedClean)out.push(node('p','未發現需修正的問題','rt-line rt-ok'))
+    else if(totalKnown&&total>0&&!issues)out.push(node('p',legacy?'舊版紀錄只有問題數量，沒有問題摘要；請查看 TFS 審核留言。':'Bot 未列出問題摘要；請查看 TFS 審核留言。','rt-line rt-muted'))
+  }
+}
+/**
+ * The AI review result of one summary (ui-helpers reviewSummary): conclusion, counts, issues, SHAs, version, times,
+ * limitations, reason and the earlier valid result. Shared by the list's hover card and the PR detail; each container
+ * passes its own `ui` (expanded state and toggle, issue limit, SHA callback), never the card's globals.
+ */
+function reviewResultView(sum,ui){
+  const out=[],head=node('div',undefined,'rt-head');head.append(withIcon(node('strong','AI 審核 · '+sum.label,'rt-title rv-'+sum.key),sum.icon));out.push(head)
+  const res=sum.result,outdated=sum.key==='outdated'
+  if(outdated)out.push(node('p',sum.note+(sum.prior?.label?'（前次結果：'+sum.prior.label+'）':''),'rt-warn'))
+  if(res){
+    const passedClean=res.conclusion==='passed'&&!sum.legacy&&Array.isArray(sum.issues)&&!sum.issues.length
+    resultBlock(out,res.conclusion,{verdict:sum.verdict,counts:sum.counts,total:sum.total,issues:sum.issues,legacy:sum.legacy,passedClean},ui)
+  }else if(sum.verdict==='結論與問題清單不一致'){
+    out.push(node('p','結構化結果：'+sum.verdict,'rt-line'))
+    resultBlock(out,'inconsistent',{counts:sum.counts,total:sum.total,issues:sum.issues},ui)
+  }else if(sum.verdict)out.push(node('p','審核結論：'+sum.verdict,'rt-line'))
+  const rows=node('dl',undefined,'rt-facts')
+  const fact=(k,v)=>{if(v===null||v===undefined||v==='')return;const dd=node('dd');if(v instanceof Node)dd.append(v);else dd.textContent=String(v);rows.append(node('dt',k),dd)}
+  fact('審核 Bot',sum.botName)
+  if(res){
+    const src=shaCode(res.reviewedSourceSha,'實際審核 Source SHA',ui.onSha),tgt=shaCode(res.reviewedTargetSha,'實際審核 Target SHA',ui.onSha)
+    fact('審核 Source',src||(sum.legacy?'未提供（舊版紀錄）':'未提供'));fact('審核 Target',tgt||(sum.legacy?'未提供（舊版紀錄）':'未提供'))
+    const v=sum.version||'unknown',changed=sum.changed?[sum.changed.source&&'Source',sum.changed.target&&'Target'].filter(Boolean).join('、'):''
+    fact('最新版本',v==='outdated'?'否，'+(changed?changed+' 已變更':'版本已變更'):VERSION_TEXT[v])
+    if(outdated){fact('最新 Source',shaCode(sum.latestSha,'最新 Source SHA',ui.onSha));fact('最新 Target',shaCode(sum.latestTarget,'最新 Target SHA',ui.onSha))}
+    fact('審核完成',sum.completedAt?fullTime(sum.completedAt):'');fact('收到結果',!sum.completedAt&&sum.resultAt?fullTime(sum.resultAt):'')
+  }else if(sum.key!=='none'){
+    fact('送審時間',sum.sentAt?fullTime(sum.sentAt):'');fact('結果時間',sum.resultAt?fullTime(sum.resultAt):'')
+  }
+  if(ui.chatFact)fact('審核 Chat',ui.chatFact)
+  if(Number.isInteger(sum.reviewCount)&&sum.reviewCount>0)fact('累計審核',sum.reviewCount+' 次（本機紀錄）')
+  if(rows.children.length)out.push(rows)
+  const list=(title,items)=>{if(!Array.isArray(items)||!items.length)return;out.push(node('p',title,'rt-section'));const ul=node('ul',undefined,'rt-notes');for(const t of items)ul.append(node('li',t));out.push(ul)}
+  list('未驗證事項及審核限制',sum.limitations);list('未驗證事項',sum.unverified)
+  if(sum.note&&!outdated)out.push(node('p',sum.note,'rt-note'))
+  if(sum.reason)out.push(node('p','原因：'+sum.reason,'rt-note'))
+  // An earlier request's valid result, kept apart: it is not this task's result.
+  const p=sum.previous
+  if(p){
+    const box=node('div',undefined,'rt-previous'),inner=[]
+    const verdict=p.conclusion==='passed'?'🟢 審核通過':'🔴 審核未通過'
+    inner.push(node('p','前次有效結果（不是本次結果）','rt-section'),node('p',verdict+(Number.isInteger(p.total)?' · 問題 '+p.total+' 項':'')+' · '+(p.versionState==='current'?'對應最新版本':p.versionState==='outdated'?'版本已更新':'版本無法確認'),'rt-line'))
+    const when=p.completedAt||p.resultReceivedAt;if(when)inner.push(node('p','審核完成：'+fullTime(when),'rt-muted'))
+    box.append(...inner);out.push(box)
+  }
+  return out
+}
+/** The hover card's own state for the shared result view. */
+function tipUi(){return {expanded:reviewTipExpanded,limit:TIP_ISSUES,onSha:placeReviewTip,toggle(){reviewTipExpanded=!reviewTipExpanded;renderReviewTip(true);reviewTip.querySelector('.rt-more')?.focus()}}}
+function placeReviewTip(){
+  const anchor=reviewTipFor;if(!anchor||reviewTip.hidden)return
+  if(!anchor.isConnected){hideReviewTip();return}
+  const a=anchor.getBoundingClientRect(),vw=document.documentElement.clientWidth||window.innerWidth,vh=window.innerHeight
+  const width=Math.max(0,Math.min(340,vw-16))
+  Object.assign(reviewTip.style,{width:width+'px',maxHeight:'',left:'0px',top:'0px'})
+  const box=reviewTip.getBoundingClientRect(),place=popupPosition(a,{width,height:box.height||200},{width:vw,height:vh})
+  reviewTip.style.maxHeight=place.maxHeight+'px';reviewTip.style.left=Math.max(8,Math.min(a.left,vw-8-place.width))+'px';reviewTip.style.top=place.top+'px'
+}
+/** Draws the card for the current badge; with `keep`, the scroll position stays (expanding, a refreshed summary). */
+function renderReviewTip(keep=false){
+  const sum=reviewTips.get(reviewTipKey);if(!sum){hideReviewTip();return}
+  const scroll=reviewTip.scrollTop
+  reviewTip.replaceChildren(...reviewResultView(sum,tipUi()));reviewTipSig=JSON.stringify(sum)+reviewTipExpanded
+  placeReviewTip();if(keep)reviewTip.scrollTop=scroll
+}
+function showReviewTip(el){
+  if(!el.isConnected||!reviewTips.has(el.dataset.review))return
+  clearTimeout(reviewTipCloseTimer);reviewTipCloseTimer=0
+  if(reviewTipFor&&reviewTipFor!==el)reviewTipFor.removeAttribute('aria-describedby')
+  if(reviewTipKey!==el.dataset.review)reviewTipExpanded=false
+  reviewTipFor=el;reviewTipKey=el.dataset.review;reviewTip.hidden=false;renderReviewTip()
+  el.setAttribute('aria-describedby','reviewTip')
+}
+/** Closes now; `focusBadge` returns focus to the badge when it was inside the card (ESC). */
+function hideReviewTip(focusBadge=false){
+  clearTimeout(reviewTipTimer);clearTimeout(reviewTipCloseTimer);reviewTipTimer=0;reviewTipCloseTimer=0
+  const was=reviewTipFor,inside=reviewTip.contains(document.activeElement)
+  if(was)was.removeAttribute('aria-describedby')
+  reviewTipFor=null;reviewTipKey='';reviewTipSig='';reviewTipExpanded=false;reviewTip.hidden=true;reviewTip.replaceChildren()
+  // Focus returning to the badge after ESC does not open the card again (until the badge is left or hovered).
+  if(focusBadge&&inside&&was?.isConnected){reviewTipSkipTab=true;reviewTipMuted=was;was.focus()}
+}
+function queueReviewTip(el){
+  clearTimeout(reviewTipCloseTimer);reviewTipCloseTimer=0
+  if(reviewTipFor===el&&!reviewTip.hidden)return
+  clearTimeout(reviewTipTimer);reviewTipTimer=setTimeout(()=>{reviewTipTimer=0;showReviewTip(el)},TIP_OPEN_MS)
+}
+/* Input modality: focus that a mouse click left on the badge or a card control ("顯示其餘問題", a SHA) must not keep
+   the card open once the pointer has left both; focus reached by keyboard keeps it open for reading and operating. */
+let tipKeyboard=false
+addEventListener('pointerdown',()=>{tipKeyboard=false},true);addEventListener('mousedown',()=>{tipKeyboard=false},true)
+addEventListener('keydown',e=>{if(!['Shift','Control','Alt','Meta'].includes(e.key))tipKeyboard=true},true)
+function leaveReviewTip(){
+  clearTimeout(reviewTipTimer);reviewTipTimer=0
+  if(reviewTip.hidden||reviewTipCloseTimer)return
+  reviewTipCloseTimer=setTimeout(()=>{reviewTipCloseTimer=0;const held=reviewTip.contains(document.activeElement)||document.activeElement===reviewTipFor;if(held&&tipKeyboard)return;const inside=reviewTip.contains(document.activeElement);hideReviewTip();if(inside)document.activeElement?.blur?.()},TIP_CLOSE_MS)
+}
+const stayReviewTip=()=>{clearTimeout(reviewTipCloseTimer);reviewTipCloseTimer=0}
+/** After the list redraws: follow the badge's new element, refresh a changed summary, or close when the PR left the page. */
+function syncReviewTip(){
+  if(reviewTip.hidden)return
+  const el=[...$('rows').querySelectorAll('[data-review]')].find(b=>b.dataset.review===reviewTipKey)
+  if(!el){hideReviewTip();return}
+  if(el!==reviewTipFor){const focused=reviewTipFor&&document.activeElement===reviewTipFor;reviewTipFor?.removeAttribute('aria-describedby');reviewTipFor=el;el.setAttribute('aria-describedby','reviewTip');if(focused)el.focus()}
+  if(JSON.stringify(reviewTips.get(reviewTipKey))+reviewTipExpanded!==reviewTipSig)renderReviewTip(true);else placeReviewTip()
+}
+const tipFocusables=()=>[...reviewTip.querySelectorAll('button,[tabindex="0"]')]
+/** Tab (or ArrowDown) from the badge enters the open card; ESC closes it. */
+function reviewBadgeKey(e,b){
+  if(e.key==='Escape'&&!reviewTip.hidden){e.preventDefault();hideReviewTip();return}
+  if(e.key!=='Tab'&&e.key!=='ArrowDown'||e.shiftKey)return
+  if(e.key==='Tab'&&reviewTipSkipTab){reviewTipSkipTab=false;return}
+  if(reviewTip.hidden||reviewTipFor!==b){if(e.key==='ArrowDown'){e.preventDefault();showReviewTip(b)}else return}
+  const first=tipFocusables()[0];if(!first)return
+  e.preventDefault();first.focus()
+}
+reviewTip.addEventListener('keydown',e=>{
+  e.stopPropagation()
+  if(e.key==='Escape'){e.preventDefault();hideReviewTip(true);return}
+  if(e.key!=='Tab')return
+  const list=tipFocusables(),i=list.indexOf(document.activeElement)
+  // Leaving the card by Tab returns to the badge; the next Tab then continues through the list as usual.
+  if(e.shiftKey?i<=0:i===list.length-1){e.preventDefault();if(reviewTipFor?.isConnected){reviewTipSkipTab=!e.shiftKey;reviewTipFor.focus()}}
+})
+reviewTip.addEventListener('mouseover',stayReviewTip)
+reviewTip.addEventListener('mouseout',e=>{if(!reviewTip.contains(e.relatedTarget)&&!(reviewTipFor&&reviewTipFor.contains(e.relatedTarget)))leaveReviewTip()})
+reviewTip.addEventListener('focusin',stayReviewTip)
+reviewTip.addEventListener('focusout',e=>{if(!reviewTip.contains(e.relatedTarget)&&e.relatedTarget!==reviewTipFor)leaveReviewTip()})
+// Clicks and pointer presses inside the card never reach the PR rows or the panel underneath.
+for(const type of ['click','dblclick','mousedown','pointerdown','contextmenu'])reviewTip.addEventListener(type,e=>e.stopPropagation())
+$('rows').addEventListener('mouseover',e=>{const el=e.target.closest?.('[data-review]');if(el){if(!el.contains(e.relatedTarget))reviewTipMuted=null;queueReviewTip(el)}})
+$('rows').addEventListener('mouseout',e=>{const el=e.target.closest?.('[data-review]');if(el&&!el.contains(e.relatedTarget)&&!reviewTip.contains(e.relatedTarget))leaveReviewTip()})
+$('rows').addEventListener('focusin',e=>{const el=e.target.closest?.('[data-review]');if(el&&el!==reviewTipMuted)queueReviewTip(el)})
+$('rows').addEventListener('focusout',e=>{const el=e.target.closest?.('[data-review]');if(el&&!reviewTip.contains(e.relatedTarget)){reviewTipSkipTab=false;if(el===reviewTipMuted)reviewTipMuted=null;leaveReviewTip()}})
+// The card's own scrolling keeps it open; scrolling the list (the badge moves) closes it safely.
+addEventListener('scroll',e=>{if(e.target instanceof Node&&reviewTip.contains(e.target))return;if(!reviewTip.hidden||reviewTipTimer)hideReviewTip()},true)
+addEventListener('resize',()=>{if(!reviewTip.hidden)placeReviewTip()})
+// ESC closes the card first (before the panel's own ESC closes the PR detail).
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!reviewTip.hidden){e.preventDefault();e.stopImmediatePropagation();hideReviewTip(true)}},true)
+function chatLabel(entry){return entry.chatMode==='home'?'開啟 Bot Home Chat':entry.chatMode==='review'?'開啟審核 chat':'開啟 Bot chat'}
+/** Only records that already point at a chat link from the list badge; others keep the detail button. */
+function chatName(entry){return entry&&(entry.chatId||entry.chatMode==='home')?chatLabel(entry):''}
+async function openChat(row,el){el.disabled=true;try{const r=await bridge.request('dispatch.openChat',{key:row.key});if(!r.opened)toast(r.message||'未開啟 Bot chat')}catch(e){toast(e.message)}el.disabled=false}
+async function openWeb(row){try{const r=await orca.shell.openExternal(row.web);if(!r.opened)toast('未開啟 TFS 網頁；可用「複製」取得網址。')}catch{toast('未開啟 TFS 網頁；可用「複製」取得網址。')}}
+/**
+ * What the send button says, from real results only: the request in flight, a pending confirmation, the last
+ * failure, or the delivery record. "已送達" means Orca accepted the message for the Bot, never that it reviewed.
+ */
+function sendLook(row,full){
+  const record=dispatchInfo.get(row.key),entry=record&&(!record.botId||record.botId===botId)?record:null,note=dispatchNotes.get(row.key),bot=bots.find(b=>b.id===botId)
+  const to=bot?'「'+bot.name+'」':'Bot'
+  if(!botId)return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:true,title:'請至設定 → 審核 Bot 選擇 Bot'}
+  if(sending.has(row.key)||note&&note.kind==='busy'||entry&&(entry.state==='queued'||entry.state==='sending'))return {label:'送出中…',state:'busy',icon:'',disabled:true,title:'正在重新確認 PR 狀態並送給'+to+'，請稍候，不需要再按'}
+  if(note&&note.kind==='confirm')return {label:'待確認',state:'ask',icon:'send',disabled:true,title:'請在下方確認是否仍要送出'}
+  if(note&&note.kind==='error')return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'未送出：'+note.message}
+  if(entry){
+    const b=botState(entry,row)
+    if(entry.state==='accepted')return b&&b.newCommit?{label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'}
+      :{label:full?'已送達 · 再送一次':'已送達',state:'ok',icon:'check',disabled:false,title:'已送達'+to+'（Orca 已接受）。只代表 Bot 已收到，不代表審核完成；再按會先確認是否重送'}
+    if(entry.state==='unknown')return {label:'結果不明',state:'warn',icon:'send',disabled:false,title:'無法確認 Bot 是否收到；請先到 Bot chat 確認，再決定是否重送'}
+    return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'上次未送出：'+(entry.reason||entry.code||entry.state)}
+  }
+  return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:false,title:'送給'+to+'審核'}
+}
+function paintSend(el,row,full){
+  const look=sendLook(row,full)
+  el.className='btn send '+(full?'':'small ')+'is-'+look.state+(full&&look.state==='idle'?' primary':'')
+  if(look.icon)withIcon(el,look.icon);else{el.classList.add('ix','spin')}
+  el.textContent=look.label;el.title=look.title;el.disabled=look.disabled;el.dataset.send=row.key
+  el.setAttribute('aria-busy',String(look.state==='busy'));el.hidden=row.status!=='active'
+  return el
+}
+function rowActions(row,withDetail){
+  const bar=node('div',undefined,'rowactions')
+  const send=paintSend(btn('','small'),row,false);send.onclick=e=>{e.stopPropagation();sendToBot(row)}
+  const copy=iconBtn('copy','複製審核訊息（PR 網址 請審核）','copybtn');copy.onclick=e=>{e.stopPropagation();copyReview(row,copy)}
+  const web=iconBtn('open','在 TFS 開啟');web.onclick=e=>{e.stopPropagation();openWeb(row)}
+  bar.append(send,copy,web)
+  if(withDetail){const more=btn('詳情','small','查看 PR 詳情');more.onclick=e=>{e.stopPropagation();openDetail(row)};bar.append(more)}
+  return bar
+}
+/** Where a row lives, when no group header says it (project mode shows the repository, mixed list both). */
+const locationOf=row=>prefs.groupMode==='tree'?'':prefs.groupMode==='project'?row.repo:pname(row.projectId,row.project)+' / '+row.repo
+const locationTitle=row=>ptitle(row.projectId,row.project)+' / '+row.repo
+function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId])}
+function drawCard(el,row,depth){
+  const detailMode=prefs.viewMode==='detail'
+  el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')
+  // A PR under a repository header sits on that repository's faint group background.
+  if(prefs.groupMode==='tree'&&depth>0&&row.projectId&&row.repoId)paintRepo(el,row.projectId,row.repoId)
+  const main=node('div',undefined,'main'),tl=node('div',undefined,'tl'),title=node('button',row.title,'title');title.type='button';title.title=row.title;title.onclick=()=>openDetail(row)
+  tl.append(title,badges(row,false));main.append(tl)
+  const meta=node('div',undefined,'meta');meta.append(node('span','#'+row.id,'id'))
+  const loc=locationOf(row);if(loc){const l=withIcon(node('span',loc,'loc'),'repo');l.title=locationTitle(row);meta.append(l)}
+  const who=node('span',row.creator.name,'who');who.title=row.creator.account;meta.append(who,timeSpan('建立 ',row.created))
+  const act=node('span',activityText(row));act.dataset.activity=row.key;act.title=activityTip(row);meta.append(act)
+  main.append(meta)
+  if(detailMode){
+    const m2=node('div',undefined,'meta');m2.append(node('span',row.source.replace(/^refs\/heads\//,'')+' → '+row.target.replace(/^refs\/heads\//,''),'branch'))
+    m2.append(node('span','審核者 '+row.reviewers+(row.approvals?' · 核准 '+row.approvals:'')+(row.rejections?' · 拒絕 '+row.rejections:'')))
+    if(row.closed)m2.append(timeSpan('關閉 ',row.closed))
+    main.append(m2)
+  }
+  el.replaceChildren(stateIcon(row),main,rowActions(row,detailMode))
+  const box=dispatchBox(row,detailMode);if(box)el.append(box)
+  const manual=manualCopies.get(row.key);if(manual)el.append(manualBox(row,manual))
+}
+function toggleGroup(key,open){
+  const isCollapsed=collapsed.has(key)
+  if(open===undefined?isCollapsed:open){if(!isCollapsed)return;collapsed.delete(key)}else{if(isCollapsed)return;collapsed.add(key)}
+  saveCollapsed();loadPage()
+}
+/** One group header: project (level 1) or repository (level 2). Counts are the whole query, not this page. */
+function fillGroup(el,g){
+  const level=g.level==='repo'&&!g.combined?2:1
+  el.className='group lv-'+g.level+(g.combined?' combined':'')+(g.collapsed?' closed':'')
+  if(g.level==='repo'&&g.projectId&&g.repoId)paintRepo(el,g.projectId,g.repoId)
+  el.tabIndex=0;el.setAttribute('role','button');el.setAttribute('aria-expanded',String(!g.collapsed));el.setAttribute('aria-level',String(level))
+  const proj=pname(g.projectId,g.project),orig=aliasOf(g.projectId)?'\n原始名稱：'+g.project:''
+  el.title=(g.collapsed?'展開':'收合')+(g.level==='repo'?'存放庫 ':'專案 ')+(g.level==='repo'?proj+' / '+g.label:proj+(g.sub?' '+g.sub:''))+orig
+  if(g.latest)el.title+='\n群組最新活動：'+fullTime(g.latest)
+  const movable=groupMovable(g)
+  el.classList.toggle('movable',movable)
+  if(movable)el.title+='\n拖拉左側握把可調整順序（或 Alt+↑／↓）'
+  const parts=[node('span','▸','chev'),icon(g.level==='repo'?'repo':'project','gicon')]
+  if(movable){const grip=node('span',undefined,'grip');grip.setAttribute('aria-hidden','true');grip.title='拖拉調整'+(g.level==='repo'?'存放庫':'專案')+'順序';grip.onpointerdown=e=>startGroupDrag(e,el,g);grip.onclick=e=>e.stopPropagation();parts.unshift(grip)}
+  // A repository header names its project too: shown only while the header is stuck at the top (or always, without support), so the current place is always readable.
+  if(g.level==='repo'){const pp=node('span',proj+' /',g.combined?'gproj':'gpath');if(orig)pp.title=ptitle(g.projectId,g.project);parts.push(pp)}
+  const right=node('span',undefined,'gright')
+  if(g.level==='project'&&!g.combined){
+    // Project: code (and "continued") on the first line; full name and repository count on a quieter second line.
+    const text=node('span',undefined,'gtext'),l1=node('span',undefined,'gl1')
+    const gl=node('span',g.label?proj:'全部','glabel');if(orig)gl.title=ptitle(g.projectId,g.project);l1.append(gl);if(g.continued)l1.append(node('span','（續）','gcont'))
+    text.append(l1)
+    if(g.sub||g.repos){const l2=node('span',undefined,'gl2');if(g.sub)l2.append(node('span',g.sub,'gsub'));if(g.repos)l2.append(node('span',g.repos+' 個存放庫','grepos'));text.append(l2)}
+    parts.push(text)
+  }else{
+    parts.push(node('span',g.label||'全部','glabel'))
+    if(g.sub)parts.push(node('span',g.sub,'gsub'))
+    if(g.continued)parts.push(node('span','（續）','gcont'))
+  }
+  // "3 / 5": the group goes on over other pages; the number after the slash is always the whole query's count.
+  const partial=g.shown<g.count
+  const c=node('span',partial?g.shown+' / '+g.count:String(g.count),'gcount');c.title=partial?'本頁 '+g.shown+' 筆，共 '+g.count+' 筆符合（其餘在其他頁；收合不影響分頁）':'此分組符合條件的 PR：'+g.count+' 筆'
+  if(g.level==='repo'){const linked=linkRows.filter(r=>r.state==='linked'&&r.link.repoId===g.repoId&&r.link.tfsProjectId===g.projectId);if(linked.length){const badge=node('span','🔗','linked');badge.title='已關聯 Orca 專案：'+linked.map(r=>r.name).join('、');badge.setAttribute('aria-label',badge.title);right.append(badge);const spaces=[...new Map(linked.flatMap(r=>r.workspaces).map(w=>[w.id,w])).values()];if(spaces.length)right.append(workspaceSelect(spaces,g.projectId,g.repoId))}}
+  right.append(c);parts.push(right)
+  el.replaceChildren(...parts)
+  el.onclick=()=>toggleGroup(g.key)
+  el.onkeydown=e=>{if(movable&&e.altKey&&(e.key==='ArrowUp'||e.key==='ArrowDown')){e.preventDefault();keyMoveGroup(el,g,e.key==='ArrowUp'?-1:1)}else if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleGroup(g.key)}else if(e.key==='ArrowLeft'){e.preventDefault();toggleGroup(g.key,false)}else if(e.key==='ArrowRight'){e.preventDefault();toggleGroup(g.key,true)}}
+  return el
+}
+const TABLE_COLS={state:['狀態','c-state'],id:['#','c-id'],title:['標題','c-title'],loc:['位置','c-loc'],who:['建立者','c-who'],created:['建立','c-created'],activity:['最後活動','c-act'],bot:['Bot','c-bot'],actions:['操作','c-actions']}
+const tableCols=()=>['state','id','title',...(prefs.groupMode==='tree'?[]:['loc']),'who','created','activity','bot','actions']
+function ensureContainer(){
+  const mode=prefs.viewMode,rows=$('rows')
+  if(mode==='table'){
+    const cols=tableCols(),sig=cols.join(',')
+    let t=rows.querySelector('table.prs')
+    if(!t||t.dataset.cols!==sig){
+      t=node('table',undefined,'prs');t.dataset.cols=sig
+      const cg=node('colgroup');for(const c of cols)cg.append(node('col',undefined,TABLE_COLS[c][1]))
+      const head=node('thead'),tr=node('tr');for(const c of cols){const th=node('th',TABLE_COLS[c][0],TABLE_COLS[c][1]);th.scope='col';tr.append(th)}
+      head.append(tr);const body=node('tbody');body.id='tbody';t.append(cg,head,body);const wrap=node('div',undefined,'tablewrap');wrap.append(t);rows.replaceChildren(wrap)
+    }
+    return t.tBodies[0]
+  }
+  if(rows.querySelector('table.prs')||rows.querySelector('.empty'))rows.replaceChildren()
+  return rows
+}
+function drawTableRow(tr,row,depth){
+  tr.className='prrow d'+depth+(row.key===selectedKey?' selected':'')
+  const cells=[]
+  for(const c of tableCols()){
+    const td=node('td',undefined,TABLE_COLS[c][1])
+    if(c==='state'){td.append(stateIcon(row));td.append(node('span',prState(row).label,'stlabel'))}
+    else if(c==='id')td.textContent='#'+row.id
+    else if(c==='title'){const title=node('button',row.title,'title');title.type='button';title.title=row.title;title.onclick=()=>openDetail(row);td.append(title);if(row.waitingMe)td.append(' ',node('span','待我審核','badge me'));if(row.stale)td.append(' ',node('span','快取','badge stale'))}
+    else if(c==='loc'){td.textContent=locationOf(row);td.title=locationTitle(row)}
+    else if(c==='who'){td.textContent=row.creator.name;td.title=row.creator.account}
+    else if(c==='created'){td.textContent=relTime(row.created);td.title=fullTime(row.created)}
+    else if(c==='activity'){td.textContent=row.updated?relTime(row.updated):'';td.dataset.activity=row.key;td.title=activityTip(row)}
+    else if(c==='bot'){const review=reviewBadge(row);if(review)td.append(review)}
+    else if(c==='actions')td.append(rowActions(row,false))
+    cells.push(td)
+  }
+  tr.replaceChildren(...cells)
+}
+function renderPage(pg){
+  if(!pg)return
+  // A live update during a drag waits: the dragged rows stay where they are until the drop.
+  if(drag){lastPage=pg;drag.pending=pg;return}
+  lastPage=pg;page=pg.page;prepareRepoColors(pg)
+  const container=ensureContainer(),table=prefs.viewMode==='table',items=[],cols=table?tableCols().length:0
+  for(const it of pg.items){
+    if(it.type==='group')items.push({key:'g:'+it.group.key,kind:'group',g:it.group})
+    else{
+      items.push({key:'r:'+it.row.key,kind:'row',row:it.row,depth:it.depth||0})
+      if(table&&(dispatchNotes.has(it.row.key)||manualCopies.has(it.row.key)))items.push({key:'n:'+it.row.key,kind:'note',row:it.row})
+    }
+  }
+  reconcile(container,items,i=>i.key,i=>{
+    if(table){const tr=node('tr');if(i.kind==='group')tr.className='grouprow';return tr}
+    return i.kind==='group'?node('div'):node('article')
+  },(el,i)=>{
+    if(i.kind==='group'){if(table){el.className='grouprow lv-'+i.g.level;const td=node('td');td.colSpan=cols;td.append(fillGroup(node('div'),i.g));el.replaceChildren(td)}else fillGroup(el,i.g);el.dataset.glevel=i.g.combined?'combined':i.g.level;el.dataset.gpid=i.g.projectId;el.dataset.gid=i.g.level==='repo'?i.g.repoId:i.g.projectId;el.dataset.gname=i.g.level==='repo'?i.g.label:pname(i.g.projectId,i.g.label)}
+    else if(i.kind==='note'){el.className='noterow';const td=node('td');td.colSpan=cols;const box=dispatchBox(i.row,true);if(box)td.append(box);const m=manualCopies.get(i.row.key);if(m)td.append(manualBox(i.row,m));el.replaceChildren(td)}
+    else if(table)drawTableRow(el,i.row,i.depth);else drawCard(el,i.row,i.depth)
+  },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,cols,i.g,linkRevision,repoColorRevision,layoutRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
+  if(activeWorkspace&&!activeWorkspace.owner.isConnected)activeWorkspace.close()
+  syncReviewTip()
+  const rowsEl=$('rows')
+  rowsEl.querySelector(':scope>.empty')?.remove()
+  if(!pg.items.length){
+    const iq=summary?.query||query(),incompatible=iq.scope==='review'&&!!iq.statuses?.length&&!iq.statuses.includes('active')
+    const st=summary?.state,text=currentRangeWarning&&prefs.range!=='all'&&st==='complete'?'目前範圍沒有可顯示的 PR，請查看上方關聯提示。':st==='loading'?'快取中沒有符合條件的 PR，正在向 TFS 查詢完整資料…':st==='error'?'同步失敗，且沒有可用的快取資料。':st==='partial'?'已完成的專案中沒有符合條件的 PR；有專案查詢失敗，結果可能不完整。':incompatible?'待我審核僅適用作用中且非草稿的 PR；目前 PR 狀態下沒有相容結果。':'TFS 最新資料中沒有符合條件的 PR。'
+    if(table)rowsEl.replaceChildren();rowsEl.append(node('div',text,'empty'))
+  }
+  const q=summary?.state==='loading'?'（快取，同步中）':''
+  const where=pg.total&&pg.groupMode!=='none'?(pg.projects>1||prefs.groupMode!=='tree'?' · '+pg.projects+' 個專案':'')+(pg.groupMode==='tree'?' · '+pg.repos+' 個存放庫':''):''
+  $('count').textContent=pg.total.toLocaleString()+' 個 PR'+where+q
+  const qq=summary?.query||query()
+  const sts=qq.statuses||[]
+  const names=(ids,name)=>!ids?.length?'全部':ids.slice(0,3).map(name).join('、')+(ids.length>3?' 等 '+ids.length+' 個':'')
+  const creatorName=id=>{const c=people.find(p=>p.id===id);return c?c.name+'（'+c.account+'）':creatorLabels.get(id)||id.slice(0,8)}
+  $('resultScope').textContent=[RANGE_LABEL[prefs.range], 'Project：'+names(qq.projects,id=>{const p=projects.find(p=>p.id===id);return p?pname(p.id,p.name):aliasOf(id)||id.slice(0,8)}), 'Repository：'+names(qq.repos,id=>repos.find(r=>r.id===id)?.name||id.slice(0,8)), '建立者：'+names(qq.creators,creatorName), 'PR 狀態：'+(sts.length?sts.map(x=>STATUS_LABEL[x]).join('、'):STATUS_LABEL.all), '角色：'+SCOPE_LABEL[qq.scope], ...(qq.text.trim()?['搜尋「'+qq.text.trim()+'」']:[]), '上方統計：目前條件下各角色的筆數'].join(' · ')
+  const rowsOnPage=pg.pageCount
+  const info=pg.total?(pg.pages>1?pg.page+1+' / '+pg.pages+' 頁':'1 / 1 頁'):'—'
+  for(const el of document.querySelectorAll('.pageInfo'))el.textContent=info
+  for(const el of document.querySelectorAll('.pager.bottom .pageInfo'))el.textContent=pg.total?'第 '+(pg.page+1)+' / '+pg.pages+' 頁 · 本頁 '+rowsOnPage+' 筆 · 共 '+pg.total.toLocaleString()+' 筆':'共 0 筆'
+  for(const b of document.querySelectorAll('[data-page=prev]'))b.disabled=pg.page<=0
+  for(const b of document.querySelectorAll('[data-page=next]'))b.disabled=pg.page>=pg.pages-1
+  $('expandAll').disabled=prefs.groupMode==='none'||!collapsed.size;$('collapseAll').disabled=prefs.groupMode==='none'||!pg.groupKeys.length
+  const s=summary
+  $('hiddenHint').hidden=!(s&&s.state==='complete'&&!pg.total&&sts.length&&qq.text.trim())
+  if(!$('hiddenHint').hidden)$('hiddenText').textContent='「'+sts.map(x=>STATUS_LABEL[x]).join('、')+'」中沒有符合的 PR。'
+  paintActivity(pg)
+  const visible=pg.items.filter(i=>i.type==='row').map(i=>i.row)
+  if(s&&s.state!=='loading'){loadActivity(visible);loadDispatch(visible.map(r=>r.key))}
+  if(lmVisible())renderLayoutManager();else lmDirty=true
+}
+// ---- Last activity (v0.5.2) ------------------------------------------------------------------------------------
+// The list shows at once with what the worker holds (fresh readings, older readings and creation/close estimates).
+// Sorting by activity then reads the missing PRs in small batches (real counts as progress), reorders at most every
+// few seconds and once at the end, and reports loading / done / incomplete / failed apart from the TFS list sync.
+// A run belongs to one list version: a new search, refresh or leaving the sort drops its answers.
+const ACTIVITY_BATCH=20,ACTIVITY_RESORT_MS=4000,ACTIVITY_RETRY_MS=60000
+let actRun=null,actSeq=0,actResortAt=0,actResortTimer=0
+const activityLive=run=>actRun===run&&!run.cancelled&&prefs.sort==='updated-desc'&&run.version===String(clock.version)
+function cancelActivity(){if(actRun)actRun.cancelled=true;actRun=null;clearTimeout(actResortTimer);actResortTimer=0;paintActivity()}
+function paintActivity(pg=lastPage){
+  const on=prefs.sort==='updated-desc'&&!!pg
+  const st=on?activityStatus(actRun,pg.activityMissing||0,pg.total||0):{text:'',estimated:false,retry:false,state:'off'}
+  $('estimate').hidden=!st.estimated
+  $('activityHint').hidden=!st.text;$('activityHint').dataset.state=st.state
+  $('activityText').textContent=st.text
+  $('activityRetry').hidden=!st.retry
+  // Estimated (over 200 or never read): the button reads the next batch; after a failure it retries.
+  $('activityRetry').textContent=st.state==='estimated'?'繼續補齊':'重試'
+}
+/** Reorder with the readings so far: at most once per ACTIVITY_RESORT_MS while reading, so rows do not jump on every answer. */
+function resortActivity(run,final){
+  clearTimeout(actResortTimer);actResortTimer=0
+  const go=()=>{actResortTimer=0;if(!run||activityLive(run)||!actRun&&prefs.sort==='updated-desc'){actResortAt=Date.now();loadPage()}}
+  if(final){go();return}
+  actResortTimer=setTimeout(go,Math.max(0,ACTIVITY_RESORT_MS-(Date.now()-actResortAt)))
+}
+async function sortByActivity(force=false){
+  if(prefs.sort!=='updated-desc'||!summary||summary.state==='loading')return
+  const version=String(clock.version)
+  if(!force&&actRun&&actRun.version===version)return
+  if(actRun)actRun.cancelled=true
+  const run={id:++actSeq,version,phase:'loading',done:0,total:0,failed:0,error:'',cancelled:false};actRun=run
+  paintActivity();actResortAt=Date.now()
+  try{
+    const plan=await bridge.request('view.activity',{plan:true,requestId:version},{timeoutMs:30000})
+    if(!activityLive(run))return
+    const keys=Array.isArray(plan.keys)?plan.keys:[]
+    run.total=keys.length;paintActivity()
+    for(let i=0;i<keys.length;i+=ACTIVITY_BATCH){
+      const batch=keys.slice(i,i+ACTIVITY_BATCH)
+      const r=await bridge.request('view.activity',{keys:batch},{timeoutMs:120000})
+      if(!activityLive(run))return
+      run.done+=batch.length
+      for(const it of r.items||[])if(it.error){run.failed++;retryLater(it.key)}else activityTried.add(it.key)
+      updateActivityText(r.items||[])
+      paintActivity()
+      if(run.done<run.total)resortActivity(run,false)
+    }
+    run.phase=run.total&&run.failed===run.total?'failed':'done'
+    if(run.phase==='failed')run.error='全部 '+run.total+' 筆都無法讀取'
+  }catch(e){
+    if(!activityLive(run))return
+    run.phase='failed';run.error=e&&e.message||'未知錯誤'
+  }
+  if(!activityLive(run))return
+  paintActivity();resortActivity(run,true)
+}
+/** A PR whose reading failed may be asked again after a minute (or at once with 重試). */
+function retryLater(key){activityTried.add(key);setTimeout(()=>activityTried.delete(key),ACTIVITY_RETRY_MS)}
+/** Only the time text and its hover change in place; ordering is left to the sort run. */
+function updateActivityText(items){
+  const byKey=new Map(items.map(it=>[it.key,it]))
+  for(const el of document.querySelectorAll('[data-activity]')){
+    const it=byKey.get(el.dataset.activity);if(!it)continue
+    const row={updated:it.updated,updatedSource:it.source,updatedKind:it.kind}
+    if(it.updated)el.textContent=(el.tagName==='TD'?'':'活動 ')+relTime(it.updated)
+    el.title=it.updated?activityTitle(row)+(it.error?'\n（這次讀取失敗，顯示先前取得的時間）':''):it.error
+  }
+}
+/** Visible rows without a current reading (list sorted another way, or rows the sort run did not cover). */
+async function loadActivity(rows){
+  const keys=rows.filter(r=>(!r.updated||r.updatedFresh===false)&&!activityTried.has(r.key)).map(r=>r.key)
+  if(!keys.length)return
+  for(const k of keys)activityTried.add(k)
+  let r
+  try{r=await bridge.request('view.activity',{keys},{timeoutMs:120000})}
+  catch{for(const k of keys)activityTried.delete(k);return}
+  const items=r.items||[]
+  for(const it of items)if(it.error)retryLater(it.key)
+  updateActivityText(items)
+  // Sorted by activity: new readings reorder the list (throttled), never on every answer.
+  if(prefs.sort==='updated-desc'&&items.some(it=>it.updated&&!it.error))resortActivity(actRun,!actRun||actRun.phase!=='loading')
+}
+
+// ---- Detail ---------------------------------------------------------------------
+/* PR detail: one information hub per PR, drawn as keyed sections (reconcile) so a section only redraws when its own data
+   or state changed. A Bot report, an extra part arriving or a refresh never resets what the user expanded, the Markdown
+   view or the scroll position. Every request carries the detail's sequence: an answer for an earlier PR, an earlier
+   opening or another query range is dropped. Extra TFS parts load after the basic data, each on its own. */
+const EXTRA_PARTS=['changes','commits','policies','workItems','threads']
+const detailUi=()=>({history:false,entries:new Set(),issues:new Set(),prev:false,desc:false,msg:false,replies:false,replyH:new Map()})
+function closeDetail(){$('detail').hidden=true;$('layout').classList.remove('hasDetail');const k=selectedKey;selectedKey='';selectedRow=null;det=null;detailSeq++;bridge.request('pr.unpin').catch(()=>{});if(lastPage)renderPage(lastPage);if(k)[...document.querySelectorAll('[data-key]')].find(el=>el.dataset.key==='r:'+k)?.querySelector('.title')?.focus()}
+async function openDetail(row,focus=true){
+  const same=det&&det.key===row.key
+  selectedKey=row.key;selectedRow=row
+  det=same?{...det,row,seq:++detailSeq}:{key:row.key,seq:++detailSeq,row,data:null,error:'',loading:true,extra:{},history:null,historyError:'',historyLoading:false,ui:detailUi()}
+  $('detail').hidden=false;$('layout').classList.add('hasDetail')
+  if(!same)$('detailContent').replaceChildren()
+  renderDetail();if(lastPage)renderPage(lastPage)
+  if(focus){$('detail').scrollIntoView({block:'nearest'});$('closeDetail').focus()}
+  loadDetail(false)
+}
+/** The current detail is still the one `d0` (same PR, same opening): otherwise an answer is dropped. */
+const detailLive=(d0,seq)=>det===d0&&d0.seq===seq&&selectedKey===d0.key
+async function loadDetail(force){
+  const d0=det;if(!d0)return
+  const seq=d0.seq;d0.loading=true;renderDetail()
+  loadDetailHistory()
+  try{const d=await bridge.request('pr.detail',{key:d0.key},{timeoutMs:60000});if(!detailLive(d0,seq))return;d0.row=d.row;selectedRow=d.row;d0.data=d;d0.error=''}
+  catch(e){if(!detailLive(d0,seq))return;d0.error=e.message||'讀取失敗'}
+  d0.loading=false;renderDetail()
+  if(!d0.error)loadPage()
+  // Extra parts: after the basic data (fresh Source/Target), each on its own; one failing never blocks the others.
+  for(const part of EXTRA_PARTS)loadExtra(d0,seq,part,force)
+}
+async function loadExtra(d0,seq,part,force){
+  d0.extra[part]={...(d0.extra[part]||{}),part,loading:true};renderDetail()
+  let r
+  try{r=await bridge.request('pr.extra',{key:d0.key,part,force},{timeoutMs:120000})}catch(e){r={part,state:'error',error:e.message||'讀取失敗',data:null}}
+  if(!detailLive(d0,seq))return
+  d0.extra[part]={...r,part,loading:false};renderDetail()
+}
+/** The open PR's local review history: the first page again (as many entries as are shown), or `more` for the next page. */
+async function loadDetailHistory(more=false){
+  const d0=det;if(!d0)return
+  const seq=d0.seq,have=d0.history?.items||[],offset=more?have.length:0,limit=more?10:Math.min(50,Math.max(10,have.length))
+  d0.historyLoading=true;renderDetail()
+  try{
+    const r=await bridge.request('reviewHistory.detail',{key:d0.key,botId,offset,limit},{timeoutMs:30000})
+    if(!detailLive(d0,seq))return
+    if(more){const seen=new Set(have.map(x=>x.requestId));d0.history={...r,items:[...have,...(r.items||[]).filter(x=>!seen.has(x.requestId))]}}else d0.history=r
+    d0.historyError=''
+  }catch(e){if(!detailLive(d0,seq))return;d0.historyError=e.message||'讀取失敗'}
+  d0.historyLoading=false;renderDetail()
+}
+/** Manual update of the open PR: basic data, extra parts (read again from TFS), review status and local history. */
+function refreshDetail(){
+  if(!det)return
+  loadDetail(true)
+  const keys=lastPage?lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key):[]
+  loadDispatch(keys,true)
+}
+// Display tones only (the states and their rules are unchanged): waiting is blue, never the muted grey of "not set".
+const MERGE_TEXT={succeeded:['ok','沒有合併衝突'],conflicts:['bad','有合併衝突'],queued:['wait','合併檢查中'],notSet:['muted','尚未檢查合併衝突'],rejectedByPolicy:['warn','合併被原則拒絕'],failure:['bad','合併檢查失敗']}
+const POLICY_TEXT={approved:['ok','已通過'],rejected:['bad','未通過'],queued:['wait','等待中'],running:['wait','執行中'],notApplicable:['muted','不適用'],broken:['bad','設定錯誤']}
+const TONE_ICON={ok:'check',bad:'issue',warn:'warn',wait:'clock',muted:'dash'}
+/** A reviewer's vote: [tone, icon, text]. Waiting for the author and rejected are kept apart from approvals. */
+const VOTE={10:['ok','check','已核准'],5:['ok','check','核准（附建議）'],0:['muted','dash','尚未投票'],'-5':['warn','clock','等待作者'],'-10':['bad','issue','已拒絕']}
+const voteOf=v=>VOTE[v>=10?10:v>=5?5:v<=-10?-10:v<=-5?-5:0]
+/** Wording for an extra part that is not available: loading, no permission, unsupported or failed (never a zero). */
+function extraStatus(x,what){
+  if(!x||x.state===undefined)return {wait:true,text:what+'：讀取中…'}
+  if(x.state==='forbidden')return {text:what+'：沒有讀取權限，無法取得'}
+  if(x.state==='unsupported')return {text:what+'：此 TFS 版本或設定不支援，無法取得'}
+  if(x.state==='error')return {text:what+'讀取失敗：'+(x.error||'未知錯誤'),retry:true}
+  return null
+}
+const fact=(dl,k,v,cls)=>{if(v===null||v===undefined||v==='')return;const dd=node('dd',undefined,cls);if(v instanceof Node)dd.append(v);else dd.textContent=String(v);dl.append(node('dt',k),dd)}
+const branchName=ref=>String(ref||'').replace(/^refs\/heads\//,'')
+function sectionHead(el,title,extra,ic){const h=node('div',undefined,'dsec-head'),t=node('h3');if(ic)t.append(icon(ic,'dsec-ic'));t.append(title);h.append(t);if(extra)h.append(extra);el.append(h);return h}
+function extraNote(el,x,what){
+  const st=extraStatus(x,what);if(!st)return false
+  const p=node('p',st.text,'dnote'+(st.wait?' wait':' warn'));el.append(p)
+  if(st.retry){const b=btn('重試','small link');b.onclick=()=>{if(det)loadExtra(det,det.seq,x.part,true)};p.append(' ',b)}
+  return true
+}
+const updating=x=>x&&x.loading&&x.state!==undefined?node('span','更新中…','dnote wait'):null
+/** One label / value pair of the basic information (label small and quiet, value in the normal text colour). */
+const factCell=(dl,k,v)=>{if(v===null||v===undefined||v==='')return;const c=node('div',undefined,'dfact'),dd=node('dd');if(v instanceof Node)dd.append(v);else dd.textContent=String(v);c.append(node('dt',k),dd);dl.append(c)}
+/** A small statistic: the number large, the label small; '—' is unknown (never 0), '…' still loading. */
+function statTile(ic,value,label,tone,title){
+  const t=node('div',undefined,'dstat'+(tone?' t-'+tone:'')),l=node('span',undefined,'dstat-l')
+  l.append(icon(ic),node('span',label));t.append(node('b',value,'dstat-n'),l);t.title=title||label+'：'+(value==='—'?'未知':value==='…'?'讀取中':value);return t
+}
+/** The value of a tile from an extra part: '…' loading, '—' not available, otherwise the number ('+' over the read limit). */
+function tileValue(x,n,partial){const st=extraStatus(x,'');if(st)return st.wait?'…':'—';return Number.isInteger(n)?n.toLocaleString()+(partial&&x.state==='partial'?'+':''):'—'}
+/** A collapsible block with the same look everywhere in the detail (Bot replies, history, review message). */
+function fold(cls,open,onToggle,ic,title){
+  const box=node('details',undefined,'dfold '+cls);box.open=open;box.ontoggle=()=>onToggle(box.open)
+  const s=node('summary',undefined,'dfold-head'),meta=node('span',undefined,'dfold-meta')
+  s.append(icon(ic,'dfold-ic'),node('span',title,'dfold-title'),meta,chevron());box.append(s)
+  return {box,meta}
+}
+/** The current task's delivery (kept apart from any earlier result): what Orca accepted, when, and what it does not mean. */
+function taskLine(row,entry){
+  if(!entry)return null
+  const box=node('div',undefined,'aitask'),head=node('p',undefined,'aitask-head'),bot=botState(entry,row),hint=t=>box.append(node('p',t,'aitask-hint'))
+  let tone,text
+  if(entry.state==='queued'||entry.state==='sending'){tone='reviewing';text='送出中（'+entry.botName+'）'}
+  else if(entry.state==='accepted'){tone='delivered';text='已送達「'+entry.botName+'」（Orca 已接受）'}
+  else if(entry.state==='unknown'){tone='incomplete';text='結果不明：'+(entry.reason||'無法確認 Bot 是否收到')}
+  else{tone='incomplete';text='上次未送出：'+(entry.reason||entry.code||entry.state)}
+  head.append(node('span','目前任務','aitask-label'),node('span',text,'aitask-state rvt-'+tone),node('span',fullTime(entry.at),'aitask-time'))
+  box.append(head)
+  if(entry.state==='accepted'){
+    hint('這只代表 Bot 已收到，不代表審核已完成。'+((entry.replies||[]).length?'':'等待 Bot 回覆…'))
+    if(bot&&bot.newCommit)hint('送出之後 PR 有新的 Commit，需要時可再送一次複審。')
+    const w=entry.watch;if(w&&w.alerts)hint('中繼於 '+fullTime(w.lastAlertAt)+' 提醒 Home Chat 追問審核狀態（共 '+w.alerts+' 次）；不會自動重新派發。')
+  }else if(entry.state==='unknown')hint('請先到 Bot chat 確認，再決定是否重送。')
+  else if(entry.state!=='queued'&&entry.state!=='sending')hint('可再按「送 Bot 審核」。')
+  return box
+}
+// ---- Bot raw replies: collapsed by default; every message keeps its own height, dragged at its bottom edge -------------
+// Heights live in the open detail's ui state only (kept while this detail is open, collapsed or not; never stored).
+// The section is patched in place: a new reply is appended, so the messages being read keep their height and scroll.
+const REPLY_MIN=48,REPLY_MAX=600
+const PHASE_TEXT={accepted:['delivered','已接單'],reviewing:['reviewing','審核中'],needs_confirmation:['reviewing','等待確認'],completed:['none','審核結束'],failed:['incomplete','無法完成']}
+function measureReplies(root){
+  for(const li of root.querySelectorAll('.rmsg')){const b=li.querySelector('.rbody');if(!b||li.classList.contains('sized'))continue;li.classList.toggle('fits',b.scrollHeight<=b.clientHeight+1)}
+}
+function replyGrip(grip,body,li,hkey){
+  const set=h=>{h=Math.round(Math.min(Math.min(REPLY_MAX,Math.max(body.scrollHeight,REPLY_MIN)),Math.max(REPLY_MIN,h)));body.style.height=h+'px';body.style.maxHeight='none';li.classList.add('sized');det?.ui.replyH.set(hkey,h)}
+  grip.addEventListener('pointerdown',e=>{
+    if(e.button!==0)return
+    e.preventDefault();e.stopPropagation()
+    const y0=e.clientY,h0=body.getBoundingClientRect().height
+    try{grip.setPointerCapture(e.pointerId)}catch{}
+    document.documentElement.classList.add('rdragging');grip.classList.add('active')
+    const move=ev=>{ev.preventDefault();set(h0+ev.clientY-y0)}
+    const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);removeEventListener('pointercancel',up);document.documentElement.classList.remove('rdragging');grip.classList.remove('active')}
+    // On the window, so a fast drag that leaves the grip still follows (pointer capture also routes events here).
+    addEventListener('pointermove',move);addEventListener('pointerup',up);addEventListener('pointercancel',up)
+  })
+  grip.onclick=e=>e.stopPropagation()
+  grip.onkeydown=e=>{if(e.key!=='ArrowUp'&&e.key!=='ArrowDown')return;e.preventDefault();e.stopPropagation();set(body.getBoundingClientRect().height+(e.key==='ArrowDown'?24:-24))}
+}
+function fillReply(li,{r,hkey}){
+  li.replaceChildren()
+  const head=node('div',undefined,'rhead'),ph=r.system==='timeout'?['incomplete','中繼提醒']:PHASE_TEXT[r.phase]
+  if(ph)head.append(node('span',ph[1],'rphase rvt-'+ph[0]))
+  const at=Date.parse(r.at);head.append(node('span',Number.isFinite(at)?fullTime(r.at):'時間未提供','rtime'))
+  const body=node('div',r.body||r.subject||'（空白回覆）','rbody'),grip=node('div',undefined,'rgrip')
+  grip.tabIndex=0;grip.setAttribute('role','separator');grip.setAttribute('aria-orientation','horizontal');grip.setAttribute('aria-label','拖曳調整此則回覆的高度（↑／↓ 鍵也可調整）');grip.title='拖曳調整此則回覆的高度'
+  const h=det?.ui.replyH.get(hkey);if(h){body.style.height=h+'px';body.style.maxHeight='none';li.classList.add('sized')}else li.classList.remove('sized')
+  replyGrip(grip,body,li,hkey)
+  li.append(head,body,grip)
+}
+function drawReplies(el,entry){
+  const ui=det.ui,list=entry&&Array.isArray(entry.replies)?entry.replies:[]
+  if(!list.length){el.replaceChildren();return}
+  let box=el.querySelector(':scope>details.dreplies')
+  if(!box){
+    const f=fold('dreplies',ui.replies,open=>{ui.replies=open;if(open)measureReplies(box)},'message','Bot 原始回覆')
+    box=f.box;box.append(node('ol',undefined,'rmsgs'));el.replaceChildren(box)
+  }
+  box.querySelector('.dfold-meta').textContent=list.length+' 則'
+  const items=list.map((r,i)=>({r,hkey:String(entry.requestId||'')+':'+String(r.id||'#'+i)}))
+  reconcile(box.querySelector('.rmsgs'),items,x=>x.hkey,()=>node('li',undefined,'rmsg'),fillReply,x=>JSON.stringify([x.r.phase,x.r.at,x.r.body,x.r.subject,x.r.system]))
+  const later=window.requestAnimationFrame||(f=>setTimeout(f,0));later(()=>{if(box.isConnected&&box.open)measureReplies(box)})
+}
+/** The keyed sections of the open detail, in display order; `sig` decides whether a section is drawn again. A section
+    marked `keep` patches its own content instead of being emptied first (the Bot replies keep height and scroll). */
+function detailSections(){
+  const row=det.row,d=det.data,ui=det.ui,x=det.extra,out=[]
+  const add=(key,sig,build,keep=false)=>out.push({key,sig:JSON.stringify(sig),build,keep})
+  const stored=repoColors[row.projectId]?.[row.repoId],colour=shownColour(row.projectId,row.repoId)
+  // 1. Project / repository (the list's classification colours), the title, and one row of chips: number, state, role.
+  add('head',[row.id,row.title,row.project,aliasOf(row.projectId),row.projectName,row.repo,row.status,row.draft,row.waitingMe,row.stale,colour,stored,repoColorRevision,det.loading,det.error,!!d],el=>{
+    const where=node('p',undefined,'where'),sub=row.projectName&&row.projectName!==row.project?row.projectName:''
+    const wproj=node('span',undefined,'wproj'),wcode=node('span',pname(row.projectId,row.project),'wcode');if(aliasOf(row.projectId))wcode.title=ptitle(row.projectId,row.project);wproj.append(icon('project'),wcode);if(sub){const s=node('span',sub,'wsub');s.title=sub;wproj.append(s)}
+    const wrepo=node('span',undefined,'wrepo');wrepo.append(icon('repo'),node('span',row.repo,'wcode'))
+    const index=colour>=0?colour:Number.isInteger(stored)?stored:-1
+    if(index>=0){const c=repoShades(index);wrepo.classList.add('rc');for(const [k,v] of [['bg-d',c.bgD],['fg-d',c.fgD],['hover-d',c.hoverD],['body-d',c.bodyD],['bg-l',c.bgL],['fg-l',c.fgL],['hover-l',c.hoverL],['body-l',c.bodyL]])wrepo.style.setProperty('--rc-'+k,v)}
+    where.title=ptitle(row.projectId,row.project)+(sub?' '+sub:'')+' / '+row.repo;where.append(wproj,node('span','/','sep'),wrepo)
+    const st=prState(row),chips=node('div',undefined,'badges dchips')
+    const num=node('span','#'+row.id,'badge dnum');num.title='PR #'+row.id;chips.append(num)
+    const sb=withIcon(node('span',st.label,'badge st-'+st.key),st.key);sb.title='PR 狀態：'+st.label;chips.append(sb)
+    if(row.waitingMe){const me=node('span','待我審核','badge me');me.title='審核角色：待我審核（直接或群組指派）';chips.append(me)}
+    else{const me=node('span','不需我審核','badge drole');me.title='審核角色：目前不需要我審核';chips.append(me)}
+    if(row.stale){const s=node('span','快取','badge stale');s.title='此專案本次同步失敗，顯示的是先前讀到的資料';chips.append(s)}
+    el.append(where,node('h2',row.title,'dtitle'),chips)
+    if(det.error)el.append(node('p','最新詳情讀取失敗：'+det.error+'（以下為清單資料）','alert warn'))
+    else if(det.loading&&!d)el.append(node('p','正在向 TFS 讀取最新詳情…','hint'))
+  })
+  // 2. Basic information (two columns when the detail is wide enough) and the branches with their commits.
+  add('info',[row.creator,row.created,row.closed,row.updated,row.updatedSource,row.updatedKind,row.source,row.target,row.sourceCommit,d?.targetCommit||row.targetCommit,!!d],el=>{
+    const dl=node('dl',undefined,'dfacts'),who=node('span',undefined,'dwho')
+    who.append(node('span',row.creator.name,'dwho-n'));if(row.creator.account)who.append(node('span',row.creator.account,'dwho-a'))
+    factCell(dl,'建立者',who)
+    factCell(dl,'建立時間',fullTime(row.created));if(row.closed)factCell(dl,'關閉時間',fullTime(row.closed))
+    if(row.updated){const a=node('span',fullTime(row.updated));a.title=activityTitle(row);factCell(dl,'最後活動',a)}else factCell(dl,'最後活動',d?'無法讀取':'讀取中…')
+    el.append(dl)
+    const br=node('div',undefined,'dbranch')
+    const line=(label,ref,sha,what,missing)=>{
+      const r=node('div',undefined,'bref'),main=node('span',undefined,'bmain'),side=node('span',undefined,'bsha')
+      main.append(icon('branch','bic'),node('span',label,'blabel'),node('code',branchName(ref),'bname'))
+      const c=shaCode(sha,what,()=>{});side.title=what;side.append(icon('commit'),c||node('span',missing,'bnone'))
+      r.append(main,side);return r
+    }
+    const arrow=node('div',undefined,'barrow');arrow.append(icon('arrow-down'),node('span','合併到'))
+    br.append(line('來源',row.source,row.sourceCommit,'Source Commit','未提供'),arrow,line('目標',row.target,d?.targetCommit||row.targetCommit,'Target Commit',d?'未提供':'讀取中…'))
+    el.append(br)
+  })
+  // 3. Change size (files, pushes, commits). Line counts are not offered: TFS has no inexpensive, reliable source for them.
+  add('scale',[x.changes,x.commits],el=>{
+    sectionHead(el,'變更規模',updating(x.changes)||updating(x.commits),'files')
+    const ch=x.changes,cm=x.commits,chOk=!extraStatus(ch,''),cmOk=!extraStatus(cm,'')
+    const tiles=node('div',undefined,'dstats')
+    tiles.append(statTile('files',tileValue(ch,chOk?ch.data.files:null,true),'變更檔案'),statTile('push',tileValue(ch,chOk&&ch.data.iterations?ch.data.iterations:null,false),'推送更新'),statTile('commit',tileValue(cm,cmOk?cm.data.count:null,true),'Commit'))
+    el.append(tiles)
+    if(chOk){
+      const k=ch.data.kinds||{},parts=[['add','新增','k-add'],['edit','修改','k-edit'],['delete','刪除','k-del'],['rename','更名','k-other'],['other','其他','k-other']].filter(([key])=>k[key])
+      if(parts.length){const p=node('p',undefined,'dkinds');for(const [key,label,cls] of parts){const s=node('span',undefined,'dkind '+cls);s.append(node('span',label),node('b',String(k[key])));p.append(s)}el.append(p)}
+      if(ch.state==='partial')el.append(node('p','變更檔案超過讀取上限，只統計前 '+ch.data.files.toLocaleString()+' 個（資料不完整）。','dnote warn'))
+    }
+    if(cmOk&&cm.state==='partial')el.append(node('p','Commit 超過讀取上限，只統計前 '+cm.data.count.toLocaleString()+' 個（資料不完整）。','dnote warn'))
+    extraNote(el,ch,'變更檔案');extraNote(el,cm,'Commit')
+  })
+  // 4. AI review: the same summary the list badge and its hover card use, shown in full; the current task's delivery;
+  //    then all actions in one row. One neutral surface (never the repository colour); the state colours are the shared ones.
+  const entry=dispatchInfo.get(row.key),digest=reviewInfo.get(row.key),sum=reviewSummary(entry,row,digest),note=dispatchNotes.get(row.key)
+  const hist=det.history?.items||[],own=hist.find(h=>h.requestId===sum.requestId),chat=chatName(entry)
+  const prevSum=sum.previous?reviewSummary(null,row,{botId:sum.previous.botId,prUrl:row.web,current:sum.previous,lastValid:null,reviewCount:null}):null
+  const {replies:_r,...entrySig}=entry||{}
+  add('ai',[sum,prevSum,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
+    const card=node('div',undefined,'aicard rv-result ai-'+sum.key)
+    card.append(...reviewResultView(sum,{expanded:ui.issues.has('current'),limit:10,focusKey:'issues-current',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'current','issues-current')}))
+    if(prevSum){
+      const box=node('details',undefined,'aiprev');box.open=ui.prev;box.ontoggle=()=>{ui.prev=box.open}
+      box.append(node('summary','查看前次有效結果的完整內容'))
+      box.append(...reviewResultView(prevSum,{expanded:ui.issues.has('previous'),limit:10,focusKey:'issues-previous',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'previous','issues-previous')}).slice(1))
+      card.append(box)
+    }
+    const task=taskLine(row,entry);if(task)card.append(task)
+    const box=dispatchBox(row,false,true,true);if(box)card.append(box)
+    const bar=node('div',undefined,'detailactions'),send=paintSend(btn('送 Bot 審核'),row,true)
+    send.onclick=()=>sendToBot(row);bar.append(send)
+    if(chat){const b=withIcon(btn(chatLabel(entry)),'message');b.onclick=()=>openChat(row,b);bar.append(b)}
+    else if(own?.hasChat){const b=withIcon(btn('開啟審核 chat'),'message');b.onclick=()=>openHistoryChat(own.requestId,b);bar.append(b)}
+    const copy=withIcon(btn('複製審核訊息'),'copy'),web=withIcon(btn('在 TFS 開啟'),'open');copy.onclick=()=>copyReview(row,copy);web.onclick=()=>openWeb(row);bar.append(copy,web)
+    card.append(bar)
+    if(row.status!=='active')card.append(node('p','PR 不是進行中狀態，無法送 Bot 審核。','dnote'))
+    el.append(card)
+    const manual=manualCopies.get(row.key);if(manual)el.append(manualBox(row,manual))
+  })
+  // 4b. The current task's Bot replies as they came (collapsed by default; patched in place, see drawReplies).
+  add('replies',[entry?.requestId||'',(entry?.replies||[]).map(r=>[r.id,r.phase,r.at,r.body,r.subject,r.system])],el=>drawReplies(el,entry),true)
+  // 5. Review history and trend (this computer only).
+  add('history',[det.history,det.historyError,det.historyLoading,ui.history,[...ui.entries],[...ui.issues].filter(k=>k.startsWith('h:')),row.sourceCommit,row.targetCommit],el=>drawHistory(el,row))
+  // 6. Reviewers: name on the left, the vote on the right.
+  add('reviewers',[d?.reviewers||null,d?.reviewersTotal,!!d,det.error],el=>{
+    sectionHead(el,'審核者',null,'group')
+    if(!d){el.append(node('p',det.error?'無法讀取審核者（詳情讀取失敗）':'讀取中…','dnote'+(det.error?' warn':' wait')));return}
+    const list=d.reviewers||[]
+    if(!list.length){el.append(node('p','沒有審核者','dnote dempty'));return}
+    const people=list.filter(r=>!r.group),groups=list.filter(r=>r.group),count=v=>people.filter(r=>voteOf(r.vote)[2]===v).length
+    const parts=[['已核准',count('已核准')+count('核准（附建議）')],['等待作者',count('等待作者')],['已拒絕',count('已拒絕')],['尚未投票',count('尚未投票')]].filter(([,n])=>n).map(([k,n])=>k+' '+n)
+    el.append(node('p','個人 '+people.length+' 位'+(parts.length?'（'+parts.join('、')+'）':'')+(groups.length?'；群組 '+groups.length+' 個（群組投票不計為個人核准）':''),'dsummary'))
+    const ul=node('ul',undefined,'reviewers dlist')
+    for(const r of [...list].sort((a,b)=>Number(b.required)-Number(a.required)||Number(a.group)-Number(b.group))){
+      const [tone,ic,text]=voteOf(r.vote),li=node('li'),who=node('span',undefined,'rname')
+      who.append(icon(r.group?'group':'person','ricon'),node('span',r.name,'rn'));if(r.required)who.append(node('span','必要','rtag req'));if(r.group)who.append(node('span','群組','rtag grp'));if(r.declined)who.append(node('span','已拒絕審核','rtag'))
+      li.append(who,withIcon(node('span',text,'rvote v-'+tone),ic));ul.append(li)
+    }
+    el.append(ul)
+    if(d.reviewersTotal>list.length)el.append(node('p','只顯示前 '+list.length+' 位，共 '+d.reviewersTotal+' 位審核者（資料不完整，請到 TFS 查看全部）。','dnote warn'))
+  })
+  // 7. Build validation, branch policies and merge conflicts as one checklist (kept apart: no conflict does not mean
+  //    ready to complete).
+  add('checks',[x.policies,d?.mergeStatus,row.status,!!d],el=>{
+    sectionHead(el,'建置與合併檢查',updating(x.policies),'checklist')
+    const ul=node('ul',undefined,'dchecks dlist')
+    const item=(tone,name,value,sub)=>{const li=node('li',undefined,'ck'+(sub?' sub':''));li.append(withIcon(node('span',undefined,'ck-ic v-'+tone),TONE_ICON[tone]||'dash'),node('span',name,'ck-name'),node('span',value,'ck-val v-'+tone));ul.append(li)}
+    if(row.status==='active'){const m=d?MERGE_TEXT[d.mergeStatus]||['muted',d.mergeStatus||'未提供']:['muted','讀取中…'];item(m[0],'合併衝突檢查',m[1])}
+    const pol=x.policies
+    if(!extraStatus(pol,'分支原則')){
+      const items=pol.data.items||[],blocking=items.filter(p=>p.blocking),pending=blocking.filter(p=>p.status!=='approved'&&p.status!=='notApplicable'),part=pol.state==='partial'
+      // An incomplete list never reads as "none" or "all passed": what was read is shown, the rest is unknown.
+      item(part?'warn':!blocking.length?'muted':pending.length?'warn':'ok','必要原則',part?(pending.length?'至少 '+pending.length+' 項尚未通過':'已讀取 '+blocking.length+' 項，無法確認是否全部通過')+'（資料不完整）':!blocking.length?'沒有必要原則':pending.length?pending.length+' 項尚未通過（共 '+blocking.length+' 項）':'全部 '+blocking.length+' 項已通過')
+      const builds=items.filter(p=>p.build),bt=builds.map(p=>(POLICY_TEXT[p.status]||['muted'])[0])
+      item(!builds.length?'muted':bt.includes('bad')?'bad':bt.includes('wait')?'wait':bt.every(t=>t==='ok')?'ok':'muted','建置驗證',builds.length?builds.map(p=>p.name+'：'+(POLICY_TEXT[p.status]?.[1]||p.status)).join('、'):'未設定建置驗證')
+      for(const p of items){const [tone,text]=POLICY_TEXT[p.status]||['muted',p.status];item(tone,p.name+(p.build?'（建置）':'')+(p.blocking?'':'（選用）'),text,true)}
+      el.append(ul)
+      if(part){const p=node('p','分支原則資料不完整（超過讀取上限或 TFS 未完整回傳），請到 TFS 查看全部原則。','dnote warn'),b=btn('在 TFS 開啟 ↗','small link');b.onclick=()=>openWeb(row);p.append(' ',b);el.append(p)}
+    }else{if(ul.children.length)el.append(ul);extraNote(el,pol,'分支原則')}
+    if(row.status==='active')el.append(node('p','沒有合併衝突不代表可完成合併；仍須通過全部必要原則與審核。','dnote'))
+  })
+  // 8. Work items TFS has linked to the PR (never guessed from numbers in the title).
+  add('workitems',[x.workItems],el=>{
+    sectionHead(el,'關聯 Work Item',updating(x.workItems),'workitem')
+    const w=x.workItems
+    if(extraNote(el,w,'關聯 Work Item'))return
+    const items=w.data.items||[]
+    if(!items.length){el.append(node('p','此 PR 沒有關聯 Work Item','dnote dempty'));return}
+    const ul=node('ul',undefined,'witems')
+    for(const it of items){
+      const li=node('li',undefined,'witem'),main=node('span',undefined,'wmain'),open=btn('#'+it.id,'small link wid');open.title='在 TFS 開啟 Work Item #'+it.id;open.onclick=()=>openUrl(it.web,'Work Item')
+      main.append(open)
+      const go=iconBtn('open','在 TFS 開啟 Work Item #'+it.id,'small wopen');go.onclick=()=>openUrl(it.web,'Work Item')
+      if(it.readable){main.append(node('span',it.title||'（沒有標題）','wtitle'));li.append(icon('workitem','wic'),main,go);const meta=node('span',undefined,'wmeta');if(it.type)meta.append(node('span',it.type,'rtag'));if(it.state)meta.append(node('span',it.state,'rtag wstate'));if(meta.children.length)li.append(meta)}
+      else{main.append(node('span',it.failed?'標題讀取失敗':'無法讀取標題（可能沒有權限或已刪除）','wtitle dnote'));li.append(icon('workitem','wic'),main,go)}
+      ul.append(li)
+    }
+    el.append(ul)
+    if(w.state==='partial')el.append(node('p','只顯示前 '+items.length+' 個，共 '+w.data.total+' 個關聯 Work Item（資料不完整）。','dnote warn'))
+    if(w.data.titleError){const p=node('p','部分 Work Item 的標題讀取失敗。','dnote warn'),b=btn('重試','small link');b.onclick=()=>{if(det)loadExtra(det,det.seq,'workItems',true)};p.append(' ',b);el.append(p)}
+  })
+  // 9. Discussion threads (one thread is one discussion; not the AI review's issue count).
+  add('threads',[x.threads],el=>{
+    sectionHead(el,'PR 討論',updating(x.threads),'comment')
+    const t=x.threads,ok=!extraStatus(t,''),c=ok?t.data:null
+    const tone=(n,on)=>Number.isInteger(n)?n?on:'zero':''
+    const tiles=node('div',undefined,'dstats')
+    tiles.append(statTile('comment',tileValue(t,c?.total),'全部討論'),statTile('clock',tileValue(t,c?.open),'待處理',tone(c?.open,'warn')),statTile('check',tileValue(t,c?.resolved),'已解決',tone(c?.resolved,'ok')))
+    el.append(tiles)
+    if(extraNote(el,t,'PR 討論'))return
+    el.append(node('p',(c.other?'其他狀態 '+c.other+' 個；':'')+'以討論串為單位，回覆不另計；不含系統事件 '+c.system+' 則'+(c.deleted?'與已刪除 '+c.deleted+' 則':'')+'。TFS 討論數量不等於 AI 審核問題數量。','dnote'))
+  })
+  // 10. Description (safe Markdown).
+  add('desc',[d?.description??null,d?.descriptionTruncated,d?.descriptionLength,ui.desc,!!d,det.error],el=>drawDescription(el,row,d))
+  // 11. Review message (collapsed) with its copy action.
+  add('message',[row.web,ui.msg],el=>{
+    const {box,meta}=fold('dmsg',ui.msg,open=>{ui.msg=open},'send','審核訊息')
+    meta.textContent='PR 網址＋請審核'
+    const field=node('textarea');field.readOnly=true;field.value=reviewText(row);field.setAttribute('aria-label','審核訊息');field.onfocus=()=>field.select()
+    const copy=withIcon(btn('複製','small'),'copy');copy.onclick=()=>copyReview(row,copy)
+    const body=node('div',undefined,'dfold-body');body.append(field,copy,node('p','只含 PR 網址與「請審核」；外掛專用回報規格由中繼在實際派送時另行附加，不會寫入 TFS。','dnote'));box.append(body);el.append(box)
+  })
+  return out
+}
+/** Flip one entry of an expanded set, redraw, and keep the keyboard focus on the toggle that was used. */
+function toggleSet(set,key,focus){if(set.has(key))set.delete(key);else set.add(key);renderDetail();if(focus)$('detailContent').querySelector('[data-focus="'+focus+'"]')?.focus()}
+function renderDetail(){
+  if(!det)return
+  reconcile($('detailContent'),detailSections(),s=>s.key,s=>node('section',undefined,'dsec ds-'+s.key),(el,s)=>{if(!s.keep)el.replaceChildren();s.build(el)},s=>s.sig)
+  $('detailRefresh').disabled=!!det.loading
+}
+const OUTCOME={completed:'完成',running:'進行中',incomplete:'未完成'}
+function drawHistory(el,row){
+  const h=det.history,ui=det.ui
+  const {box,meta}=fold('dhist',ui.history,open=>{ui.history=open},'history','AI 審核歷程')
+  if(h){
+    meta.append(node('span','共 '+h.total+' 次','hcount'))
+    if(h.total){meta.append(node('span','完成 '+h.completed,'hpill rvt-passed'));if(h.running)meta.append(node('span','進行中 '+h.running,'hpill rvt-reviewing'));meta.append(node('span','未完成 '+h.incomplete,'hpill '+(h.incomplete?'rvt-incomplete':'rvt-none')))}
+  }else meta.append(node('span',det.historyError?'讀取失敗':'讀取中…','hcount'))
+  const body=node('div',undefined,'dfold-body')
+  if(det.historyError){const p=node('p','審核歷程讀取失敗：'+det.historyError,'dnote warn'),b=btn('重試','small link');b.onclick=()=>loadDetailHistory();p.append(' ',b);body.append(p)}
+  if(h){
+    // Trends: completed tasks with a reliable issue total only, per Bot (Bots apply different review standards).
+    for(const t of h.trends||[]){
+      const line=node('div',undefined,'htrend'),label=node('span',(t.botName||'Bot')+' 問題數','tlabel')
+      const pts=node('span',undefined,'tpoints');if(t.omitted)pts.append(node('span','…','tmore'))
+      t.points.forEach((p,i)=>{if(i||t.omitted)pts.append(node('span','→','tarrow'));const n=node('b',String(p.total),p.total?'':'zero');n.title='第 '+p.ordinal+' 次 · '+fullTime(p.at);pts.append(n)})
+      line.append(label,pts);body.append(line)
+    }
+    if(h.trends?.length)body.append(node('p','趨勢只含完成且有可靠問題總數的審核，依 Bot 分開；數量下降只代表審核發現的問題變少，不保證特定問題已修正。','dnote'))
+    if(!h.total)body.append(node('p','這台電腦沒有此 PR 的 AI 審核紀錄。','dnote'))
+    const ol=node('ol',undefined,'htimeline')
+    for(const v of h.items||[])ol.append(historyEntry(v,row))
+    if(ol.children.length)body.append(ol)
+    if((h.items||[]).length<h.total){const more=btn(det.historyLoading?'讀取中…':'顯示更多（剩 '+(h.total-h.items.length)+' 筆）','small');more.disabled=det.historyLoading;more.onclick=()=>loadDetailHistory(true);body.append(more)}
+    body.append(node('p','審核歷程為這台電腦的本機紀錄，不含其他同事或其他電腦送出的審核。','dnote'))
+  }
+  box.append(body);el.append(box)
+}
+/** One task of the history, drawn with the same result view (and the same rules) as the list, card and current result. */
+function historyEntry(v,row){
+  const ui=det.ui,id=v.requestId,li=node('li',undefined,'hentry o-'+v.outcome)
+  const sum=reviewSummary(null,row,{botId:v.botId,prUrl:row.web,current:v,lastValid:null,reviewCount:null})
+  const box=node('details');box.open=ui.entries.has(id)
+  box.ontoggle=()=>{const was=ui.entries.has(id);if(box.open)ui.entries.add(id);else ui.entries.delete(id);if(was!==box.open){const f=document.activeElement===s;renderDetail();if(f)$('detailContent').querySelector('[data-focus="h-'+id+'"]')?.focus()}}
+  const s=node('summary'),title=node('span',undefined,'hhead');s.dataset.focus='h-'+id
+  title.append(node('span',v.ordinal?'第 '+v.ordinal+' 次':'次序未知','hord'),withIcon(node('span',sum.label,'badge review rv-'+sum.key),sum.icon),node('span',(v.botName||'Bot')+' · '+(v.sentAt?fullTime(v.sentAt):'送審時間未知'),'hmeta'))
+  if(Number.isInteger(v.total))title.append(node('span','問題 '+v.total+' 項','hmeta'))
+  s.append(title);box.append(s)
+  if(box.open){
+    const body=node('div',undefined,'aicard rv-result')
+    const chat=v.hasChat?(()=>{const b=btn('開啟此次審核 chat','small link');b.onclick=()=>openHistoryChat(id,b);return b})():null
+    body.append(...reviewResultView(sum,{expanded:ui.issues.has('h:'+id),limit:10,focusKey:'issues-h-'+id,onSha:()=>{},toggle:()=>toggleSet(ui.issues,'h:'+id,'issues-h-'+id),chatFact:chat}).slice(1))
+    const dl=node('dl',undefined,'rt-facts')
+    fact(dl,'執行狀態',OUTCOME[v.outcome]);fact(dl,'送審時間',v.sentAt?fullTime(v.sentAt):'未知')
+    fact(dl,'完成時間',v.completedAt?fullTime(v.completedAt):v.resultReceivedAt?fullTime(v.resultReceivedAt)+'（收到結果）':'—')
+    body.append(dl)
+    box.append(body)
+  }
+  li.append(box);return li
+}
+async function openHistoryChat(requestId,b){if(!det)return;b.disabled=true;try{const r=await bridge.request('reviewHistory.openChat',{key:det.key,requestId});if(!r.opened)toast(r.message||'未開啟審核 chat')}catch(e){toast(e.message)}b.disabled=false}
+/** Same rule as Markdown links (ui-helpers safeLink): absolute http(s) only. */
+async function openUrl(url,what){const href=safeLink(url);if(!href){toast('網址無效，未開啟。');return}try{const r=await orca.shell.openExternal(href);if(!r.opened)toast('未開啟'+what+'。')}catch{toast('未開啟'+what+'。')}}
+/** Description as safe Markdown; long text collapses (no inner scrollbar); a cut text says so and links to TFS. */
+function drawDescription(el,row,d){
+  const head=sectionHead(el,'變更說明',null,'doc')
+  if(!d){el.append(node('p',det.error?'無法讀取說明（詳情讀取失敗）':'讀取中…','dnote'+(det.error?' warn':' wait')));return}
+  const text=String(d.description||'')
+  if(!text.trim()){el.append(node('p','（沒有說明）','dnote'));return}
+  const copy=withIcon(btn('複製原文','small link'),'copy');copy.title='複製說明的 Markdown 原文';copy.onclick=async()=>{let r={copied:false};try{r=await bridge.request('clipboard.write',{text})}catch{}toast(r.copied?'已複製說明原文':'未複製說明原文')};head.append(copy)
+  const body=node('div',undefined,'md');body.append(renderMarkdown(text,document,{onLink:url=>openUrl(url,'連結'),onFull:()=>openWeb(row)}))
+  const long=text.length>1500||text.split('\n').length>30
+  if(long&&!det.ui.desc)body.classList.add('clamped')
+  el.append(body)
+  if(long){const t=btn(det.ui.desc?'收合說明':'展開全文','small mdtoggle'+(det.ui.desc?' open':''));t.append(chevron());t.dataset.focus='desc';t.setAttribute('aria-expanded',String(det.ui.desc));t.onclick=()=>{det.ui.desc=!det.ui.desc;renderDetail();$('detailContent').querySelector('[data-focus="desc"]')?.focus()};el.append(t)}
+  if(d.descriptionTruncated){const p=node('p','說明共 '+d.descriptionLength.toLocaleString()+' 字元，超過顯示上限，只顯示前 '+text.length.toLocaleString()+' 字元（未完整顯示）。','dnote warn'),b=btn('在 TFS 查看完整說明 ↗','small link');b.onclick=()=>openWeb(row);p.append(' ',b);el.append(p)}
+}
+function toast(text){$('copyStatus').textContent=text;showError('提示',text,[]);setTimeout(()=>{if($('errorTitle').textContent==='提示')$('error').hidden=true},5000)}
+
+// ---- Copy ---------------------------------------------------------------------------
+function manualBox(row,info){
+  const box=node('div',undefined,'manual'),field=node('textarea'),again=btn('選取文字','small');field.readOnly=true;field.setAttribute('aria-label','審核訊息（手動複製）')
+  const status=node('p',(info.reason?'未複製（'+info.reason+'）。':'')+'尚未複製，請按 Ctrl+C，再自行貼到 Bot 聊天。','hint');status.setAttribute('role','status')
+  field.value=info.text;again.onclick=()=>{status.textContent=manualCopy(field,info.text)}
+  box.append(field,again,status);setTimeout(()=>{if(document.contains(field)){field.focus();field.select()}},0);return box
+}
+async function copyReview(row,button){
+  const text=reviewText(row),iconOnly=button.classList.contains('icon'),label=button.textContent,title=button.title;button.disabled=true
+  let result={copied:false,reason:'剪貼簿寫入失敗'}
+  try{result=await bridge.request('clipboard.write',{text})}catch{}
+  button.disabled=false
+  if(result.copied){
+    manualCopies.delete(row.key);button.classList.add('copied');$('copyStatus').textContent='已複製：'+text
+    if(iconOnly){withIcon(button,'check');button.title='已複製';button.setAttribute('aria-label','已複製')}else button.textContent='已複製 ✓'
+    setTimeout(()=>{button.classList.remove('copied');if(iconOnly){withIcon(button,'copy');button.title=title;button.setAttribute('aria-label',title)}else button.textContent=label},2500)
+  }else{manualCopies.set(row.key,{text,reason:result.reason});repaint(row.key)}
+}
+
+// ---- Projects and repositories ----------------------------------------------------------
+async function loadProjects(force=false){
+  projectsLoaded=true
+  const requestedRange=prefs.range
+  try{const r=await bridge.request('meta.projects',{force,range:requestedRange});if(requestedRange!==prefs.range)return;projects=r.projects||[];projectsReady=true;fillProjects()}catch{projectsLoaded=false}
+}
+const projectLabel=p=>pname(p.id,p.name)+(p.description&&p.description!==p.name?' · '+(p.description.length>18?p.description.slice(0,18)+'…':p.description):'')
+const projectFullLabel=p=>pname(p.id,p.name)+(p.description&&p.description!==p.name?' · '+p.description:'')
+/** Hover text of a project option: the full label, plus the TFS name under an alias (so a search finds either). */
+const projectHover=p=>projectFullLabel(p)+(aliasOf(p.id)?'\n原始名稱：'+p.name:'')
+/** Repository option: value `projectId/repositoryId` (stable ids, never names), labelled by its project. */
+function repoOption(r,p){
+  const o=new Option(r.name,p.id+'/'+r.id)
+  o.dataset.projectId=p.id;o.dataset.repoId=r.id;o.dataset.projectCode=pname(p.id,p.name)
+  o.dataset.projectDescription=p.description||'';o.title=projectFullLabel(p)+' / '+r.name+(aliasOf(p.id)?'\n原始名稱：'+p.name:'')
+  return o
+}
+/** Favourite projects first, then by name (the same order the list uses for its groups). */
+function orderedProjects(){const fav=new Set(prefs.favorites);return [...projects.filter(p=>fav.has(p.id)),...projects.filter(p=>!fav.has(p.id))]}
+/** Projects of the range arrived: chosen ids that no longer exist (or left the range) are dropped safely. */
+function fillProjects(){
+  const gone=projectsReady?prefs.projects.filter(id=>!projects.some(p=>p.id===id)):[]
+  if(gone.length){prefs.projects=prefs.projects.filter(id=>!gone.includes(id));if(prefs.projects.length)prefs.repos=prefs.repos.filter(x=>prefs.projects.includes(x.split('/')[0]));else prefs.repos=prefs.repos.filter(x=>!gone.includes(x.split('/')[0]));savePrefs();schedule(true)}
+  fillContext();updateFavorite()
+  if(!reposLoaded)loadRepos();else fillRepos()
+}
+const oneProject=()=>prefs.projects.length===1?prefs.projects[0]:''
+function updateFavorite(){
+  const p=oneProject(),many=prefs.projects.length>1,on=!!p&&prefs.favorites.includes(p),b=$('favorite')
+  // Several projects: the star stays visible but inactive (aria-disabled keeps its hover hint and focus).
+  b.disabled=!p&&!many;b.classList.toggle('is-disabled',many);if(many)b.setAttribute('aria-disabled','true');else b.removeAttribute('aria-disabled')
+  b.textContent=on?'★':'☆';b.setAttribute('aria-pressed',String(on))
+  b.title=many?'已選取 '+prefs.projects.length+' 個專案：收藏只適用於單一專案，請只選一個專案再收藏或取消收藏':on?'取消收藏此專案':'收藏此專案（排在最前）'
+  b.setAttribute('aria-label',b.title)
+}
+/** Repositories of every project in one collection-level call (grouped by project); the chosen projects narrow the options. */
+async function loadRepos(force=false){
+  const seq=++repoSeq,range=prefs.range
+  try{const r=await bridge.request('meta.repos',{project:'',force,range});if(seq!==repoSeq||range!==prefs.range)return;repos=r.repos||[];reposLoaded=true;fillRepos()}catch{}
+}
+function updateRepoTitle(){syncPickers()}
+function fillRepos(){
+  const sel=$('repo'),frag=document.createDocumentFragment(),chosen=prefs.projects
+  const visible=chosen.length?repos.filter(r=>chosen.includes(r.projectId)):repos
+  // One group per project, so same-named repositories are never confused.
+  const by=new Map();for(const r of visible){if(!by.has(r.projectId))by.set(r.projectId,[]);by.get(r.projectId).push(r)}
+  const known=orderedProjects().filter(p=>by.has(p.id)),unknown=[...by.keys()].filter(id=>!projects.some(p=>p.id===id))
+  for(const p of [...known,...unknown.map(id=>({id,name:'（專案 '+id.slice(0,8)+'）',description:''}))]){
+    const g=document.createElement('optgroup');g.label=(prefs.favorites.includes(p.id)?'★ ':'')+projectFullLabel(p)
+    g.dataset.projectId=p.id;g.dataset.projectCode=pname(p.id,p.name);g.dataset.projectDescription=p.description||'';g.title=projectHover(p)
+    for(const r of by.get(p.id))g.append(repoOption(r,p))
+    frag.append(g)
+  }
+  const listed=new Set(visible.map(r=>r.projectId+'/'+r.id)),missing=prefs.repos.filter(x=>!listed.has(x))
+  if(missing.length&&reposLoaded){prefs.repos=prefs.repos.filter(x=>listed.has(x));savePrefs();schedule(true)}
+  else if(missing.length){const g=document.createElement('optgroup');g.label='讀取中';for(const x of missing){const o=new Option('（讀取中…）',x);o.dataset.projectId=x.split('/')[0];o.dataset.repoId=x.split('/')[1];g.append(o)}frag.append(g)}
+  sel.replaceChildren(frag)
+  for(const o of sel.options)o.selected=prefs.repos.includes(o.value)
+  sel.disabled=false;sel.classList.toggle('set',!!prefs.repos.length);updateRepoTitle()
+}
+/** Chosen projects (an empty set: the whole query range). Repositories of projects no longer chosen are dropped. */
+function setProjects(list){
+  list=idSet(list)
+  if(sameSet(list,prefs.projects)){fillContext();return}
+  prefs.projects=list
+  if(list.length)prefs.repos=prefs.repos.filter(x=>list.includes(x.split('/')[0]))
+  savePrefs();fillContext();fillRepos();updateFavorite();schedule(true)
+}
+$('repo').onchange=()=>{
+  let next=repoSet([...$('repo').selectedOptions].map(o=>o.value))
+  // Every listed repository chosen means no repository condition (same result, one less filter).
+  const listed=[...$('repo').options].filter(o=>o.dataset.repoId&&o.textContent!=='（讀取中…）')
+  if(reposLoaded&&listed.length>1&&next.length===listed.length)next=[]
+  if(sameSet(next,prefs.repos)){fillRepos();return}
+  prefs.repos=next;savePrefs();fillRepos();schedule(true)
+}
+$('favorite').onclick=()=>{const b=$('favorite');if(prefs.projects.length>1){toast(b.title);return}const p=oneProject();if(!p)return;prefs.favorites=prefs.favorites.includes(p)?prefs.favorites.filter(x=>x!==p):[...prefs.favorites,p];savePrefs();fillProjects();loadPage()}
+
+// ---- Creators: identity ids, never names (people with the same name stay apart). ------------------------
+const personText=p=>!p.id?ALL.name:people.some(o=>o.id!==p.id&&o.name===p.name)?p.name+'（'+p.account+'）':p.name
+function fillPeople(){
+  const select=$('creator'),frag=document.createDocumentFragment()
+  for(const p of people){const o=new Option(personText(p),p.id);o.title=p.account||p.name;frag.append(o)}
+  for(const id of selectedCreators)if(!people.some(p=>p.id===id))frag.append(new Option(creatorLabels.get(id)||'目前選取的建立者',id))
+  select.replaceChildren(frag)
+  for(const o of select.options)o.selected=selectedCreators.includes(o.value)
+  select.classList.toggle('set',!!selectedCreators.length);syncPickers()
+}
+async function loadPeople(){
+  peopleState='loading';$('peopleStatus').textContent='正在讀取 PR 建立者（含歷史 PR）…'
+  const requestedRange=prefs.range
+  try{const r=await bridge.request('people.list',{range:requestedRange},{timeoutMs:120000});if(requestedRange!==prefs.range)return;people=r.people||[];peopleState=r.state==='complete'?'complete':'none';$('peopleStatus').textContent='建立者 '+people.length+' 位'+(r.state==='complete'?'':'（名單未完整）');fillPeople()}
+  catch(e){peopleState='none';$('peopleStatus').textContent='建立者名單未更新：'+e.message}
+}
+function closePeople(){pickers.get('creator')?.close()}
+$('creator').onchange=()=>{
+  const chosen=[...$('creator').selectedOptions];for(const o of chosen)if(o.textContent!=='目前選取的建立者')creatorLabels.set(o.value,o.textContent)
+  let next=idSet(chosen.map(o=>o.value))
+  if(peopleState==='complete'&&people.length>1&&next.length===people.length)next=[]
+  if(sameSet(next,selectedCreators)){fillPeople();return}
+  selectedCreators=next;fillPeople();schedule(true)
+}
+
+// ---- PR status: a set; none (or every status) is "全部狀態", the default is 作用中. ---------------------------
+const defaultStatus=()=>prefs.statuses.length===1&&prefs.statuses[0]==='active'
+function fillStatus(){for(const o of $('status').options)o.selected=prefs.statuses.length?prefs.statuses.includes(o.value):o.value==='all';$('status').classList.toggle('set',!defaultStatus());syncPickers()}
+function setStatuses(list){const next=normalizeStatuses(list);if(sameSet(next,prefs.statuses)){fillStatus();return}prefs.statuses=next;savePrefs();fillStatus();schedule(true)}
+$('status').onchange=()=>{const v=[...$('status').selectedOptions].map(o=>o.value);setStatuses(v.includes('all')?[]:v)}
+
+// ---- Filters and toolbar ---------------------------------------------------------------------
+/** All four primary filters are visible; clear appears only for a non-default query. */
+function updateFilterState(){
+  const any=!!(prefs.range!=='all'||prefs.repos.length||$('search').value.trim()||prefs.projects.length||selectedCreators.length||scope!=='all'||!defaultStatus())
+  $('clearFilters').hidden=!any
+  // A field that narrows the list is marked, so an active filter is never mistaken for the default.
+  $('search').classList.toggle('set',!!$('search').value.trim());$('context').classList.toggle('set',prefs.range!=='all'||!!prefs.projects.length)
+  $('repo').classList.toggle('set',!!prefs.repos.length);$('status').classList.toggle('set',!defaultStatus())
+  $('creator').classList.toggle('set',!!selectedCreators.length);syncPickers()
+}
+$('search').oninput=()=>{if(!clock.composing)schedule()}
+$('search').addEventListener('compositionstart',()=>{clock.compositionStart();pending()})
+$('search').addEventListener('compositionend',()=>{clock.compositionEnd();pending()})
+$('search').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&!clock.composing){e.preventDefault();schedule(true)}else if(e.key==='Escape'&&$('search').value){e.preventDefault();$('search').value='';schedule(true)}}
+function setScope(next){scope=next;for(const x of $('stats').querySelectorAll('button'))x.setAttribute('aria-pressed',String(x.dataset.scope===next))}
+$('stats').onclick=e=>{const b=e.target.closest('[data-scope]');if(!b)return;setScope(b.dataset.scope);schedule(true)}
+$('refresh').onclick=()=>{schedule(true,true);loadProjects(true);loadRepos(true);loadBots()}
+$('retry').onclick=()=>schedule(true,true)
+$('allStates').onclick=()=>setStatuses([])
+$('clearFilters').onclick=()=>{
+  const resetRange=prefs.range!=='all'
+  for(const picker of pickers.values())picker.close()
+  $('search').value='';prefs.statuses=['active'];prefs.projects=[];prefs.repos=[];prefs.repoByProject={};selectedCreators=[];savePrefs()
+  setScope('all');fillStatus();fillPeople();fillContext();updateFavorite()
+  if(resetRange){prefs.range='all';rangeChanged();$('search').focus();return}
+  if(!reposLoaded)loadRepos();else fillRepos()
+  schedule(true);$('search').focus()
+}
+// Group menu: grouping mode, expand all, collapse all.
+function paintGroupMenu(){for(const b of $('groupMenu').querySelectorAll('[data-group]'))b.setAttribute('aria-checked',String(b.dataset.group===prefs.groupMode));$('groupLabel').textContent=GROUP_LABEL[prefs.groupMode]}
+function setMenu(open){$('groupMenu').hidden=!open;$('groupBtn').setAttribute('aria-expanded',String(open));if(open)($('groupMenu').querySelector('[aria-checked=true]')||$('groupMenu').querySelector('button')).focus()}
+$('groupBtn').onclick=()=>setMenu($('groupMenu').hidden)
+$('groupMenu').onkeydown=e=>{
+  const items=[...$('groupMenu').querySelectorAll('button:not(:disabled)')],i=items.indexOf(document.activeElement)
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus()}
+  else if(e.key==='Escape'||e.key==='Tab'){if(e.key==='Escape')e.preventDefault();setMenu(false);if(e.key==='Escape')$('groupBtn').focus()}
+}
+$('groupMenu').onclick=e=>{
+  const b=e.target.closest('button');if(!b)return
+  if(b.dataset.group){prefs.groupMode=b.dataset.group;savePrefs();paintGroupMenu();page=0;loadPage()}
+  else if(b.id==='expandAll'){collapsed.clear();saveCollapsed();loadPage()}
+  else if(b.id==='collapseAll'){if(!lastPage)return;for(const k of lastPage.groupKeys)collapsed.add(k);saveCollapsed();loadPage()}
+  setMenu(false);$('groupBtn').focus()
+}
+document.addEventListener('pointerdown',e=>{
+  if(!$('people').hidden&&!$('combo').contains(e.target))closePeople()
+  if(!$('groupMenu').hidden&&!e.target.closest('.menuwrap'))setMenu(false)
+})
+$('sort').onchange=()=>{prefs.sort=$('sort').value;savePrefs();page=0;if(prefs.sort==='updated-desc')sortByActivity(true);else cancelActivity();loadPage()}
+$('activityRetry').onclick=()=>{activityTried.clear();sortByActivity(true)}
+$('pageSize').onchange=()=>{prefs.pageSize=Number($('pageSize').value);savePrefs();page=0;loadPage()}
+$('viewMode').onclick=e=>{const b=e.target.closest('[data-view]');if(!b)return;prefs.viewMode=b.dataset.view;savePrefs();for(const x of $('viewMode').querySelectorAll('button'))x.setAttribute('aria-pressed',String(x===b));$('rows').replaceChildren();if(lastPage)renderPage(lastPage)}
+// Paging keeps the clicked pager where it was on screen, so the view does not jump.
+function scrollerOf(el){for(let p=el.parentElement;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement){const o=getComputedStyle(p).overflowY;if((o==='auto'||o==='scroll')&&p.scrollHeight>p.clientHeight)return p}return null}
+function keepOnScreen(el){const top=el.getBoundingClientRect().top;return()=>{if(!el.isConnected)return;const d=el.getBoundingClientRect().top-top;if(Math.abs(d)<1)return;const s=scrollerOf(el);if(s)s.scrollTop+=d;else window.scrollBy(0,d)}}
+$('listPane').addEventListener('click',e=>{const b=e.target.closest('[data-page]');if(!b||!lastPage)return;const restore=keepOnScreen(b.closest('.pager')||b);page=Math.max(0,page+(b.dataset.page==='next'?1:-1));loadPage().then(restore)})
+$('closeDetail').onclick=closeDetail
+/** Wide panels only (>=980px): PR details beside the list, or details alone. Narrow panels always show details alone. */
+function applyDetailLayout(){const full=prefs.detailLayout==='full',b=$('detailLayoutBtn');$('layout').classList.toggle('detail-full',full);b.textContent=full?'並排顯示':'只看詳情';b.title=full?'寬度足夠時，清單與 PR 詳情左右並排':'寬度足夠時，隱藏清單、只顯示 PR 詳情（按「返回清單」回到清單）';b.setAttribute('aria-pressed',String(full))}
+$('detailLayoutBtn').onclick=()=>{prefs.detailLayout=prefs.detailLayout==='full'?'split':'full';applyDetailLayout();savePrefs();$('detailLayoutBtn').focus()}
+$('detailRefresh').onclick=refreshDetail
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&managementPage){closeManagement();return}
+  if(managementPage||!$('onboarding').hidden)return
+  const typing=/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName||'')
+  if(e.key==='/'&&!typing){e.preventDefault();$('search').focus();$('search').select()}
+  else if(e.key==='Escape'&&!typing&&!$('detail').hidden&&$('groupMenu').hidden)closeDetail()
+})
+// Management pages keep the PR DOM and query state mounted.
+const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn'}
+let managementPage='',returnFocus=null,returnScroll=0
+const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','botPanel','settingsPanel','helpPanel','linksPanel'].includes(el.id))
+for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
+function showManagement(id){
+  activeWorkspace?.close()
+  if(!managementPage){returnFocus=document.activeElement;returnScroll=window.scrollY}
+  managementPage=id;$('onboarding').hidden=true;$('management').hidden=false
+  for(const el of mainNodes){el.classList.add('page-hidden')}
+  for(const key of Object.keys(DRAWERS)){$(key).hidden=key!==id;$(key).open=key===id;$(DRAWERS[key]).setAttribute('aria-expanded',String(key===id))}
+  $('settingsBtn').setAttribute('aria-expanded',String(id!=='helpPanel'))
+  $('pageTitle').textContent={settingsPanel:'設定',botPanel:'審核 Bot',linksPanel:'Orca 專案關聯',helpPanel:'使用說明'}[id]
+  $('settingsNav').hidden=id==='helpPanel'
+  for(const b of $('settingsNav').querySelectorAll('button'))b.setAttribute('aria-current',String(b.dataset.settings===id))
+  $('pageTitle').focus();window.scrollTo(0,0)
+  if(id==='linksPanel')loadLinks()
+}
+function closeManagement(){
+  for(const id of Object.keys(DRAWERS)){$(id).open=false;$(DRAWERS[id]).setAttribute('aria-expanded','false')}
+  $('management').hidden=true;managementPage=''
+  for(const el of mainNodes)el.classList.remove('page-hidden')
+  if(returnFocus&&returnFocus!==document.body)returnFocus.focus();else $('helpBtn').focus();window.scrollTo(0,returnScroll)
+}
+$('pageBack').onclick=closeManagement
+for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showManagement(b.dataset.settings)
+for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
+for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
+document.addEventListener('keydown',e=>{
+  if(!$('onboarding').hidden){
+    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();$('dismissIntro').click();return}
+    if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button')].filter(b=>!b.hidden&&!b.disabled),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
+    return
+  }
+  if(e.key==='Escape'&&managementPage){e.preventDefault();e.stopImmediatePropagation();closeManagement()}
+},true)
+/**
+ * The context field: one query range (single choice) or TFS projects of that range (several). The two never combine
+ * into a contradiction: choosing a range clears the projects; choosing projects leaves the range only as their source.
+ */
+function projectOption(p){const o=new Option(projectLabel(p),'project:'+p.id);o.title=projectHover(p);o.dataset.code=pname(p.id,p.name);return o}
+function fillContext(){
+  const sel=$('context'),fav=new Set(prefs.favorites),frag=document.createDocumentFragment()
+  for(const [value,label] of Object.entries(RANGE_LABEL)){const o=new Option(label,'range:'+value);o.disabled=$('queryRange').querySelector('option[value="'+value+'"]')?.disabled||false;frag.append(o)}
+  const favs=projects.filter(p=>fav.has(p.id))
+  if(favs.length){const g=node('optgroup');g.label='★ 收藏';for(const p of favs)g.append(projectOption(p));frag.append(g)}
+  const g=node('optgroup');g.label='所有專案';for(const p of projects)if(!fav.has(p.id))g.append(projectOption(p))
+  for(const id of prefs.projects)if(!projects.some(p=>p.id===id)){const o=new Option('（讀取中…）','project:'+id);o.dataset.code='（讀取中…）';g.append(o)}
+  frag.append(g)
+  sel.replaceChildren(frag)
+  const chosen=new Set(prefs.projects.map(id=>'project:'+id))
+  for(const o of sel.options)o.selected=chosen.size?chosen.has(o.value):o.value==='range:'+prefs.range
+  sel.classList.toggle('set',prefs.range!=='all'||!!prefs.projects.length);syncPickers()
+}
+$('context').onchange=()=>{
+  const sel=[...$('context').selectedOptions].map(o=>o.value),range=sel.find(v=>v.startsWith('range:'))
+  let chosen=sel.filter(v=>v.startsWith('project:')).map(v=>v.slice(8))
+  if(!chosen.length&&range&&range.slice(6)!==prefs.range){prefs.range=range.slice(6);rangeChanged();return}
+  // Every project of the range chosen is the range itself.
+  if(projectsReady&&projects.length>1&&chosen.length===projects.length&&chosen.every(id=>projects.some(p=>p.id===id)))chosen=[]
+  setProjects(chosen)
+}
+$('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowerCase();for(const row of $('linksRows').children)row.hidden=!row.textContent.toLocaleLowerCase().includes(q)}
+
+// ---- Drag to reorder (v0.5.3) -------------------------------------------------------------------------------------
+// A drag starts only from a header's grip and only after the pointer moves a few pixels, so clicking a header (or the
+// grip) still just expands or collapses. While dragging, live list updates wait and are drawn at the drop. Only the
+// order of the items shown changes: the worker refills the places they held in the complete order (layoutStore.move).
+let drag=null
+const groupMovable=g=>prefs.groupMode!=='none'&&!g.combined&&(g.level==='project'||g.level==='repo'&&prefs.groupMode==='tree')
+/** The page's movable blocks of the same kind as `g` (a project, or a repository of the same project), each a header with the rows under it. */
+function listBlocks(g){
+  const container=prefs.viewMode==='table'?$('rows').querySelector('tbody'):$('rows')
+  const blocks=[];let cur=null
+  for(const el of container?.children||[]){
+    const lv=el.dataset.glevel
+    if(lv==='project'||lv==='combined'){cur=g.level==='project'&&lv==='project'?{id:el.dataset.gid,els:[el],label:el.dataset.gname}:null;if(cur)blocks.push(cur);continue}
+    if(lv==='repo'&&g.level==='repo'){cur=el.dataset.gpid===g.projectId?{id:el.dataset.gid,els:[el],label:el.dataset.gname}:null;if(cur)blocks.push(cur);continue}
+    if(cur)cur.els.push(el)
+  }
+  return blocks
+}
+/** Rows of a management list, one block per item. */
+const itemBlocks=list=>[...list.children].filter(li=>li.dataset.id).map(li=>({id:li.dataset.id,els:[li],label:li.dataset.label||''}))
+/**
+ * Pointer drag from `e.currentTarget` (a grip). `o`: {id, label, blocks(), box(), drop(ids)}. v0.5.4 live reorder: the
+ * block follows the pointer (lifted, with a shadow) and the other blocks slide out of its way as it passes them, so the
+ * list always shows the order it will get. On release the block settles into its place; Escape slides everything back.
+ * Positions are measured once at the start (transforms never change layout), so the target follows the pointer over
+ * the blocks' original middles and the result is the same with or without motion.
+ */
+const reducedMotion=()=>typeof matchMedia!=='function'||matchMedia('(prefers-reduced-motion: reduce)').matches
+const DRAG_MS=180
+function beginDrag(e,o){
+  if(e.button!==0||drag)return
+  e.preventDefault();e.stopPropagation()
+  const grip=e.currentTarget,x0=e.clientX,y0=e.clientY,st={pending:null,started:false,index:-1,from:-1,blocks:[]}
+  drag=st
+  try{grip.setPointerCapture(e.pointerId)}catch{}
+  let raf=0,y=y0,done=false,rects=[],scroller=null,scroll0=0,span=0,target=-1,box0=null
+  const scrollPos=()=>scroller?scroller.scrollTop:window.scrollY||0
+  const rectOf=b=>{const first=b.els[0].getBoundingClientRect(),last=b.els[b.els.length-1].getBoundingClientRect(),next=b.els[1]?.getBoundingClientRect();return {top:next?Math.min(first.top,next.top-first.height):first.top,bottom:Math.max(first.bottom,last.bottom)}}
+  const setShift=(b,px)=>{for(const el of b.els)el.style.transform=px?'translateY('+px+'px)':''}
+  const start=()=>{
+    st.blocks=o.blocks();st.from=st.blocks.findIndex(b=>b.id===o.id)
+    if(st.from<0||st.blocks.length<2){finish(false);return false}
+    st.started=true;document.body.classList.add('dragging')
+    scroller=scrollerOf(st.blocks[0].els[0]);scroll0=scrollPos();rects=st.blocks.map(rectOf);box0=o.box()
+    const f=st.from,r=rects[f],gap=f+1<rects.length?rects[f+1].top-r.bottom:f>0?r.top-rects[f-1].bottom:0
+    span=r.bottom-r.top+Math.max(0,gap);target=f
+    const motion=!reducedMotion()
+    st.blocks[f].els[0].classList.add('drag-lead')
+    st.blocks.forEach((b,i)=>{for(const el of b.els){el.classList.add(i===f?'drag-src':'drag-shift');if(i!==f&&motion)el.style.transition='transform '+DRAG_MS+'ms cubic-bezier(.2,.7,.3,1)'}})
+    box0.classList.add('drag-box')
+    return true
+  }
+  const place=()=>{
+    const ds=scrollPos()-scroll0,f=st.from
+    // The block under the pointer: compared with the others' original middles (in the current scroll position).
+    let t=0;rects.forEach((r,i)=>{if(i!==f&&(r.top+r.bottom)/2-ds<y)t++})
+    if(t!==target){target=t;st.blocks.forEach((b,i)=>{if(i===f)return;setShift(b,f<i&&i<=t?-span:t<=i&&i<f?span:0)})}
+    st.index=t>f?t+1:t
+    setShift(st.blocks[f],y-y0+ds)
+  }
+  const scroll=()=>{
+    raf=0;if(!st.started||done)return
+    const edge=40,h=window.innerHeight,d=y<edge?-Math.ceil((edge-y)/3):y>h-edge?Math.ceil((y-h+edge)/3):0
+    if(d){if(scroller)scroller.scrollTop+=d;else window.scrollBy(0,d);place();raf=setTimeout(scroll,16)}
+  }
+  const onMove=ev=>{
+    if(ev.pointerId!==e.pointerId)return
+    y=ev.clientY
+    if(!st.started){if(Math.hypot(ev.clientX-x0,y-y0)<4)return;if(!start())return}
+    ev.preventDefault();place();if(!raf)raf=setTimeout(scroll,16)
+  }
+  const clean=()=>{for(const b of st.blocks)for(const el of b.els){el.classList.remove('drag-src','drag-shift','drag-settle','drag-lead');el.style.transform='';el.style.transition=''};box0?.classList.remove('drag-box')}
+  const finish=commit=>{
+    if(done)return
+    done=true
+    grip.removeEventListener('pointermove',onMove);grip.removeEventListener('pointerup',onUp);grip.removeEventListener('pointercancel',onCancel);grip.removeEventListener('lostpointercapture',onCancel);document.removeEventListener('keydown',onKey,true)
+    try{grip.releasePointerCapture(e.pointerId)}catch{}
+    clearTimeout(raf);document.body.classList.remove('dragging')
+    if(drag===st)drag=null
+    const ids=commit&&st.started?dropOrder(st.blocks.map(b=>b.id),st.from,st.index):null
+    const motion=st.started&&!reducedMotion()
+    const after=()=>{clean();if(st.pending){const pg=st.pending;st.pending=null;renderPage(pg)}if(ids)o.drop(ids)}
+    if(!st.started){after();return}
+    const src=st.blocks[st.from]
+    if(!ids){
+      // Cancelled or dropped in place: everything slides back.
+      if(!motion){after();return}
+      drag=st;for(const b of st.blocks)for(const el of b.els){el.style.transition='transform '+DRAG_MS+'ms cubic-bezier(.2,.7,.3,1)';el.style.transform=''}
+      setTimeout(()=>{if(drag===st)drag=null;after()},DRAG_MS);return
+    }
+    // Settle: the others already stand where the new order puts them; move the DOM, then glide the dragged block in.
+    const before=src.els[0].getBoundingClientRect().top
+    for(const b of st.blocks)for(const el of b.els){el.style.transition='none';el.style.transform=''}
+    const tgt=st.blocks[st.index]
+    if(tgt)tgt.els[0].before(...src.els);else st.blocks[st.blocks.length-1].els.at(-1).after(...src.els)
+    if(!motion){after();return}
+    const delta=before-src.els[0].getBoundingClientRect().top
+    if(Math.abs(delta)<1){after();return}
+    drag=st;setShift(src,delta);src.els[0].getBoundingClientRect()
+    for(const el of src.els){el.classList.add('drag-settle');el.style.transition='transform '+DRAG_MS+'ms cubic-bezier(.2,.7,.3,1)';el.style.transform=''}
+    setTimeout(()=>{if(drag===st)drag=null;after()},DRAG_MS)
+  }
+  const onUp=ev=>{if(ev.pointerId===e.pointerId)finish(true)}
+  const onCancel=()=>finish(false)
+  const onKey=ev=>{if(ev.key==='Escape'){ev.preventDefault();ev.stopPropagation();finish(false)}}
+  grip.addEventListener('pointermove',onMove);grip.addEventListener('pointerup',onUp);grip.addEventListener('pointercancel',onCancel);grip.addEventListener('lostpointercapture',onCancel);document.addEventListener('keydown',onKey,true)
+}
+/** Saves a new order of the shown items; on failure the list is drawn again from the saved order. */
+async function saveOrder(kind,projectId,ids){
+  lmNote=''
+  try{applyLayout(await bridge.request('layout.move',{kind,projectId,visible:ids,pinned:prefs.favorites}))}
+  catch(e){toast('順序未儲存：'+(e.message||'未知錯誤'));if(lastPage)loadPage();renderLayoutManager(true)}
+}
+const groupKind=g=>g.level==='repo'?'repo':'project',groupId=g=>g.level==='repo'?g.repoId:g.projectId
+function startGroupDrag(e,el,g){beginDrag(e,{id:groupId(g),label:el.dataset.gname||g.label,blocks:()=>listBlocks(g),box:()=>$('rows'),drop:ids=>saveOrder(groupKind(g),g.projectId,ids)})}
+/** Alt+↑／↓ on a header: one place up or down among the shown headers of its kind. */
+function keyMoveGroup(el,g,step){
+  const ids=listBlocks(g).map(b=>b.id),from=ids.indexOf(groupId(g)),to=from+step
+  if(from<0||to<0||to>=ids.length)return
+  saveOrder(groupKind(g),g.projectId,moveItem(ids,from,to)).then(()=>loadPage()).then(()=>{const k='g:'+g.key,own=[...$('rows').querySelectorAll('[data-key]')].find(x=>x.dataset.key===k);(own?.classList.contains('group')?own:own?.querySelector('.group'))?.focus()})
+}
+
+// ---- Project and repository management (settings) ------------------------------------------------------------------
+// Every project and repository the account can read (TFS project/repository APIs, not the PR list), with aliases and
+// the complete order. A failed read keeps the last list and every stored alias and order.
+const inv={projects:null,repos:null,error:'',loading:false,seq:0}
+const lmOpen=new Set()
+let lmDirty=false,lmNote=''
+const lmVisible=()=>managementPage==='settingsPanel'&&$('layoutSection').open
+async function loadInventory(force=false){
+  const seq=++inv.seq;inv.loading=true;lmNote='';renderLayoutStatus()
+  try{
+    const r=await bridge.request('layout.inventory',{force},{timeoutMs:120000});if(seq!==inv.seq)return
+    if(r.projects)inv.projects=r.projects;if(r.repos)inv.repos=r.repos
+    inv.error=r.error||'';applyLayout(r.layout)
+  }catch(e){if(seq===inv.seq)inv.error=e.message||'讀取失敗'}
+  finally{if(seq===inv.seq){inv.loading=false;renderLayoutManager(true)}}
+}
+function renderLayoutStatus(){
+  const n=inv.projects?.length
+  $('layoutStatus').textContent=inv.loading?'正在讀取 TFS 專案與存放庫…':lmNote?lmNote:inv.error?(inv.projects?'無法更新清單（保留既有別名與排序）：':'無法讀取專案清單（既有別名與排序不受影響）：')+inv.error:n!=null?n+' 個專案 · '+(layout.projects.length||Object.keys(layout.repos).length?'自訂順序':'預設順序（收藏優先，再依名稱）'):''
+  $('layoutReset').disabled=!(layout.projects.length||Object.keys(layout.repos).length)
+}
+/** Projects and repositories the current list result holds (any page); null while unknown. */
+function presentSets(){
+  const pg=lastPage;if(!pg?.present||!summary||summary.state==='loading')return null
+  return {p:new Set(pg.present.projects),r:new Set(pg.present.repos)}
+}
+const lmProjects=()=>orderByLayout(inv.projects||[],layout.projects,{pinned:prefs.favorites})
+const lmRepos=pid=>orderByLayout((inv.repos||[]).filter(r=>r.projectId===pid),layout.repos[pid]||[])
+function moveButtons(ids,index,save,what){
+  const up=iconBtn('arrow-down','上移'+what,'small lm-up'),down=iconBtn('arrow-down','下移'+what,'small')
+  up.disabled=index<=0;down.disabled=index>=ids.length-1
+  up.onclick=()=>save(moveItem(ids,index,index-1),up);down.onclick=()=>save(moveItem(ids,index,index+1),down)
+  return [up,down]
+}
+function renderLayoutManager(force=false){
+  if(!$('layoutList'))return
+  renderLayoutStatus()
+  if(!lmVisible()){lmDirty=true;return}
+  // Typing an alias is never interrupted by a redraw; it is drawn when the field is left.
+  if(!force&&$('layoutList').contains(document.activeElement)&&document.activeElement.tagName==='INPUT'){lmDirty=true;return}
+  lmDirty=false
+  const list=$('layoutList'),focusKey=document.activeElement?.dataset?.focus,present=presentSets()
+  const ps=lmProjects(),ids=ps.map(p=>p.id)
+  const saveProjects=(next,b)=>saveOrder('project','',next).then(()=>{if(b)list.querySelector('[data-focus="'+b.dataset.focus+'"]')?.focus()})
+  const frag=document.createDocumentFragment()
+  ps.forEach((p,i)=>{
+    const li=node('li',undefined,'lm-item lm-proj');li.dataset.id=p.id;li.dataset.label=pname(p.id,p.name)
+    const row=node('div',undefined,'lm-row'),open=lmOpen.has(p.id)
+    const grip=node('span',undefined,'grip');grip.title='拖拉調整專案順序';grip.setAttribute('aria-hidden','true')
+    grip.onpointerdown=e=>beginDrag(e,{id:p.id,label:li.dataset.label,blocks:()=>itemBlocks(list),box:()=>list,drop:next=>saveOrder('project','',next)})
+    const exp=btn('','icon small lm-exp');exp.append(chevron());exp.setAttribute('aria-expanded',String(open));exp.setAttribute('aria-label',(open?'收合':'展開')+' '+li.dataset.label+' 的存放庫');exp.title=exp.getAttribute('aria-label');exp.dataset.focus='x:'+p.id
+    exp.onclick=()=>{if(lmOpen.has(p.id))lmOpen.delete(p.id);else lmOpen.add(p.id);renderLayoutManager(true);list.querySelector('[data-focus="x:'+p.id+'"]')?.focus()}
+    const name=node('span',undefined,'lm-name');name.title=ptitle(p.id,p.name)+(p.description&&p.description!==p.name?'\n'+p.description:'')
+    // Line 1: name (alias), original name, visibility; line 2: description, so a long description never squeezes the name.
+    const line=node('span',undefined,'lm-line');line.append(node('span',pname(p.id,p.name),'lm-title'))
+    if(aliasOf(p.id))line.append(node('span',p.name,'lm-orig'))
+    if(present&&!present.p.has(p.id))line.append(node('span','目前清單未顯示','lm-hidden'))
+    name.append(line)
+    if(p.description&&p.description!==p.name)name.append(node('span',p.description,'lm-desc'))
+    const alias=node('input',undefined,'lm-alias');alias.type='text';alias.value=aliasOf(p.id);alias.placeholder='別名';alias.maxLength=60;alias.spellcheck=false;alias.autocomplete='off'
+    alias.title='顯示名稱（只影響畫面）；留空顯示原始名稱 '+p.name;alias.setAttribute('aria-label',p.name+' 的別名（留空顯示原始名稱）');alias.dataset.focus='a:'+p.id
+    alias.onkeydown=e=>{if(e.isComposing)return;if(e.key==='Enter'){e.preventDefault();alias.blur()}else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();alias.value=aliasOf(p.id);alias.blur()}}
+    alias.onchange=async()=>{const v=alias.value;try{applyLayout(await bridge.request('layout.alias',{projectId:p.id,alias:v}))}catch(err){toast('別名未儲存：'+(err.message||'未知錯誤'));alias.value=aliasOf(p.id)}}
+    alias.onblur=()=>{if(lmDirty)setTimeout(()=>{if(!list.contains(document.activeElement)||document.activeElement.tagName!=='INPUT')renderLayoutManager()},0)}
+    const [up,down]=moveButtons(ids,i,saveProjects,'專案');up.dataset.focus='u:'+p.id;down.dataset.focus='d:'+p.id
+    row.append(grip,exp,icon('project','lm-ic'),name,alias,up,down);li.append(row)
+    if(open){
+      const ul=node('ul',undefined,'lm-repos'),rs=lmRepos(p.id),rids=rs.map(r=>r.id)
+      ul.setAttribute('aria-label',li.dataset.label+' 的存放庫')
+      const saveRepos=(next,b)=>saveOrder('repo',p.id,next).then(()=>{if(b)list.querySelector('[data-focus="'+b.dataset.focus+'"]')?.focus()})
+      if(!inv.repos)ul.append(node('li',inv.loading?'讀取中…':'存放庫清單讀取失敗，請重新整理。','lm-empty'))
+      else if(!rs.length)ul.append(node('li','沒有可存取的存放庫','lm-empty'))
+      rs.forEach((r,j)=>{
+        const rli=node('li',undefined,'lm-item lm-repo');rli.dataset.id=r.id;rli.dataset.label=r.name
+        const rrow=node('div',undefined,'lm-row'),rg=node('span',undefined,'grip');rg.title='拖拉調整存放庫順序';rg.setAttribute('aria-hidden','true')
+        rg.onpointerdown=e=>beginDrag(e,{id:r.id,label:r.name,blocks:()=>itemBlocks(ul),box:()=>ul,drop:next=>saveOrder('repo',p.id,next)})
+        const rn=node('span',undefined,'lm-name');rn.title=ptitle(p.id,p.name)+' / '+r.name;rn.append(node('span',r.name,'lm-title'))
+        if(present&&!present.r.has(p.id+'/'+r.id))rn.append(node('span','目前清單未顯示','lm-hidden'))
+        const [ru,rd]=moveButtons(rids,j,saveRepos,'存放庫');ru.dataset.focus='u:'+r.id;rd.dataset.focus='d:'+r.id
+        rrow.append(rg,icon('repo','lm-ic'),rn,ru,rd);rli.append(rrow);ul.append(rli)
+      })
+      li.append(ul)
+    }
+    frag.append(li)
+  })
+  if(!ps.length)frag.append(node('li',inv.loading?'讀取中…':inv.error?'目前無法取得專案清單。':'沒有可存取的專案。','lm-empty'))
+  list.replaceChildren(frag)
+  if(focusKey)list.querySelector('[data-focus="'+focusKey+'"]')?.focus()
+}
+$('layoutRefresh').onclick=()=>loadInventory(true)
+$('layoutReset').onclick=async()=>{
+  try{const r=await bridge.request('layout.reset');lmNote='已恢復預設排序（收藏優先，再依名稱）；別名保留。';applyLayout(r);renderLayoutStatus()}
+  catch(e){toast('未恢復預設排序：'+(e.message||'未知錯誤'))}
+}
+$('layoutSection').addEventListener('toggle',()=>{if(lmVisible()){if(!inv.projects&&!inv.loading)loadInventory();else renderLayoutManager(true)}})
+
+// ---- Settings and diagnostics ---------------------------------------------------------------
+$('cacheMode').onchange=()=>{prefs.cacheMode=$('cacheMode').value;explainCacheMode();savePrefs();setTimeout(loadDiagnostics,400)}
+$('clearCache').onclick=async()=>{try{await bridge.request('cache.clear')}catch{}loadDiagnostics()}
+$('resetPrefs').onclick=async()=>{
+  prefs=normalizePrefs(null);try{await orca.storage.set('prefs',prefs)}catch{}
+  collapsed.clear();$('search').value='';setScope('all');selectedCreators=[];fillPeople()
+  applyPrefsToControls();applyDetailLayout();fillProjects();$('rows').replaceChildren();schedule(true);loadDiagnostics()
+}
+// ---- v0.5.4 settings export / import ----------------------------------------------------------
+// The worker builds the export from storage and checks a pasted one completely before anything is written.
+const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'審核 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'快速入門已關閉'}
+let importPending=''
+$('exportSettings').onclick=async()=>{
+  const b=$('exportSettings');b.disabled=true;$('exportStatus').textContent='正在匯出…'
+  try{
+    const r=await bridge.request('settings.export')
+    $('exportText').value=r.text;$('exportBox').hidden=false
+    const size=(new Blob([r.text]).size/1024).toFixed(1)+' KB'
+    if(r.copied)$('exportStatus').textContent='已複製到剪貼簿（'+size+'）。到新安裝的外掛「匯入」貼上即可。'
+    else{$('exportBox').open=true;const f=$('exportText');f.focus();f.select();$('exportStatus').textContent='未自動複製（'+r.reason+'）。內容已選取，請按 Ctrl+C 複製（'+size+'）。'}
+  }catch(e){$('exportStatus').textContent='匯出失敗：'+(e.message||'未知錯誤')}
+  finally{b.disabled=false}
+}
+// v0.5.6: save the export as a .json file wherever the person picks in Orca's save dialog (the plugin never sees the path).
+$('exportFile').hidden=typeof orca.files?.saveAs!=='function'
+$('exportFile').onclick=async()=>{
+  const b=$('exportFile');b.disabled=true;$('exportStatus').textContent='正在匯出…'
+  try{
+    const r=await bridge.request('settings.export',{copy:false})
+    const d=new Date(),pad=n=>String(n).padStart(2,'0')
+    const name='tfs-pr-settings-'+d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate())+'.json'
+    const size=(new Blob([r.text]).size/1024).toFixed(1)+' KB'
+    const s=await orca.files.saveAs({suggestedName:name,mimeType:'application/json',data:r.text})
+    $('exportStatus').textContent=s?.status==='saved'?'已存成 JSON 檔（'+size+'）。到新安裝的外掛按「從檔案讀入…」選這個檔即可。':'已取消，未儲存檔案。'
+  }catch(e){$('exportStatus').textContent='另存失敗：'+(e.message||'未知錯誤')+'。可改用「匯出（複製 JSON）」。'}
+  finally{b.disabled=false}
+}
+// v0.5.6: read a saved export file into the import box; the same preview and checks as pasted text follow.
+$('importFile').onclick=()=>{const f=$('importFileInput');f.value='';f.click()}
+$('importFileInput').onchange=async()=>{
+  const file=$('importFileInput').files?.[0];if(!file)return
+  if(file.size>2*1024*1024){$('importStatus').textContent='檔案太大（超過 2 MB），不是匯出的設定檔。現有設定未變更。';return}
+  try{
+    const text=await file.text()
+    closeImportPlan();$('importText').value=text
+    $('importStatus').textContent='已讀入「'+file.name+'」，正在檢查…'
+    $('importPreview').click()
+  }catch(e){$('importStatus').textContent='無法讀取檔案：'+(e.message||'未知錯誤')+'（現有設定未變更）'}
+}
+function closeImportPlan(){importPending='';$('importPlan').hidden=true;$('importParts').replaceChildren()}
+$('importCancel').onclick=()=>{closeImportPlan();$('importStatus').textContent='已取消，未變更任何設定。'}
+$('importText').oninput=()=>{if(importPending)closeImportPlan()}
+$('importPreview').onclick=async()=>{
+  closeImportPlan();const text=$('importText').value,b=$('importPreview');b.disabled=true;$('importStatus').textContent='正在檢查…'
+  try{
+    const r=await bridge.request('settings.importPreview',{text})
+    if(!r.ok){$('importStatus').textContent='無法匯入：'+r.error+'（現有設定未變更）';return}
+    const p=r.parts,items=[]
+    const add=(key,detail,{checked=true,disabled=false}={})=>{if(!p[key])return;items.push({key,detail,checked:checked&&!disabled,disabled})}
+    if(p.connection)add('connection',p.connection.same?'與目前相同：'+p.connection.url:p.connection.url+'（目前：'+(r.current||'未設定')+'）',{disabled:p.connection.same})
+    add('prefs','檢視、排序、分頁、快取模式、分組、篩選條件、收合狀態'+(p.prefs?.favorites?'，收藏 '+p.prefs.favorites+' 個專案':'')+'；會取代目前偏好')
+    add('repoColors',p.repoColors?p.repoColors.repos+' 個存放庫的配色；會取代目前配色':'')
+    add('layout',p.layout?p.layout.collections+' 個 Collection，別名 '+p.layout.aliases+' 個、自訂排序 '+p.layout.ordered+' 組；同一 Collection 會被取代':'')
+    add('dispatchBot','選定的審核 Bot（這台電腦找不到該 Bot 時，仍使用預設 Bot）')
+    if(p.repositoryLinks){const l=p.repositoryLinks;add('repositoryLinks',l.error?'無法比對：'+l.error:l.usable?l.usable+' 筆對應這台電腦的 Orca 專案'+(l.skipped?'，'+l.skipped+' 筆找不到對應專案會略過':''):'共 '+l.total+' 筆，但這台電腦沒有對應的 Orca 專案（換電腦時關聯需重新設定）',{disabled:!!l.error||!l.usable})}
+    add('onboarding','不再顯示快速入門')
+    const ul=$('importParts')
+    for(const it of items){
+      const li=node('li'),label=node('label'),cb=node('input');cb.type='checkbox';cb.value=it.key;cb.checked=it.checked;cb.disabled=it.disabled
+      const text=node('span');text.append(node('strong',IMPORT_LABELS[it.key]),node('span',it.detail,'muted'))
+      label.append(cb,text);li.append(label);ul.append(li)
+    }
+    $('importMeta').textContent='來源：TFS PR 清單 '+(r.plugin||'未知版本')+(r.exportedAt?'，匯出於 '+fullTime(r.exportedAt):'')+'。勾選要匯入的項目；未勾選的維持不變。'
+    importPending=text;$('importPlan').hidden=false;$('importStatus').textContent='格式正確，請確認要匯入的項目。'
+    ul.querySelector('input:not(:disabled)')?.focus()
+  }catch(e){$('importStatus').textContent='無法檢查：'+(e.message||'未知錯誤')+'（現有設定未變更）'}
+  finally{b.disabled=false}
+}
+$('importApply').onclick=async()=>{
+  const parts=[...$('importParts').querySelectorAll('input:checked:not(:disabled)')].map(x=>x.value)
+  if(!importPending||!parts.length){$('importStatus').textContent='沒有勾選任何項目。';return}
+  const b=$('importApply');b.disabled=true;$('importStatus').textContent='正在匯入…'
+  try{
+    const r=await bridge.request('settings.import',{text:importPending,parts})
+    const failed={...r.failed}
+    // The panel owns these three keys: normalised here, then written once.
+    if(r.panel.prefs){try{clearTimeout(prefsTimer);prefs=normalizePrefs(r.panel.prefs);await orca.storage.set('prefs',prefs);collapsed=new Set(prefs.collapsed);applyPrefsToControls();applyDetailLayout();explainCacheMode();fillProjects()}catch(e){failed.prefs=e.message||'寫入失敗'}}
+    if(r.panel.repoColors){try{clearTimeout(repoColorsTimer);repoColorsTimer=0;repoColors=normalizeRepoColors(r.panel.repoColors);await orca.storage.set(REPO_COLORS_KEY,repoColors);repoColorRevision++}catch(e){failed.repoColors=e.message||'寫入失敗'}}
+    if(r.panel.onboarding){try{introDismissed=true;$('onboarding').hidden=true;await orca.storage.set(INTRO_KEY,true)}catch(e){failed.onboarding=e.message||'寫入失敗'}}
+    if(r.done.connection===true){$('collectionUrl').value=r.base||'';connectionConfigured=!!r.base;$('connectionNotice').hidden=connectionConfigured}
+    const ok=parts.filter(k=>!failed[k]).map(k=>{const v=r.done[k];return IMPORT_LABELS[k]+(k==='repositoryLinks'&&v&&typeof v==='object'?' '+v.imported+' 筆':'')})
+    const bad=Object.entries(failed).map(([k,m])=>IMPORT_LABELS[k]+'（'+m+'）')
+    $('importStatus').textContent=(ok.length?'已匯入：'+ok.join('、')+'。':'')+(bad.length?' 未完成：'+bad.join('、')+'；其他項目不受影響。':'')
+    if(!bad.length){$('importText').value=''}
+    closeImportPlan()
+    await loadLayout();loadBots();if(lmVisible())loadInventory()
+    $('rows').replaceChildren();schedule(true,r.done.connection===true)
+  }catch(e){$('importStatus').textContent='匯入失敗：'+(e.message||'未知錯誤')}
+  finally{b.disabled=false}
+}
+$('diagnostics').onclick=()=>loadDiagnostics()
+$('settingsPanel').addEventListener('toggle',()=>{if($('settingsPanel').open){loadDiagnostics();if(lmVisible()){if(!inv.projects&&!inv.loading)loadInventory();else if(lmDirty)renderLayoutManager(true)}}})
+const mib=b=>(b/1048576).toFixed(2)+' MiB'
+async function loadDiagnostics(){
+  try{
+    const d=await bridge.request('diagnostics.get');if(document.activeElement!==$('collectionUrl'))$('collectionUrl').value=d.base||'';explainCacheMode();const dl=$('diagList');dl.replaceChildren()
+    const add=(k,v)=>{dl.append(node('dt',k),node('dd',v))}
+    add('版本',d.version);add('TFS',d.base||'（未設定）');add('最後完整同步',d.lastSync?fullTime(d.lastSync):'尚無')
+    add('API 呼叫',d.api.calls+' 次 · 失敗 '+d.api.failures+' · 進行中 '+d.api.inFlight+(d.cache.quickIdCalls?' · PR 編號直查 '+d.cache.quickIdCalls+' 次（命中 '+d.cache.quickIdHits+'）':''))
+    add('API 耗時','平均 '+d.api.avgMs+' ms · p50 '+d.api.p50Ms+' ms · p95 '+d.api.p95Ms+' ms · 最長 '+d.api.maxMs+' ms')
+    const mode={low:'低資源',balanced:'平衡',performance:'效能'}[d.mode]
+    add('PR 快取',d.cache.entries+' / '+d.cache.maxEntries+' 筆 · 估算 '+mib(d.cache.bytes)+' / '+mib(d.cache.maxBytes)+'（'+mode+'）')
+    if(d.profile)add('讀取方式','每頁 '+d.profile.pageSize+' 筆 · 同時 '+d.profile.concurrency+' 個專案 · 讀取中'+(d.profile.retainRange?'暫存整個範圍（可共用）':'只保留符合的 PR'))
+    add('命中率','即時快取 '+(d.cache.swrHitRate??'—')+'%（'+d.cache.swrHits+'/'+(d.cache.swrHits+d.cache.swrMisses)+'）· 輔助資料 '+(d.cache.auxHitRate??'—')+'%')
+    add('開啟中的清單',d.lists.open+' 個 · 持有 '+d.lists.rowsHeld.toLocaleString()+' 筆'+(d.lists.uniqueRows!==undefined&&d.lists.uniqueRows!==d.lists.rowsHeld?'（不重複 '+d.lists.uniqueRows.toLocaleString()+'）':'')+' · 讀取中 '+d.lists.readsInFlight+(d.lists.readRows?'（暫存 '+d.lists.readRows.toLocaleString()+' 筆）':''))
+    add('Worker 記憶體','Heap '+d.memory.heapUsedMiB+' MiB · RSS '+d.memory.rssMiB+' MiB（整個 Worker 行程，不等於快取大小）')
+    add('Bot 中繼',d.relay.running?'執行中':d.relay.pendingCreate?'建立結果不明':'未執行')
+    if(d.relayCleanup)add('中繼清理',d.relayCleanup.error?'失敗：'+d.relayCleanup.error:fullTime(d.relayCleanup.at)+' · 移除結果 '+d.relayCleanup.results+'、回覆 '+d.relayCleanup.replies)
+    add('最近錯誤',d.errors.length?d.errors.map(e=>fullTime(e.at)+' '+e.where+'：'+e.message).join('\n'):'無')
+    $('diagnosticText').textContent=JSON.stringify(d,null,2)
+  }catch(e){$('diagnosticText').textContent=e.message}
+}
+
+// ---- Send to the review Bot through the plugin's relay terminal ----------------------------------
+let bots=[],botId='',dispatchInfo=new Map(),reviewInfo=new Map(),dispatchNotes=new Map(),sending=new Set(),dispatchTimer=0
+const relayText=r=>!r?'中繼狀態未知':r.running?'中繼執行中':r.idle?'中繼閒置已結束（送出時自動開啟）':r.pendingCreate?'中繼建立結果不明，請檢查後重設':r.terminal?.handle?'中繼沒有有效心跳，請重新檢查':'中繼未啟動（送出時自動開啟）'
+function showRelay(r){
+  introState.relay=r;renderIntro()
+  const abnormal=!!(r&&(r.pendingCreate||!r.running&&!r.idle&&r.terminal?.handle));$('relayIssue').hidden=!abnormal;$('relayIssueText').textContent=r?.pendingCreate?'中繼建立結果不明，尚無法安全確認是否已建立分頁。':'已記錄的中繼沒有有效心跳，可能已停止或無法連線。'
+  $('relayStatus').textContent=relayText(r);$('relayClose').hidden=!(r&&r.terminal&&r.terminal.handle);$('relayReset').hidden=!(r&&r.pendingCreate)
+  $('relayDot').className='relaydot'+(r&&r.running?' on':abnormal?' warn':'');$('botChip').title='審核 Bot：'+$('botSummary').textContent+' · '+relayText(r)
+  $('botRelaySummary').textContent=botReadFailed?'讀取異常':abnormal?'⚠ 中繼異常':r?.running?'中繼執行中':'中繼待機'
+  $('botChip').classList.toggle('attention',abnormal||botReadFailed||!botId||orcaLow)
+  if(r&&r.pendingCreate){$('botChip').classList.add('attention')}
+}
+/** Orca too old for the Bot review flow: say so once, keep TFS browsing usable, and mark the Bot chip. */
+async function checkOrca(){
+  let o=null;try{o=await bridge.request('bot.orca')}catch{return}
+  if(!o)return
+  orcaLow=o.ok===false
+  $('orcaIssue').hidden=!(orcaLow||o.tested===false)
+  $('orcaIssueText').textContent=orcaLow?o.message:o.tested===false?'目前 Orca '+o.version+' 尚未實測送 Bot 審核流程；若送審或審核 chat 狀態異常，請更新 Orca（建議 '+o.min+' 以上）。':''
+  if(orcaLow){$('botChip').classList.add('attention');if(!orcaWarned){orcaWarned=true;showOrcaAlert(o.message)}}
+}
+function showOrcaAlert(text){$('orcaAlertText').textContent=text;$('orcaAlert').hidden=false}
+$('orcaAlertClose').onclick=()=>{$('orcaAlert').hidden=true}
+async function loadBots(){
+  checkOrca()
+  try{
+    const r=await bridge.request('bot.list')||{};introState.botsLoaded=true;botReadFailed=!!r.error;$('botIssueHelp').textContent=r.error?'查看疑難排解':'查看 Bot 設定';bots=Array.isArray(r.bots)?r.bots:[];botId=r.selected||''
+    const usable=bots.filter(b=>!b.paused),frag=document.createDocumentFragment()
+    if(!usable.length)frag.append(new Option(r.error?'無法讀取 Bot':'沒有可用 Bot',''))
+    else if(!botId)frag.append(new Option('請選擇 Bot',''))
+    $('bot').disabled=!usable.length
+    const attention=!usable.length||!botId||!!r.error
+    showGuide(r.ok===true&&!usable.length)
+    for(const b of bots){const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id);o.disabled=!!b.paused;frag.append(o)}
+    $('bot').replaceChildren(frag);$('bot').value=botId
+    const bot=bots.find(b=>b.id===botId)
+    $('botSummary').textContent=r.error?'無法讀取 Bot':bot?bot.name:'設定 Bot'
+    if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
+    $('botChip').classList.toggle('attention',attention||orcaLow)
+    $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':'尚未選擇審核 Bot，請從上方選單選擇；不影響 TFS 查詢。'
+    paintSendButtons();showRelay(r.relay);if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
+    if(lastPage)renderPage(lastPage)
+  }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('relayStatus').textContent='無法讀取 Bot：'+e.message;$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
+}
+async function refreshRelay(){try{showRelay(await bridge.request('relay.status'))}catch{$('relayIssue').hidden=false;$('relayIssueText').textContent='無法讀取中繼狀態，請稍後重新檢查；不影響 TFS 查詢。'}}
+$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();renderIntro();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}}
+$('relayClose').onclick=async()=>{try{await bridge.request('relay.close')}catch(e){toast('關閉中繼失敗：'+e.message)}refreshRelay()}
+$('relayReset').onclick=async()=>{try{const r=await bridge.request('relay.reset');if(r&&r.error)toast(r.error.message)}catch(e){toast(e.message)}refreshRelay()}
+$('reloadBots').onclick=()=>{$('soulSlot').replaceChildren();loadBots()}
+/** `notesOnly`: only the pending note (sending, confirmation, error); the PR detail shows the delivery in its task line. */
+function dispatchBox(row,full,noChat=false,notesOnly=false){
+  const entry=dispatchInfo.get(row.key),note=dispatchNotes.get(row.key)
+  if(!note&&!(full&&entry))return null
+  const box=node('div',undefined,'dispatch'),line=(t,c)=>box.append(node('p',t,c))
+  if(note&&note.kind==='busy'){line('正在重新確認 PR 狀態並送出，最多約 2 分鐘…');return box}
+  if(note&&note.kind==='confirm'){
+    box.classList.add('ask');line('送出前請確認：');const ul=node('ul');for(const r of note.reasons)ul.append(node('li',r));box.append(ul)
+    const bar=node('div',undefined,'row'),yes=btn('仍要送出','small'),no=btn('取消','small');yes.onclick=()=>sendToBot(row,true);no.onclick=()=>{dispatchNotes.delete(row.key);repaint(row.key)};bar.append(yes,no);box.append(bar);return box
+  }
+  if(note&&note.kind==='error'){box.classList.add('bad');line('未送出：'+note.message)}
+  if(notesOnly)return note?box:null
+  if(!entry)return box
+  const chatBtn=()=>{if(noChat)return;const b=btn(chatLabel(entry),'small');b.onclick=()=>openChat(row,b);const bar=node('div',undefined,'row');bar.append(b);box.append(bar)}
+  const at=' · '+fullTime(entry.at),bot=botState(entry,row)
+  if(entry.state==='queued'||entry.state==='sending')line('送出中（'+entry.botName+'）'+at)
+  else if(entry.state==='accepted'){box.classList.add('ok');line('已送達「'+entry.botName+'」（Orca 已接受）'+at+'。這只代表 Bot 已收到，不代表審核已完成。');if(bot&&bot.newCommit)line('送出之後 PR 有新的 Commit，需要時可再送一次複審。','hint');const replies=entry.replies||[];if(replies.length){const last=replies[replies.length-1];line('Bot 回覆（'+bot.replies+'）：','hint');box.append(node('div',last.body||last.subject,'reply'))}else line('等待 Bot 回覆…','hint');const w=entry.watch;if(w&&w.alerts)line('中繼於 '+fullTime(w.lastAlertAt)+' 提醒 Home Chat 追問審核狀態（共 '+w.alerts+' 次）；不會自動重新派發。','hint');chatBtn()}
+  else if(entry.state==='unknown'){box.classList.add('bad');line('結果不明'+at+'：'+(entry.reason||'無法確認 Bot 是否收到')+' 請先到 Bot chat 確認，再決定是否重送。');chatBtn()}
+  else{if(!note)box.classList.add('bad');line('上次未送出'+at+'：'+(entry.reason||entry.code||entry.state)+'。可再按「送 Bot 審核」。')}
+  return box
+}
+function repaint(key){if(lastPage)renderPage(lastPage);if(det&&det.key===key)renderDetail()}
+function paintSendButtons(){
+  // Rows redraw only where their signature (which includes the Bot choice) changed.
+  if(lastPage)renderPage(lastPage)
+  if(det)renderDetail()
+}
+let dispatchKeys='',dispatchSeq=0
+/** An answer older than what the panel holds: an earlier request of the PR, or an earlier save of the same request. */
+const staleEntry=(next,cur)=>!!cur&&(next.requestId===cur.requestId?Date.parse(next.updatedAt)<Date.parse(cur.updatedAt):Date.parse(next.at)<Date.parse(cur.at))
+/**
+ * Dispatch records and the review history digest of the listed PRs, in one round of two batched calls (never one call
+ * per PR, never on hover). The signature includes each row's Source/Target SHA, so a PR that moved gets its version
+ * compared again; polling stays on the existing 20-second cycle and only while something is in flight.
+ */
+async function loadDispatch(keys,force=false){
+  if(selectedKey&&!keys.includes(selectedKey))keys=[...keys,selectedKey]
+  // Nothing listed: stop the pending poll and drop any answer still on its way.
+  if(!keys.length){clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;return}
+  const rowOf=k=>lastPage?.items.find(it=>it.type==='row'&&it.row.key===k)?.row||(selectedRow?.key===k?selectedRow:null)
+  const sig=JSON.stringify([keys,botId,keys.map(k=>{const r=rowOf(k);return r?[r.sourceCommit||'',r.targetCommit||'']:null})]);if(!force&&sig===dispatchKeys)return;dispatchKeys=sig
+  const seq=++dispatchSeq
+  let changed=false,reread=false;const moved=new Set()
+  try{const r=await bridge.request('dispatch.status',{keys})||{};if(seq!==dispatchSeq)return;for(const k of keys){if(r[k]&&!staleEntry(r[k],dispatchInfo.get(k))&&JSON.stringify(r[k])!==JSON.stringify(dispatchInfo.get(k))){if(r[k].refreshedFor&&r[k].refreshedFor!==dispatchInfo.get(k)?.refreshedFor)reread=true;dispatchInfo.set(k,r[k]);changed=true;moved.add(k)}}}catch{}
+  if(seq!==dispatchSeq)return
+  try{const r=await bridge.request('reviewHistory.digests',{keys,botId})||{};if(seq!==dispatchSeq)return;for(const k of keys){const next=r[k]||null;if(JSON.stringify(next)!==JSON.stringify(reviewInfo.get(k)||null)){if(next)reviewInfo.set(k,next);else reviewInfo.delete(k);changed=true;moved.add(k)}}}catch{}
+  if(seq!==dispatchSeq)return
+  if(reread)loadPage();else if(changed&&lastPage)renderPage(lastPage)
+  // A new Bot report of the open PR: its AI section redraws in place and its local history is read again (expanded
+  // entries, Markdown and scroll stay as they are).
+  if(det&&moved.has(det.key)){renderDetail();loadDetailHistory()}
+  // Only the latest query decides the next poll; an older one that finishes later changes nothing.
+  clearTimeout(dispatchTimer)
+  const waiting=[...dispatchInfo.values()].some(e=>keys.includes(e.prKey)&&(shouldPollBot(e)||reviewLagging(e,reviewInfo.get(e.prKey),rowOf(e.prKey))))
+  if(waiting)dispatchTimer=setTimeout(()=>loadDispatch(keys,true),20000)
+}
+async function sendToBot(row,confirm=false){
+  if(sending.has(row.key))return
+  if(!botId){dispatchNotes.set(row.key,{kind:'error',message:'請先在上方選擇審核 Bot。'});repaint(row.key);return}
+  const requestBot=botId
+  sending.add(row.key);dispatchNotes.set(row.key,{kind:'busy'});repaint(row.key)
+  let r
+  try{r=await bridge.request('dispatch.send',{key:row.key,botId:requestBot,confirm},{timeoutMs:240000})}
+  catch(e){r={state:'error',error:{message:'沒有收到結果（'+e.message+'）；可能仍在送出，請稍後重新整理或到 Bot chat 確認，不要立即重送。'}}}
+  sending.delete(row.key)
+  if(r&&r.entry)dispatchInfo.set(row.key,r.entry)
+  if(botId!==requestBot){repaint(row.key);refreshRelay();return}
+  if(r&&r.state==='confirm')dispatchNotes.set(row.key,{kind:'confirm',reasons:r.reasons||[]})
+  else if(r&&(r.state==='error'||r.state==='busy'&&r.error))dispatchNotes.set(row.key,{kind:'error',message:(r.error&&r.error.message)||'未知錯誤'})
+  else dispatchNotes.delete(row.key)
+  repaint(row.key);refreshRelay()
+  if(r&&r.state==='error'&&r.error&&r.error.code==='not_active')schedule(true)
+  if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')showOrcaAlert(r.error.message)
+  if(r&&r.state==='accepted')loadDispatch([row.key],true)
+}
+let soul=null
+async function showGuide(on){
+  $('botGuide').hidden=!on
+  if(!on||soul)return
+  try{soul=await bridge.request('bot.defaultSoul');$('soulText').value=soul.soul||'';$('botGuideName').textContent=soul.name||'PR 審核'}catch{}
+}
+$('copySoul').onclick=async()=>{
+  const b=$('copySoul'),label=b.textContent;b.disabled=true
+  let r={copied:false,reason:'剪貼簿寫入失敗'}
+  try{r=await bridge.request('clipboard.writeSoul')}catch{}
+  b.disabled=false
+  if(r.copied){$('soulSlot').replaceChildren();b.textContent='已複製 ✓';setTimeout(()=>{b.textContent=label},2500)}
+  else{const box=node('div',undefined,'manual'),field=node('textarea');field.readOnly=true;field.value=$('soulText').value;const p=node('p','未複製（'+r.reason+'）。'+manualCopy(field,field.value),'hint');box.append(field,p);$('soulSlot').replaceChildren(box);field.focus();field.select()}
+}
+
+// Searchable controls adapt the existing select values and change handlers; queries stay unchanged.
+function syncPickers(){for(const [id,picker]of pickers){if(!picker.select.isConnected){picker.dispose();pickers.delete(id)}else picker.sync()}}
+/**
+ * One picker for every select. `multiple`: checkboxes, search, select all, clear, a count and a done button; ticking keeps
+ * the list open and only updates the select; closing (outside click, Escape, Tab out, done) fires one `change` if the
+ * chosen set differs from the one at opening. `exclusive(value)` marks radio-like options (a query range, all
+ * statuses) that replace every other choice; `fallback()` is chosen when nothing else is.
+ */
+function searchableSelect(target,config={}){
+  const select=typeof target==='string'?$(target):target,id=select.id||('picker-'+(++pickerSerial))
+  if(pickers.has(id))return pickers.get(id)
+  select.id=id
+  const multi=!!config.multiple;if(multi)select.multiple=true
+  const label=config.label||$(select.getAttribute('aria-labelledby'))?.textContent||select.getAttribute('aria-label')||select.closest('label')?.querySelector('span')?.textContent||select.title||'選項'
+  const wrap=node('div',undefined,'combo selectcombo'+(multi?' multicombo':'')),input=node('input',undefined,'control-input'),toggle=btn('','combobtn','展開'+label+'清單'),clear=btn('','combobtn clearbtn','清除'+label),list=node('div',undefined,'picker-options')
+  const body=multi?node('div',undefined,'picker-body'):list
+  const primary=!!select.closest('.primaryfilters'),defaultValue=config.defaultValue??(id==='context'?'range:all':id==='status'?'active':'')
+  const clearable=config.clearable??primary,searchable=config.searchable!==false
+  toggle.append(chevron());clear.append(icon('close'));clear.hidden=true
+  clear.type='button';clear.tabIndex=-1;clear.classList.remove('btn');clear.setAttribute('aria-label',config.clearLabel||'清除'+label);if(config.clearLabel)clear.title=config.clearLabel
+  if(config.wrapId)wrap.id=config.wrapId;if(config.toggleId)toggle.id=config.toggleId;if(config.clearId)clear.id=config.clearId
+  input.readOnly=!searchable;wrap.classList.toggle('selectonly',!searchable)
+  select.hidden=true;select.before(wrap);wrap.append(input,clear,toggle,list)
+  input.id=config.inputId||id+'Search';input.autocomplete='off';input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete',searchable?'list':'none');input.setAttribute('aria-expanded','false');input.setAttribute('aria-label',label);if(select.hasAttribute('aria-labelledby'))input.setAttribute('aria-labelledby',select.getAttribute('aria-labelledby'))
+  list.id=config.listId||id+'Options';list.hidden=true
+  if(multi){body.id=id+'Listbox';list.classList.add('multi');list.setAttribute('role','group');list.setAttribute('aria-label',label+'（可複選）');body.setAttribute('aria-multiselectable','true')}
+  body.setAttribute('role','listbox');body.setAttribute('aria-label',label+'選項');input.setAttribute('aria-controls',body.id);toggle.setAttribute('aria-controls',list.id);toggle.setAttribute('aria-expanded','false')
+  toggle.type='button';toggle.tabIndex=-1;toggle.setAttribute('aria-label','展開'+label+'清單');toggle.classList.remove('btn')
+  let typed=false,composing=false,index=0,choices=[],snapshot=null,quiet=false,countEl=null
+  const exclusive=o=>!!config.exclusive?.(o.value)
+  const values=()=>[...select.selectedOptions].map(o=>o.value)
+  const fallback=()=>{const v=config.fallback?.();const o=v==null?null:[...select.options].find(x=>x.value===v);if(o)o.selected=true}
+  const summaryOf=()=>{
+    if(config.summary)return config.summary()
+    const sel=[...select.selectedOptions],own=sel.filter(o=>!exclusive(o))
+    if(!own.length){const t=sel[0]?.textContent||config.emptyText||'全部';return {text:t,title:label+'：'+t}}
+    const s=choiceSummary(own.map(o=>config.labelOf?config.labelOf(o):o.textContent),'')
+    const titles=own.map(o=>config.titleOf?config.titleOf(o):(o.title&&o.title!==o.textContent?o.textContent+'（'+o.title+'）':o.textContent))
+    return {text:s.text,title:label+(titles.length===1?'：'+titles[0]:'：已選 '+titles.length+' 項\n'+titles.join('\n'))}
+  }
+  const selectedText=()=>multi?summaryOf().text:select.selectedOptions[0]?.textContent||''
+  const isDefault=()=>multi?(config.isDefault?config.isDefault(values()):!values().some(v=>!config.exclusive?.(v))):select.value===defaultValue
+  const sync=()=>{input.disabled=select.disabled;toggle.disabled=select.disabled;clear.disabled=select.disabled;clear.hidden=!clearable||isDefault();wrap.classList.toggle('has-clear',!clear.hidden);wrap.classList.toggle('is-disabled',select.disabled);input.classList.toggle('set',select.classList.contains('set'));input.title=multi?summaryOf().title:select.title||select.selectedOptions[0]?.title||selectedText();if(select.disabled)close();if(list.hidden){input.value=selectedText();input.setAttribute('aria-expanded','false')}else render()}
+  const close=()=>{
+    list.hidden=true;typed=false;wrap.classList.remove('is-open');toggle.setAttribute('aria-expanded','false');input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');input.value=selectedText()
+    // One change per opening, and only for a different set: no query for an unchanged choice.
+    if(multi&&snapshot){const before=snapshot;snapshot=null;if(!sameSet(before,values()))select.dispatchEvent(new Event('change',{bubbles:true}));input.value=selectedText();input.title=summaryOf().title}
+  }
+  const refocus=()=>{quiet=true;input.focus();quiet=false}
+  const choose=option=>{if(!option||option.disabled)return;const changed=select.value!==option.value;select.value=option.value;close();if(changed)select.dispatchEvent(new Event('change',{bubbles:true}));sync();input.focus();close()}
+  /** Multiple choice: tick or untick; a radio-like option replaces the others, and nothing ticked falls back. */
+  const tick=option=>{
+    if(!option||option.disabled)return
+    if(exclusive(option))for(const o of select.options)o.selected=o===option
+    else{option.selected=!option.selected;for(const o of select.options)if(exclusive(o))o.selected=false;if(!select.selectedOptions.length)fallback()}
+    render()
+  }
+  const matching=()=>{const q=searchable&&typed?input.value.trim().toLocaleLowerCase():'',terms=q.split(/\s+/).filter(Boolean);return [...select.options].filter(o=>{const text=(o.textContent+' '+(o.parentElement.label||'')+' '+o.title).toLocaleLowerCase();return terms.every(term=>text.includes(term))})}
+  const selectAll=()=>{const m=matching().filter(o=>!o.disabled&&!exclusive(o));if(!m.length)return;for(const o of select.options)if(exclusive(o))o.selected=false;for(const o of m)o.selected=true;render()}
+  const clearAll=()=>{for(const o of select.options)o.selected=false;fallback();render()}
+  if(multi){
+    const bar=node('div',undefined,'picker-toolbar'),acts=node('span',undefined,'picker-acts'),foot=node('div',undefined,'picker-footer')
+    countEl=node('span','','picker-count');countEl.setAttribute('aria-live','polite')
+    const all=btn('全選','small picker-act',config.allTitle||'勾選目前清單（含搜尋結果）中的所有項目'),none=btn('清除','small picker-act',config.clearTitle||'取消所有勾選（不限'+label+'）')
+    all.onclick=selectAll;none.onclick=clearAll;acts.append(all,none)
+    for(const a of config.actions||[]){const b=btn(a.label,'small picker-act',a.title);b.onclick=()=>{a.run(select);render()};acts.append(b)}
+    const done=btn('完成','small primary picker-done','套用勾選並關閉選單');done.onclick=()=>{close();refocus()}
+    bar.append(countEl,acts);foot.append(node('span',config.footHint||'可複選；關閉選單後才查詢','picker-foothint'),done);list.append(bar,body,foot)
+    for(const b of list.querySelectorAll('button'))b.onmousedown=e=>e.preventDefault()
+    list.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();e.stopPropagation();close();refocus()}})
+    wrap.addEventListener('focusout',e=>{if(!list.hidden&&!wrap.contains(e.relatedTarget))close()})
+  }
+  function render(){
+    const matches=matching()
+    choices=matches.slice(0,80);if(index<0||index>=choices.length)index=Math.max(0,choices.findIndex(o=>multi?o.selected:o.value===select.value));if(choices[index]?.disabled)index=choices.findIndex(o=>!o.disabled);body.replaceChildren()
+    let group=null,container=body
+    choices.forEach((o,i)=>{
+      const parent=o.parentElement.tagName==='OPTGROUP'?o.parentElement:null
+      if(parent!==group){
+        group=parent;container=body
+        if(parent){
+          container=node('div',undefined,'picker-section');container.setAttribute('role','group')
+          const heading=node('div',undefined,'picker-group'),headingId=id+'-heading-'+i
+          heading.id=headingId;heading.title=parent.title||parent.label;heading.setAttribute('role','presentation');container.setAttribute('aria-labelledby',headingId)
+          if(parent.dataset.projectId){
+            container.dataset.projectId=parent.dataset.projectId;heading.classList.add('picker-project')
+            const text=node('span',undefined,'picker-heading');text.append(node('span',parent.dataset.projectCode,'picker-code'))
+            if(parent.dataset.projectDescription)text.append(node('span',parent.dataset.projectDescription,'picker-description'))
+            heading.append(icon('project'),text)
+          }else heading.textContent=parent.label
+          container.append(heading);body.append(container)
+        }
+      }
+      const on=multi?o.selected:o.value===select.value
+      const b=btn();b.className='picker-option';b.disabled=o.disabled;b.tabIndex=-1;b.title=o.title||o.textContent;b.id=id+'-option-'+i;b.setAttribute('role','option');b.setAttribute('aria-selected',String(on));b.classList.toggle('highlighted',i===index)
+      if(multi){const box=node('span',undefined,'picker-check'+(exclusive(o)?' radio':''));box.setAttribute('aria-hidden','true');b.append(box);b.classList.toggle('checked',on)}else b.classList.toggle('current',on)
+      if(id==='repo'&&o.dataset.repoId){b.classList.add('picker-repo');b.append(icon('repo'));b.dataset.projectId=o.dataset.projectId||'';b.dataset.repoId=o.dataset.repoId||'';b.setAttribute('aria-label',(o.dataset.projectCode?o.dataset.projectCode+' / ':'')+o.textContent)}
+      if(id==='context'&&o.value.startsWith('project:')){b.classList.add('picker-project-option');b.append(icon('project'))}
+      b.append(node('span',o.textContent,'picker-text'));b.onclick=()=>multi?tick(o):choose(o);container.append(b)
+    })
+    if(!choices.length)body.append(node('p',id==='creator'&&peopleState==='loading'?'名單讀取中…':'沒有符合的選項','hint'))
+    if(matches.length>80)body.append(node('p','符合 '+matches.length+' 個選項，請輸入更多文字縮小範圍'+(multi?'；「全選」會勾選全部 '+matches.filter(o=>!exclusive(o)).length+' 個。':'。'),'hint'))
+    if(index>=0&&choices[index])input.setAttribute('aria-activedescendant',id+'-option-'+index);else input.removeAttribute('aria-activedescendant')
+    if(countEl){const n=[...select.selectedOptions].filter(o=>!exclusive(o)).length;countEl.textContent=n?'已選 '+n+' 項':config.noneText||'未限制'}
+  }
+  const open=()=>{if(select.disabled)return;for(const [other,picker]of pickers)if(other!==id)picker.close();config.onOpen?.();if(multi&&!snapshot)snapshot=values();list.hidden=false;wrap.classList.add('is-open');input.setAttribute('aria-expanded','true');toggle.setAttribute('aria-expanded','true');render()}
+  input.onfocus=()=>{if(quiet)return;typed=false;index=-1;open();input.select()}
+  input.onclick=()=>{if(list.hidden){typed=false;index=-1;open();input.select()}}
+  input.oninput=()=>{typed=true;index=0;if(!composing)open()}
+  input.addEventListener('compositionstart',()=>{composing=true});input.addEventListener('compositionend',()=>{composing=false;typed=true;index=0;open()})
+  input.onkeydown=e=>{
+    if(e.isComposing||composing)return
+    if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(list.hidden){open();return}for(let step=0;step<choices.length;step++){index=(index+(e.key==='ArrowDown'?1:-1)+choices.length)%choices.length;if(!choices[index].disabled)break}render();$(id+'-option-'+index)?.scrollIntoView({block:'nearest'})}
+    else if(e.key==='Enter'){e.preventDefault();if(list.hidden)open();else if(multi)tick(choices[index]);else choose(choices[index])}
+    else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}
+    // Multiple choice: Tab moves into the list's buttons (select all, clear, done); leaving the picker closes it.
+    else if(e.key==='Tab'&&!(multi&&!list.hidden&&!e.shiftKey))close()
+  }
+  input.onblur=e=>{if(!wrap.contains(e.relatedTarget))close()}
+  list.onmousedown=e=>e.preventDefault();toggle.onmousedown=e=>e.preventDefault();toggle.onclick=()=>{if(list.hidden){input.focus();typed=false;open()}else close()}
+  clear.onmousedown=e=>e.preventDefault()
+  clear.onclick=()=>{
+    if(select.disabled)return
+    if(!multi){select.value=defaultValue;close();select.dispatchEvent(new Event('change',{bubbles:true}));sync();input.focus();close();return}
+    // The × applies at once: the default set (status: 作用中) or nothing chosen.
+    snapshot=null;close();const before=values()
+    if(config.reset)config.reset(select);else{for(const o of select.options)o.selected=false;fallback()}
+    if(!sameSet(before,values()))select.dispatchEvent(new Event('change',{bubbles:true}))
+    sync();refocus()
+  }
+  const observer=new MutationObserver(sync),controller={sync,open,close,wrap,select,dispose:()=>observer.disconnect()};pickers.set(id,controller)
+  observer.observe(select,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled']});sync();return controller
+}
+const projectNameOf=o=>o.dataset.code||o.textContent
+searchableSelect('context',{multiple:true,exclusive:v=>v.startsWith('range:'),fallback:()=>'range:'+prefs.range,noneText:'使用查詢範圍',
+  clearTitle:'取消所有專案（回到目前查詢範圍）',allTitle:'勾選目前清單（含搜尋結果）中的所有專案',isDefault:v=>v.length===1&&v[0]==='range:all',
+  reset:sel=>{for(const o of sel.options)o.selected=o.value==='range:all'},
+  summary:()=>{const sel=[...$('context').selectedOptions],pj=sel.filter(o=>o.value.startsWith('project:'))
+    if(!pj.length){const t=sel[0]?.textContent||RANGE_LABEL[prefs.range];return {text:t,title:'查詢範圍：'+t}}
+    const s=choiceSummary(pj.map(projectNameOf),'')
+    return {text:s.text,title:(prefs.range!=='all'?RANGE_LABEL[prefs.range]+' · ':'')+'TFS 專案'+(pj.length>1?' '+pj.length+' 個':'')+'：\n'+pj.map(o=>o.title||o.textContent).join('\n')}}})
+searchableSelect('repo',{multiple:true,emptyText:'全部存放庫',onOpen:()=>{if(!reposLoaded)loadRepos()},
+  labelOf:o=>prefs.projects.length===1||!o.dataset.projectCode?o.textContent:o.dataset.projectCode+' / '+o.textContent,titleOf:o=>o.title||o.textContent})
+searchableSelect('status',{multiple:true,exclusive:v=>v==='all',fallback:()=>'all',noneText:'不限狀態（全部狀態）',clearLabel:'恢復預設 PR 狀態（作用中）',
+  clearTitle:'清除狀態條件：不限狀態（等同全部狀態）',allTitle:'勾選全部狀態（等同不限狀態）',isDefault:v=>v.length===1&&v[0]==='active',
+  reset:sel=>{for(const o of sel.options)o.selected=o.value==='active'},
+  actions:[{label:'恢復預設',title:'恢復預設條件：只看作用中',run:sel=>{for(const o of sel.options)o.selected=o.value==='active'}}]})
+searchableSelect('creator',{multiple:true,emptyText:'全部建立者',inputId:'person',wrapId:'combo',toggleId:'personToggle',clearId:'personClear',listId:'people',onOpen:()=>{if(peopleState==='none')loadPeople()}})
+for(const [id,label]of [['sort','排序'],['pageSize','每頁筆數'],['bot','審核 Bot'],['cacheMode','快取模式']])searchableSelect(id,{label,searchable:false,clearable:false})
+$('groupBtn').append(chevron())
+document.addEventListener('pointerdown',e=>{for(const picker of pickers.values())if(!picker.wrap.contains(e.target))picker.close()})
+
+// ---- Start ------------------------------------------------------------------------------------
+// view.changed also arrives while loading (a PR number found by id ahead of the full read).
+bridge.on('view.changed',s=>{if(s.requestId!==String(clock.version))return;summary={...summary,...s};applySummary(s);loadPage()})
+bridge.on('view.progress',p=>{if(p.requestId===String(clock.version))showProgress(p)})
+bridge.on('layout.changed',dto=>applyLayout(dto))
+bridge.on('collection.changed',()=>{inv.projects=null;inv.repos=null;inv.error='';lmOpen.clear();loadLayout();projects=[];repos=[];reposLoaded=false;projectsLoaded=false;projectsReady=false;people=[];peopleState='none';dispatchInfo.clear();reviewInfo.clear();dispatchNotes.clear();clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;selectedKey='';selectedRow=null;det=null;$('detail').hidden=true;$('layout').classList.remove('hasDetail');$('rows').replaceChildren();fillProjects();schedule(true,true)})
+// Free this panel's list in the worker when the panel closes; the request may not finish, which is fine.
+addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;orca.storage.set(REPO_COLORS_KEY,repoColors).catch(()=>{})}activeWorkspace?.close();clearTimeout(dispatchTimer);bridge.request('view.release').catch(()=>{})})
+async function start(){
+  try{prefs=normalizePrefs(await orca.storage.get('prefs'))}catch{prefs=normalizePrefs(null)}
+  applyDetailLayout()
+  await loadRepoColors()
+  await loadLayout()
+  applyPrefsToControls();explainCacheMode()
+  try{const dismissed=await orca.storage.get(INTRO_KEY);$('onboarding').hidden=introDismissed||dismissed===true}catch{$('onboarding').hidden=false}
+  try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured!==false;$('collectionUrl').value=connection.base||'';if(!connectionConfigured)showConnectionNeeded()}catch{}
+  try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;renderIntro();prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
+  $('queryRange').value=prefs.range
+  renderIntro();if(!$('onboarding').hidden)$('introTitle').focus()
+  loadBots()
+  schedule(true)
+  if(connectionConfigured&&(prefs.projects.length||prefs.repos.length))loadRepos()
+}
+start()
