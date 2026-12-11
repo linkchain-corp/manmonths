@@ -1,4 +1,5 @@
-import { reviewHistoryStore } from './review-history'
+import { legacyStoreSource } from './review-history'
+import { sqliteStoreSource } from './review-store'
 
 /**
  * TFSPR-STATUS reply protocol. The first line is `[TFSPR-STATUS] <JSON>`, the rest is text for the person.
@@ -107,6 +108,11 @@ export function parseStatusReply(body: string): { status: any; text: string; err
  * plugin metadata in TFS comments (no more [TFSPR-REVIEW]). A v4 relay keeps running on relay-v4 for its own pending
  * answers; nothing writes to its queue any more.
  *
+ * v0.6.1: the same protocol; config.json also names the history engine. historyEngine 'sqlite' (historyFile, historyCodec):
+ * the relay writes the data center's reviews.sqlite through the same store code as the worker (WAL, one transaction per
+ * event, lock spin/backoff, durable outbox); without it, the v0.6.0 JSON history. It runs on Orca's own executable as Node
+ * (ELECTRON_RUN_AS_NODE=1) and refuses to start when its runtime has no node:sqlite.
+ *
  * Directory protocol (dir = %LOCALAPPDATA%\Orca-TFSPR\relay-v5; config.json historyDir = the data center's review history):
  *   queue/<uuid>.json      request written atomically by the worker
  *   claimed/<uuid>.json    claimed by atomic rename; a claimed request is never sent twice
@@ -117,12 +123,22 @@ export function parseStatusReply(body: string): { status: any; text: string; err
  *   reports/<uuid>.json    structured final results (schemaVersion 2) of that request, keyed by reply ID
  *   heartbeat.json         pid, terminal handle, state; refreshed every second
  */
-export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHistoryStore, parseStatus?: typeof parseStatusReply): void {
+export function relayMain(dir: any, opts: any, historyFactories?: { json?: (root: string) => any; sqlite?: (root: string, options: any) => any }, parseStatus?: typeof parseStatusReply): void {
   const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), os = require('node:os'), crypto = require('node:crypto')
   // v0.6.0: the worker names the review history directory (the data center's pr-logs) in config.json. Read once at
   // start: a relay keeps one location for its whole life (the plugin closes it before the data center changes).
-  const historyRoot = (() => { try { const c = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')); if (c && typeof c.historyDir === 'string' && path.isAbsolute(c.historyDir)) return c.historyDir } catch {} return path.join(path.dirname(dir), 'review-history') })()
-  const history = historyFactory ? historyFactory(historyRoot) : null
+  const startConfig = (() => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) || {} } catch { return {} } })()
+  const historyRoot = typeof startConfig.historyDir === 'string' && path.isAbsolute(startConfig.historyDir) ? startConfig.historyDir : path.join(path.dirname(dir), 'review-history')
+  // v0.6.1: the engine too. A SQLite history that cannot be opened (no node:sqlite, newer or damaged file) stops the relay.
+  const historyEngine = startConfig.historyEngine === 'sqlite' ? 'sqlite' : 'json'
+  const historyFile = historyEngine === 'sqlite' && typeof startConfig.historyFile === 'string' && path.isAbsolute(startConfig.historyFile) ? startConfig.historyFile : ''
+  let history: any = null, historyError = ''
+  try {
+    if (historyEngine === 'sqlite') {
+      if (!historyFile || !historyFactories?.sqlite) throw Object.assign(new Error('no history file'), { code: 'history_config' })
+      history = historyFactories.sqlite(historyRoot, { file: historyFile, writer: 'relay', mode: 'blocking', codec: startConfig.historyCodec === 'none' ? 'none' : 'gzip' })
+    } else if (historyFactories?.json) history = historyFactories.json(historyRoot)
+  } catch (e: any) { historyError = /^ERR_UNKNOWN_BUILTIN_MODULE$|^MODULE_NOT_FOUND$/.test(String(e?.code)) ? 'sqlite_unavailable' : String(e?.code || 'open_failed').slice(0, 40) }
   const preserve = (id: string) => {
     if (!history) return
     const req = readJson(p('done', id + '.json')) || readJson(p('claimed', id + '.json')) || readJson(p('queue', id + '.json')) || readJson(p('tracking', id + '.json'))
@@ -155,7 +171,7 @@ export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHis
   const aliases = new Map<string, string>()
   let lastActivity = Date.now(), stopping = false
   const watching = () => { let n = 0; for (const id of awaiting.values()) { const t = readJson(p('tracking', id + '.json')); if (t && !t.timedOutAt) n++ } return n }
-  const beat = (state: string, extra?: any) => { try { writeJson(p('heartbeat.json'), { version: VERSION, pid: process.pid, handle, state, startedAt, at: new Date().toISOString(), pendingReviews: awaiting.size, historyDir: history ? historyRoot : null, ...(extra || {}) }) } catch {} }
+  const beat = (state: string, extra?: any) => { try { writeJson(p('heartbeat.json'), { version: VERSION, pid: process.pid, handle, state, startedAt, at: new Date().toISOString(), pendingReviews: awaiting.size, historyDir: history ? historyRoot : null, historyEngine: history ? historyEngine : null, historyFile: history && historyFile ? historyFile : null, runtime: { node: process.versions.node, electron: process.versions.electron || null }, ...(extra || {}) }) } catch {} }
 
   // Single instance: a lock file holding the owner's pid. The pid alone cannot prove the owner is alive:
   // on Windows process.kill(pid, 0) answers EPERM for some pids that no longer exist, and pids are reused.
@@ -181,6 +197,7 @@ export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHis
 
   if (!/^term_[0-9a-zA-Z-]+$/.test(handle)) { beat('error', { error: 'no_terminal_identity' }); log('ORCA_TERMINAL_HANDLE 不存在：中繼必須在 Orca terminal 內執行，不會改用其他身分。'); process.exitCode = 2; return }
   if (!cli) { beat('error', { error: 'no_cli' }); log('找不到 Orca CLI。'); process.exitCode = 2; return }
+  if (historyError) { beat('error', { error: 'history_' + historyError }); log('審核歷程無法開啟（' + historyError + '）' + (historyError === 'sqlite_unavailable' ? '：這個執行環境沒有內建 SQLite（node:sqlite）。' : '。') + '中繼未啟動。'); process.exitCode = 2; return }
   if (!takeLock()) { log('另一個中繼已在執行，本程序結束。'); process.exitCode = 3; return }
 
   history?.migrateRelay(dir)
@@ -446,15 +463,20 @@ export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHis
     }
   }
 
-  const stop = (state: string) => { if (stopping) return; stopping = true; beat(state); release() }
+  const stop = (state: string) => { if (stopping) return; stopping = true; beat(state); release(); try { history?.close?.() } catch {} }
   process.on('exit', () => stop('stopped'))
   process.on('SIGINT', () => { stop('stopped'); process.exit(0) })
   process.on('SIGTERM', () => { stop('stopped'); process.exit(0) })
 
+  // The relay ends with its terminal. Node is a console program and is ended with the console; Orca.exe run as Node
+  // (v0.6.1) is a GUI program the console does not end, so the relay also watches the shell that started it.
+  const shell = Number(process.ppid) || 0
+  const shellGone = () => { if (shell <= 4) return false; try { process.kill(shell, 0); return false } catch (e: any) { return !(e && e.code === 'EPERM') } }
   log('TFSPR Bot 中繼 v' + VERSION + ' 已啟動（' + handle.slice(0, 13) + '…）。關閉此 terminal 即停止中繼；外掛需要時會再開啟。')
   let lastMail = 0, lastWatch = 0
   const tick = async () => {
     if (stopping) return
+    if (!once && shellGone()) { stop('stopped'); process.exit(0) }
     history?.retry()
     beat('running', { watching: watching() })
     try { await processQueue() } catch (e: any) { log('處理佇列失敗：' + (e && e.message)) }
@@ -471,5 +493,5 @@ export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHis
 
 /** The script written to relay.cjs and run by Node in the relay terminal. `--once [--now <iso>]` is for tests. */
 export function relayScript(): string {
-  return "'use strict';\n// Generated by the TFS PR 清單 plugin. Rewritten on every relay start; do not edit.\n(" + relayMain.toString() + ")(process.argv[2], { once: process.argv[3] === '--once', now: process.argv[3] === '--once' ? process.argv[4] : undefined }, (" + reviewHistoryStore.toString() + "), (" + parseStatusReply.toString() + "));\n"
+  return "'use strict';\n// Generated by the TFS PR 清單 plugin. Rewritten on every relay start; do not edit.\n(" + relayMain.toString() + ")(process.argv[2], { once: process.argv[3] === '--once', now: process.argv[3] === '--once' ? process.argv[4] : undefined }, { json: (" + legacyStoreSource() + "), sqlite: (" + sqliteStoreSource() + ") }, (" + parseStatusReply.toString() + "));\n"
 }

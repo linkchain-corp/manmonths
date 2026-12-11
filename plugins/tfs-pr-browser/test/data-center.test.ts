@@ -47,10 +47,11 @@ test('T01 fresh install: the default folder becomes a data center with a manifes
     const dc = w.make(); await dc.init()
     assert.equal(dc.state, 'ready'); assert.equal(dc.isDefault, true)
     const text = readFileSync(join(w.app, 'manifest.json'), 'utf8'), m = JSON.parse(text)
-    assert.equal(m.format, 'orca-tfs-pr-browser'); assert.equal(m.schemaVersion, 1); assert.match(m.storageId, UUID)
+    assert.equal(m.format, 'orca-tfs-pr-browser'); assert.equal(m.schemaVersion, 2, 'v0.6.1: a new data center keeps its history in SQLite'); assert.match(m.storageId, UUID)
     assert.equal(Number.isFinite(Date.parse(m.createdAt)) && m.createdAt.endsWith('Z'), true, 'createdAt is ISO-8601 UTC')
     assert.deepEqual(m.directories, DEFAULT_DIRECTORIES, 'a new data center uses pr-logs')
-    assert.deepEqual(m.compression, { reviewHistory: { enabled: false, algorithm: 'none' } })
+    assert.deepEqual(m.storage, { reviewHistory: { engine: 'sqlite', file: 'reviews.sqlite', schemaVersion: 1 } })
+    assert.deepEqual(m.compression, { reviewHistory: { enabled: true, algorithm: 'adaptive', codecs: ['none', 'gzip'] } })
     assert.equal(text.includes(w.tmp) || /[A-Za-z]:\\\\/.test(text), false, 'no absolute path in the manifest')
     for (const d of Object.values(DEFAULT_DIRECTORIES)) assert.equal(existsSync(join(w.app, d)), true, d)
     assert.deepEqual(readdirSync(join(w.app, 'settings')), [], 'no empty or fake settings files')
@@ -135,15 +136,18 @@ test('T24 reads use the cache; statistics count names only and measure the size 
     await dc.set('prefs', { version: 3, viewMode: 'table' })
     writeFileSync(join(w.app, 'settings', 'preferences.json'), '{"changed outside":true}')
     assert.equal((await dc.get('prefs')).viewMode, 'table', 'the same setting is not read from disk again')
+    // v0.6.1: a SQLite data center's record count comes from the database (the worker adds it); the JSON files a
+    // migration left behind are counted separately, as their own size.
     const records = join(w.app, 'pr-logs', 'records'); mkdirSync(records, { recursive: true })
     for (let i = 0; i < 3000; i++) writeFileSync(join(records, RID(i + 10000).slice(0, 24) + String(i).padStart(12, '0') + '.json'), '{}')
     let t = Date.now(); const s = await dc.stats()
-    assert.equal(s!.historyRecords, 3000); assert.equal(s!.bytes, null, 'size is not computed by a status read')
-    assert.ok(Date.now() - t < 1500, 'counting 3,000 records took ' + (Date.now() - t) + ' ms')
-    t = Date.now(); const cached = await dc.stats(); assert.ok(Date.now() - t < 50); assert.equal(cached!.historyRecords, 3000)
+    assert.equal(s!.historyRecords, null); assert.equal(s!.bytes, null, 'size is not computed by a status read')
+    assert.ok(Date.now() - t < 1500, 'status read took ' + (Date.now() - t) + ' ms')
+    t = Date.now(); const cached = await dc.stats(); assert.ok(Date.now() - t < 50); assert.equal(cached!.historyRecords, null)
     let ticks = 0; const timer = setInterval(() => ticks++, 1)
     const m = await dc.measure(); clearInterval(timer)
     assert.ok(m!.bytes! >= 6000); assert.ok(ticks > 0, 'the event loop kept running while measuring')
+    assert.equal(m!.legacyBytes, 6000, 'old JSON history bytes shown on their own')
   } finally { w.close() }
 })
 
@@ -171,7 +175,8 @@ test('T06/T07/T14/T15/T16 migrate to another drive-style folder with Chinese, sp
     assert.equal(r.copied!.records, 3)
     assert.equal(samePath(dc.root, target), true)
     const m = read(join(target, 'manifest.json'))
-    assert.notEqual(m.storageId, before, 'a copy is a new data center'); assert.equal(m.origin.storageId, before)
+    // v0.6.1: a move keeps the data center's identity (storageId) and its format (a v0.5.x JSON history stays schemaVersion 1).
+    assert.equal(m.storageId, before, 'a move keeps the storageId'); assert.equal(typeof m.movedAt, 'string'); assert.equal(m.schemaVersion, 1)
     assert.equal(m.directories.reviewHistory, 'pr-logs', 'the copy uses the standard layout')
     assert.equal(existsSync(join(target, JOURNAL_FILE)), false)
     assert.equal(createReviewHistory(join(target, 'pr-logs')).query({}).length, 3)
@@ -300,7 +305,11 @@ test('T11/T12 damaged, foreign, newer or compressed manifests are reported and n
     const cases: [string, string, string][] = [
       ['{ not json', 'manifest_corrupt', 'corrupt'],
       [JSON.stringify({ format: 'other-plugin', schemaVersion: 1 }), 'manifest_foreign', 'foreign'],
-      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 2, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES }), 'manifest_newer', 'newer'],
+      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 3, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES }), 'manifest_newer', 'newer'],
+      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 2, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES }), 'manifest_corrupt', 'corrupt'],
+      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 2, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES, storage: { reviewHistory: { engine: 'sqlite', file: 'reviews.sqlite', schemaVersion: 2 } }, compression: { reviewHistory: { enabled: true, algorithm: 'adaptive' } } }), 'manifest_newer', 'newer'],
+      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 2, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES, storage: { reviewHistory: { engine: 'sqlite', file: '../x.sqlite', schemaVersion: 1 } }, compression: { reviewHistory: { enabled: true, algorithm: 'adaptive' } } }), 'manifest_corrupt', 'corrupt'],
+      [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 2, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES, storage: { reviewHistory: { engine: 'sqlite', file: 'reviews.sqlite', schemaVersion: 1 } }, compression: { reviewHistory: { enabled: true, algorithm: 'adaptive', codecs: ['lz4'] } } }), 'manifest_unsupported', 'unsupported'],
       [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 1, storageId: G(3), createdAt: '2027-01-01T00:00:00Z', directories: DEFAULT_DIRECTORIES, compression: { reviewHistory: { enabled: true, algorithm: 'gzip' } } }), 'manifest_unsupported', 'unsupported'],
       [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 1, storageId: G(3), createdAt: '2026-01-01T00:00:00Z', directories: { ...DEFAULT_DIRECTORIES, reviewHistory: '../outside' } }), 'manifest_corrupt', 'corrupt'],
       [JSON.stringify({ format: 'orca-tfs-pr-browser', schemaVersion: 1, storageId: G(3), createdAt: '2026-01-01T00:00:00Z', directories: { ...DEFAULT_DIRECTORIES, settings: 'C:/Windows' } }), 'manifest_corrupt', 'corrupt'],

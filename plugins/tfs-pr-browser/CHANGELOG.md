@@ -1,5 +1,19 @@
 # 變更紀錄
 
+## 0.6.1（2026-12-12）
+
+第二階段 B：PR 審核歷程由 JSON + Index 改為 SQLite + 自適應 Gzip。Relay 協定（v5）、Bot 派送、Home Chat、送審流程與 PR 清單／詳情畫面未變更；未新增外部套件、背景服務或 HTTP Listener。
+
+- 審核歷程存於資料中心的 `reviews.sqlite`（Node 內建 `node:sqlite`）：`reviews` 一請求一列，結構化欄位（Request ID 唯一、PR 網址與 PR Key 部分索引、Bot、SHA、狀態、結論、問題數）供查詢，完整紀錄以最小化 JSON 存放；1 KB 以上且節省 10% 以上才 Gzip（level 6），每列記錄 codec、原始大小、CRC-32。解壓上限 4 MB（合法紀錄上限約 2 MB）。可辨識 Brotli／Zstd（只讀，不寫入）。WAL、`synchronous=FULL`、`application_id` 與獨立的資料庫 schema 版本。
+- 每個事件在 `BEGIN IMMEDIATE` 交易內讀取、合併、寫回，沿用既有的快照／合併／appliedEvents 規則；同一 Request ID 的不同合法事件全部保留，重複事件不重複套用，身分不符的事件另存 `conflicts/`。損壞的資料列隔離至 `quarantine/` 後，由 JSON 原檔、Journal 或中繼檔案重建。
+- 鎖定時短暫自旋與退避重試（Worker 以計時器，不阻塞）；仍失敗的事件寫入持久的 `outbox/`，之後冪等補寫，提交成功才刪檔，失敗不回報成功。
+- Manifest `schemaVersion: 2`（`storage.reviewHistory`、`compression.reviewHistory`）。v0.6.0 資料中心在沒有寫入者時自動轉換：暫存資料庫分批寫入，逐筆、筆數、PR 網址／PR Key 查詢與 integrity_check 皆通過才切換資料庫與 Manifest；失敗或中斷保留原資料、可重試；不刪除舊 JSON／Index／Journal；轉換前的 Manifest 備份於 `backups/`。
+- 「資料儲存」新增：儲存方式、筆數、原始／實際儲存大小與節省比例、資料庫與 WAL 大小、舊版 JSON 大小、待寫入區／衝突／隔離／雲端同步提示、轉換狀態與「立即轉換」、建立備份、還原、匯出為 v0.6.0 格式。
+- 備份以 SQLite Backup API 並檢查完整性；還原時暫停所有寫入，目前資料庫連同 WAL／SHM 改名保留；匯出 v0.6.0 格式寫到新的空資料夾並以 v0.6.0 讀取方式逐筆驗證（作為退回途徑）。
+- 搬移資料中心時資料庫以 Backup API 複製並驗證，保留原 storageId；路徑檢查加強 Junction／Symlink 實際位置逃逸與網路磁碟機（依磁碟類型）判斷；雲端同步資料夾顯示風險提示。
+- 審核 Bot 中繼優先以 Orca.exe（`ELECTRON_RUN_AS_NODE=1`）執行，不需安裝 Node.js；系統 Node.js 僅在 22.13 以上且有 `node:sqlite` 時作為備援。中繼心跳回報儲存方式與資料庫檔，與外掛不一致時拒絕送出。中繼另監看啟動它的 Shell：關閉中繼分頁即結束（Orca.exe 是 GUI 程式，不會隨主控台關閉而結束）。
+- 新增 `tests/plugin/review-store.test.ts`、`tests/plugin/history-ops.test.ts`；更新 data-center、review-history 測試。
+
 ## 0.6.0（2026-12-11）
 
 第一階段：資料儲存中心。搜尋、同步、清單、送審流程、Bot SOUL／Skills、Home Chat 與中繼目錄協定皆未變更；未新增外部套件、HTTP Listener 或 127.0.0.1 服務。

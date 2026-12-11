@@ -59,9 +59,26 @@
       <dt>外掛設定</dt><dd id="dcSettings">—</dd>
       <dt>PR 審核歷程</dt><dd id="dcRecords">—</dd>
       <dt>資料使用空間</dt><dd><span id="dcBytes">尚未計算</span> <button type="button" id="dcMeasure" class="btn small" title="計算資料中心各資料夾的大小（在背景讀取，不影響清單）">計算</button></dd>
+      <dt>審核歷程儲存方式</dt><dd id="dcEngine">—</dd>
+      <dt>審核歷程壓縮</dt><dd id="dcSaving">—</dd>
+      <dt>審核歷程資料庫</dt><dd id="dcDbSize" title="SQLite 主檔加上 WAL 檔的實際大小">—</dd>
+      <dt>舊版 JSON 歷程</dt><dd id="dcLegacy" title="轉換前的 JSON 審核歷程仍保留在原處，不會自動刪除">—</dd>
     </dl>
     <p id="dcNotice" class="alert warn" role="status" hidden></p>
+    <p id="dcHistoryNotice" class="alert warn" role="status" hidden></p>
     <div class="row"><button type="button" id="dcOpen" class="btn small" title="用 Windows 檔案總管開啟目前使用的資料中心">開啟資料夾</button><button type="button" id="dcRefresh" class="btn small">重新整理狀態</button></div>
+    <div id="dcHistory" class="dc-history" hidden>
+      <div id="dcMigrateBox" hidden><p id="dcMigration" role="status" class="hint"></p><div class="row"><button type="button" id="dcMigrate" class="btn small">立即轉換為 SQLite</button></div></div>
+      <div id="dcBackupBox" hidden>
+        <label for="dcBackupList">審核歷程備份（SQLite 線上備份，完成後檢查完整性）</label>
+        <div class="row"><button type="button" id="dcBackup" class="btn small">建立備份</button><select id="dcBackupList" aria-label="選擇要還原的備份"><option value="">（沒有備份）</option></select><button type="button" id="dcRestore" class="btn small" disabled>還原</button></div>
+        <p class="hint">還原時會暫停送出，目前的資料庫改名保留在同一資料夾（不會刪除），再換上備份。</p>
+        <label for="dcExportPath">匯出為 v0.6.0 格式（退回 v0.6.0 時使用）</label>
+        <div class="row"><input id="dcExportPath" type="text" maxlength="400" spellcheck="false" autocomplete="off" aria-describedby="dcExportHint"><button type="button" id="dcExport" class="btn small">匯出</button></div>
+        <p id="dcExportHint" class="hint">匯出到一個新的空資料夾（不可在目前資料中心裡面）：設定、Bot 與全部審核歷程寫成 v0.6.0 的 JSON 格式並逐筆驗證。v0.6.0 選擇該資料夾「使用此位置已有的資料」即可讀取。目前的資料不變。</p>
+      </div>
+      <p id="dcHistoryStatus" role="status"></p>
+    </div>
     <div class="dc-change">
       <label for="dcPath">變更資料儲存位置（尚未套用）</label>
       <div class="row"><input id="dcPath" type="text" maxlength="400" spellcheck="false" autocomplete="off" placeholder="例如 D:\Orca\TFS-PR-Browser" aria-describedby="dcPathHint"><button type="button" id="dcCheck" class="btn small">檢查資料夾</button></div>

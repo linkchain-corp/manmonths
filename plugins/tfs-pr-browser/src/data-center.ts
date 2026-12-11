@@ -1,7 +1,9 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
+import { execFile } from 'node:child_process'
+import { DB_FILE, sqliteModule, integrityOf, backupDatabase } from './review-store'
 
 /**
  * v0.6.0 data center: one folder the person chooses that holds the plugin's portable settings and the PR review
@@ -9,7 +11,8 @@ import { homedir } from 'node:os'
  *
  *   <root>/manifest.json   identity (storageId), schemaVersion and the directory layout (relative paths only)
  *   <root>/settings/*.json portable settings (no secrets: the plugin keeps none)
- *   <root>/pr-logs/        review history (records/, index/, journal/ …), written by the worker and the relay
+ *   <root>/pr-logs/        review history, written by the worker and the relay: v0.6.1 reviews.sqlite (manifest
+ *                          schemaVersion 2); v0.6.0 records/, index/, journal/ (schemaVersion 1, kept after migrating)
  *   <root>/bots, cache, runtime, backups, logs
  *
  * Only Orca storage keeps the bootstrap (`dataCenter.v1`: where the data center is). The relay directories stay
@@ -17,7 +20,11 @@ import { homedir } from 'node:os'
  * Nothing here deletes data the person owns: a migration copies, keeps the source and switches only after checking.
  */
 export const DC_FORMAT = 'orca-tfs-pr-browser'
-export const DC_SCHEMA = 1
+/** 1: v0.6.0 (JSON review history). 2: v0.6.1 (SQLite review history, `storage` and `compression` describe it). */
+export const DC_SCHEMA = 2
+export const DB_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.sqlite$/
+/** Codecs a reader understands (written: none/gzip only). */
+export const KNOWN_CODECS = ['none', 'gzip', 'brotli', 'zstd']
 export const SETTINGS_FORMAT = 'orca-tfs-pr-browser.settings'
 export const BOOTSTRAP_KEY = 'dataCenter.v1'
 /** Last data center used on this computer (outside Orca storage, so a reinstall finds it). Never in a manifest. */
@@ -43,8 +50,8 @@ export type SettingKey = keyof typeof SETTING_FILES
 export const PANEL_KEYS: readonly string[] = ['prefs', 'repoColors.v3', 'onboarding.v1.dismissed']
 /** Copied by a migration. cache, runtime and logs belong to one location and are not carried. */
 const PORTABLE_DIRS: DirName[] = ['settings', 'reviewHistory', 'bots', 'backups']
-/** Lock, election and temporary files of a writer are never copied. */
-const SKIP_FILE = /^(writer\.lock|reap\.lock)$|\.(tmp|stale)$/i
+/** Lock, election and temporary files of a writer are never copied; a live SQLite database is copied by the Backup API. */
+const SKIP_FILE = /^(writer\.lock|reap\.lock)$|\.(tmp|stale)$|\.sqlite\.(migrating|restoring)(-wal|-shm|-journal)?$/i
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const REL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3}$/
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i
@@ -102,29 +109,46 @@ export function checkPath(input: unknown): { ok: true; path: string } | { ok: fa
   return { ok: true, path: norm(raw) }
 }
 
+export type HistoryStorage = { engine: 'sqlite'; file: string; schemaVersion: number }
 export type Manifest = {
   format: string; schemaVersion: number; storageId: string; createdAt: string
   directories: Record<DirName, string>
-  compression: { reviewHistory: { enabled: boolean; algorithm: string } }
+  /** schemaVersion 2: the review history engine (SQLite file in directories.reviewHistory, its own schema version). */
+  storage?: { reviewHistory: HistoryStorage }
+  compression: { reviewHistory: { enabled: boolean; algorithm: string; codecs?: string[] } }
   createdBy?: { plugin: string; version: string }
   origin?: { storageId: string; migratedAt: string }
+  /** Set by a move: where (which storageId) and when the data was moved here; the storageId itself stays. */
+  movedAt?: string
+  historyMigration?: { from: 'json'; at: string; records: number; plugin: string }
 }
+/** Where and how the review history of a data center is kept. */
+export type HistoryTarget = { dir: string; engine: 'json' | 'sqlite'; file: string; codec: 'gzip' | 'none' }
 export type ManifestRead = { state: 'ok'; manifest: Manifest } | { state: 'missing' | 'corrupt' | 'foreign' | 'newer' | 'unsupported' | 'unreadable'; error: string; code?: string; schemaVersion?: number }
 
-export function newManifest(version: string, options: { reviewHistory?: string; origin?: Manifest['origin'] } = {}): Manifest {
+export const sqliteStorage = (): { storage: Manifest['storage']; compression: Manifest['compression'] } => ({
+  storage: { reviewHistory: { engine: 'sqlite', file: DB_FILE, schemaVersion: 1 } },
+  compression: { reviewHistory: { enabled: true, algorithm: 'adaptive', codecs: ['none', 'gzip'] } },
+})
+/**
+ * A new manifest. `engine` 'sqlite' (default): schemaVersion 2. 'json': schemaVersion 1, only for a v0.5.x folder whose
+ * JSON history is used in place until the migration converts it. A move keeps the source's storageId.
+ */
+export function newManifest(version: string, options: { reviewHistory?: string; origin?: Manifest['origin']; engine?: 'sqlite' | 'json'; storageId?: string; directories?: Record<DirName, string> } = {}): Manifest {
+  const json = options.engine === 'json'
   return {
-    format: DC_FORMAT, schemaVersion: DC_SCHEMA, storageId: randomUUID(), createdAt: new Date().toISOString(),
+    format: DC_FORMAT, schemaVersion: json ? 1 : DC_SCHEMA, storageId: options.storageId ?? randomUUID(), createdAt: new Date().toISOString(),
     createdBy: { plugin: 'tfs-pr-browser', version },
-    directories: { ...DEFAULT_DIRECTORIES, ...(options.reviewHistory ? { reviewHistory: options.reviewHistory } : {}) },
-    // Reserved for a later version; this version never compresses and refuses a data center that does.
-    compression: { reviewHistory: { enabled: false, algorithm: 'none' } },
+    directories: { ...(options.directories ?? DEFAULT_DIRECTORIES), ...(options.reviewHistory ? { reviewHistory: options.reviewHistory } : {}) },
+    ...(json ? { compression: { reviewHistory: { enabled: false, algorithm: 'none' } } } : sqliteStorage()),
     ...(options.origin ? { origin: options.origin } : {}),
   }
 }
-/** Schema upgrades, from version n to n + 1. None yet: version 1 is the first. */
-const UPGRADES: Record<number, (m: any) => any> = {}
 
-/** Validates a manifest's text. Never repairs or rewrites anything. */
+/**
+ * Validates a manifest's text. Never repairs or rewrites anything. schemaVersion 1 (JSON history) and 2 (SQLite) are
+ * both read; a version 1 data center is converted only by the review history migration, never by reading it.
+ */
 export function parseManifest(text: string): ManifestRead {
   let m: any
   try { m = JSON.parse(text.replace(/^\uFEFF/, '')) } catch { return { state: 'corrupt', error: 'manifest.json 不是有效的 JSON。' } }
@@ -132,19 +156,29 @@ export function parseManifest(text: string): ManifestRead {
   if (m.format !== DC_FORMAT) return { state: 'foreign', error: '這個資料夾的 manifest.json 不屬於 TFS PR 清單外掛。' }
   if (Number.isInteger(m.schemaVersion) && m.schemaVersion > DC_SCHEMA) return { state: 'newer', schemaVersion: m.schemaVersion, error: '資料格式版本 ' + m.schemaVersion + ' 比這版外掛支援的版本 ' + DC_SCHEMA + ' 新；請更新外掛。資料未變更。' }
   if (!Number.isInteger(m.schemaVersion) || m.schemaVersion < 1) return { state: 'corrupt', error: 'manifest.json 的 schemaVersion 不正確。' }
-  for (let v = m.schemaVersion; v < DC_SCHEMA; v++) { if (!UPGRADES[v]) return { state: 'corrupt', error: '無法升級資料格式版本 ' + v + '。' }; m = UPGRADES[v](m) }
   if (!UUID.test(String(m.storageId))) return { state: 'corrupt', error: 'manifest.json 的 storageId 不正確。' }
   if (!Number.isFinite(Date.parse(m.createdAt))) return { state: 'corrupt', error: 'manifest.json 的 createdAt 不正確。' }
   const dirs: Record<string, string> = {}, given = isObj(m.directories) ? m.directories : {}
   for (const name of DIRECTORY_NAMES) {
     const v = given[name] ?? DEFAULT_DIRECTORIES[name]
-    if (typeof v !== 'string' || !REL.test(v) || v.split('/').some(s => s === '.' || s === '..')) return { state: 'corrupt', error: 'manifest.json 的目錄「' + name + '」不是安全的相對路徑。' }
+    if (typeof v !== 'string' || !REL.test(v) || v.split('/').some(s => s === '.' || s === '..' || RESERVED.test(s))) return { state: 'corrupt', error: 'manifest.json 的目錄「' + name + '」不是安全的相對路徑。' }
     dirs[name] = v
   }
   if (new Set(Object.values(dirs).map(v => v.toLowerCase())).size !== DIRECTORY_NAMES.length) return { state: 'corrupt', error: 'manifest.json 的目錄設定重複。' }
+  // One directory inside another (e.g. settings = pr-logs/settings) would let one part's files be taken for another's.
+  const lower = Object.values(dirs).map(v => v.toLowerCase())
+  if (lower.some(a => lower.some(b => a !== b && b.startsWith(a + '/')))) return { state: 'corrupt', error: 'manifest.json 的目錄設定互相包含。' }
   const c = m.compression?.reviewHistory
-  if (c && (c.enabled === true || (c.algorithm && c.algorithm !== 'none'))) return { state: 'unsupported', error: '這個資料中心啟用了本版外掛不支援的審核歷程壓縮；請更新外掛。資料未變更。' }
-  return { state: 'ok', manifest: { ...m, directories: dirs as Record<DirName, string>, compression: { reviewHistory: { enabled: false, algorithm: 'none' } } } }
+  if (m.schemaVersion === 1) {
+    if (c && (c.enabled === true || (c.algorithm && c.algorithm !== 'none'))) return { state: 'unsupported', error: '這個資料中心啟用了本版外掛不支援的審核歷程壓縮；請更新外掛。資料未變更。' }
+    return { state: 'ok', manifest: { ...m, directories: dirs as Record<DirName, string>, compression: { reviewHistory: { enabled: false, algorithm: 'none' } } } as Manifest }
+  }
+  const st = m.storage?.reviewHistory
+  if (!isObj(st) || st.engine !== 'sqlite' || !DB_FILE_RE.test(String(st.file)) || !Number.isInteger(st.schemaVersion) || st.schemaVersion < 1) return { state: 'corrupt', error: 'manifest.json 的審核歷程儲存設定（storage.reviewHistory）不正確。' }
+  if (st.schemaVersion > 1) return { state: 'newer', schemaVersion: m.schemaVersion, error: '審核歷程資料庫格式版本 ' + st.schemaVersion + ' 比這版外掛支援的版本 1 新；請更新外掛。資料未變更。' }
+  const codecs = Array.isArray(c?.codecs) ? c.codecs : ['none', 'gzip']
+  if (!isObj(c) || typeof c.enabled !== 'boolean' || !codecs.length || !codecs.every((x: any) => KNOWN_CODECS.includes(x))) return { state: 'unsupported', error: '這個資料中心的審核歷程壓縮設定本版外掛不支援；請更新外掛。資料未變更。' }
+  return { state: 'ok', manifest: { ...m, directories: dirs as Record<DirName, string>, storage: { reviewHistory: { engine: 'sqlite', file: st.file, schemaVersion: st.schemaVersion } }, compression: { reviewHistory: { enabled: c.enabled, algorithm: String(c.algorithm || 'adaptive'), codecs } } } as Manifest }
 }
 export function readManifest(root: string): ManifestRead {
   let text: string
@@ -191,7 +225,7 @@ const freeBytes = (dir: string): number | null => {
 }
 const yieldNow = () => new Promise<void>(r => setImmediate(r))
 /** Files under a directory (relative paths), never following junctions or symbolic links. */
-async function listFiles(dir: string, out: { rel: string; size: number }[] = [], prefix = '', skipped = { links: 0 }): Promise<{ rel: string; size: number }[]> {
+async function listFiles(dir: string, out: { rel: string; size: number }[] = [], prefix = '', skipped = { links: 0 }, skipTop: Set<string> = new Set()): Promise<{ rel: string; size: number }[]> {
   let entries: fs.Dirent[]
   try { entries = await fs.promises.readdir(dir, { withFileTypes: true }) } catch (e: any) { if (e?.code === 'ENOENT') return out; throw e }
   for (const e of entries) {
@@ -201,18 +235,49 @@ async function listFiles(dir: string, out: { rel: string; size: number }[] = [],
       // A junction is reported as a directory by readdir on some Node versions; lstat tells.
       if (fs.lstatSync(full).isSymbolicLink()) { skipped.links++; continue }
       await listFiles(full, out, rel, skipped)
-    } else if (e.isFile() && !SKIP_FILE.test(e.name)) out.push({ rel, size: fs.statSync(full).size })
+    } else if (e.isFile() && !SKIP_FILE.test(e.name) && !(prefix === '' && skipTop.has(e.name.toLowerCase()))) out.push({ rel, size: fs.statSync(full).size })
     if (out.length % 200 === 0) await yieldNow()
   }
   return out
 }
 
+/** Folder names of file-sync clients. A SQLite database (and its -wal file) there may be synced half-written. */
+const CLOUD = /^(onedrive( - .+)?|dropbox|google ?drive|我的雲端硬碟|icloud ?drive|icloud|box|box sync|mega|megasync|pcloud ?drive|nextcloud|owncloud|seadrive)$/i
+/** A warning (not a refusal) when a path lies in a file-sync folder; '' otherwise. */
+export function cloudFolder(p: string, env: NodeJS.ProcessEnv = process.env): string {
+  const real = realOf(p)
+  for (const k of ['OneDrive', 'OneDriveCommercial', 'OneDriveConsumer']) { const v = env[k]; if (v && (samePath(v, real) || inside(v, real) || samePath(v, p) || inside(v, p))) return 'OneDrive' }
+  const hit = [...real.split(/[\\/]+/), ...path.resolve(p).split(/[\\/]+/)].find(seg => CLOUD.test(seg))
+  return hit ? hit : ''
+}
+const driveTypes = new Map<string, Promise<string>>()
+/**
+ * Windows drive type of a path's drive letter ('Fixed', 'Removable', 'Network', 'CDRom', 'Ram', …; '' when unknown).
+ * A mapped network drive has a letter like a local one: only the drive type tells them apart.
+ */
+export function driveType(p: string): Promise<string> {
+  if (!isWin) return Promise.resolve('')
+  const letter = /^([a-zA-Z]):/.exec(realOf(p))?.[1]?.toUpperCase()
+  if (!letter) return Promise.resolve(/^[\\/]{2}/.test(realOf(p)) ? 'Network' : '')
+  let found = driveTypes.get(letter)
+  if (!found) {
+    found = new Promise<string>(resolve => execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', "[System.IO.DriveInfo]::new('" + letter + ":\\').DriveType.ToString()"], { windowsHide: true, timeout: 15000, encoding: 'utf8' }, (e: any, out: string) => resolve(e ? '' : String(out || '').trim())))
+    driveTypes.set(letter, found)
+    void found.then(v => { if (!v) driveTypes.delete(letter) })
+  }
+  return found
+}
+/** Real path outside the data center: a junction or symbolic link inside it must not lead elsewhere. */
+const escapes = (root: string, dir: string) => { const r = realOf(root), d = realOf(dir); return !(samePath(r, d) || inside(r, d)) }
+
 export type Busy = { phase: 'check' | 'copy' | 'verify' | 'switch'; done: number; total: number; message: string } | null
-export type Stats = { settingsFiles: number; historyRecords: number; bytes: number | null; measuredAt: string | null }
+export type Stats = { settingsFiles: number; historyRecords: number | null; bytes: number | null; measuredAt: string | null; legacyBytes?: number | null }
 export type Inspection = {
   valid: boolean; error: string; path: string; state: string; message: string; modes: ('migrate' | 'fresh' | 'use')[]
   exists: boolean; current: boolean; isDefault: boolean; writable: boolean | null; writeError: string; reparse: boolean
   storageId: string | null; schemaVersion: number | null; freeBytes: number | null; incomplete: boolean
+  /** File-sync client the folder lies in (a warning; '' when none). */
+  cloud: string
 }
 type Store = { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
 export type DataCenterDeps = {
@@ -260,10 +325,52 @@ export class DataCenter {
   dir(name: DirName): string {
     if (!this.ready || !this.manifest) return ''
     const full = path.join(this.root, ...this.manifest.directories[name].split('/'))
-    return inside(this.root, full) ? full : ''
+    return inside(this.root, full) && !escapes(this.root, full) ? full : ''
   }
   /** Where the review history is read and written; '' while unavailable or moving (no history writes then). */
   historyDir(): string { return this.busy ? '' : this.dir('reviewHistory') }
+  /**
+   * The review history's directory and engine; null while unavailable or busy (no history reads or writes then).
+   * `duringOperation`: also while busy, for the exclusive operation itself (migration, backup, restore, export).
+   */
+  historyTarget(duringOperation = false): HistoryTarget | null {
+    const dir = duringOperation ? this.dir('reviewHistory') : this.historyDir()
+    if (!dir || !this.manifest) return null
+    const st = this.manifest.storage?.reviewHistory
+    if (this.manifest.schemaVersion < 2 || !st) return { dir, engine: 'json', file: '', codec: 'none' }
+    return { dir, engine: 'sqlite', file: path.join(dir, st.file), codec: this.manifest.compression.reviewHistory.enabled && (this.manifest.compression.reviewHistory.codecs ?? []).includes('gzip') ? 'gzip' : 'none' }
+  }
+  get engine(): 'json' | 'sqlite' | null { return this.manifest ? (this.manifest.schemaVersion >= 2 && this.manifest.storage ? 'sqlite' : 'json') : null }
+  /**
+   * Runs one long data operation (history migration, backup, restore, export) with every writer stopped: `blocked` is
+   * the caller's check; while it runs the data center is busy (no send, no setting saved, the history closed).
+   */
+  async exclusive<T>(blocked: () => Promise<string> | string, fn: (progress: (b: Busy) => void) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; code: string; message: string }> {
+    await this.opened
+    if (this.switching || this.busy) return { ok: false, code: 'busy', message: '已有一個資料儲存作業進行中。' }
+    if (!this.ready) return { ok: false, code: 'unavailable', message: '資料中心目前無法使用。' }
+    this.switching = true
+    const progress = (b: Busy) => { this.busy = b; try { this.deps.post?.('dataCenter.progress', b) } catch {} }
+    try {
+      const why = await blocked()
+      if (why) return { ok: false, code: 'blocked', message: why }
+      progress({ phase: 'check', done: 0, total: 0, message: '正在準備…' })
+      return { ok: true, value: await fn(progress) }
+    } catch (e: any) {
+      this.logError('exclusive', e)
+      return { ok: false, code: String(e?.code || 'failed'), message: e instanceof DataCenterError ? e.message : '作業失敗（' + String(e?.code || '未知錯誤') + '）。' }
+    } finally { this.switching = false; progress(null) }
+  }
+  /** Replaces this data center's manifest (history migration only), then reads it back. */
+  async replaceManifest(next: Manifest): Promise<void> {
+    if (!this.manifest || next.storageId !== this.manifest.storageId) fail('manifest_identity', '資料中心識別碼不一致，未變更 manifest.json。')
+    const check = parseManifest(JSON.stringify(next))
+    if (check.state !== 'ok') fail('manifest_invalid', '新的 manifest.json 未通過檢查（' + check.state + '），未變更。')
+    await writeJsonAtomic(path.join(this.root, MANIFEST_FILE), next)
+    const back = readManifest(this.root)
+    if (back.state !== 'ok' || back.manifest.schemaVersion !== next.schemaVersion) fail('manifest_verify', 'manifest.json 寫入後讀回不一致。')
+    this.manifest = back.manifest; this.statsCache = null
+  }
 
   /** Finds and opens the data center at worker start (bootstrap → last location on this computer → default). */
   init(): Promise<void> {
@@ -318,12 +425,15 @@ export class DataCenter {
       try {
         fs.mkdirSync(this.root, { recursive: true })
         // v0.5.x kept the review history in <app dir>\review-history: it stays where it is (no copy, no move).
+        // Its JSON history is used where it is (schemaVersion 1) until the review history migration converts it.
         const legacy = fs.existsSync(path.join(this.root, LEGACY_HISTORY_DIR))
-        await writeJsonAtomic(path.join(this.root, MANIFEST_FILE), newManifest(this.deps.version, legacy ? { reviewHistory: LEGACY_HISTORY_DIR } : {}), { exclusive: true })
+        await writeJsonAtomic(path.join(this.root, MANIFEST_FILE), newManifest(this.deps.version, legacy ? { reviewHistory: LEGACY_HISTORY_DIR, engine: 'json' } : {}), { exclusive: true })
       } catch (e: any) { if (e?.code !== 'EEXIST') return unavailable(String(e?.code || 'init_failed'), '無法初始化資料中心（' + String(e?.code || '寫入失敗') + '）。') }
       read = readManifest(this.root)
     }
     if (read.state !== 'ok') return unavailable(read.state === 'missing' ? 'manifest_missing' : 'manifest_' + read.state, read.state === 'missing' ? MESSAGES.manifest_missing : read.error)
+    // A directory that is a junction or symbolic link to somewhere outside the data center is never used.
+    for (const name of DIRECTORY_NAMES) { const d = path.join(this.root, ...read.manifest.directories[name].split('/')); if (fs.existsSync(d) && escapes(this.root, d)) return unavailable('unsafe_directory', '資料中心的「' + read.manifest.directories[name] + '」資料夾是指向資料中心以外的連結（Junction 或符號連結），為避免讀寫到其他位置，已停止使用。') }
     this.manifest = read.manifest
     const probe = probeWrite(this.root)
     this.readOnly = !probe.ok
@@ -449,7 +559,8 @@ export class DataCenter {
     if (!this.ready) return null
     if (this.statsCache && Date.now() - this.statsCache.at < 60000) return this.statsCache.value
     const count = async (dir: string, re: RegExp) => { try { return (await fs.promises.readdir(dir)).filter(n => re.test(n)).length } catch { return 0 } }
-    const value: Stats = { settingsFiles: await count(this.dirOf('settings'), /^[a-z-]+\.json$/), historyRecords: await count(path.join(this.dirOf('reviewHistory'), 'records'), /^[0-9a-f-]{36}\.json(\.gz)?$/i), bytes: this.statsCache?.value.bytes ?? null, measuredAt: this.statsCache?.value.measuredAt ?? null }
+    // SQLite: the worker adds the record count from the database (structured columns, nothing decoded).
+    const value: Stats = { settingsFiles: await count(this.dirOf('settings'), /^[a-z-]+\.json$/), historyRecords: this.engine === 'sqlite' ? null : await count(path.join(this.dirOf('reviewHistory'), 'records'), /^[0-9a-f-]{36}\.json(\.gz)?$/i), bytes: this.statsCache?.value.bytes ?? null, measuredAt: this.statsCache?.value.measuredAt ?? null, legacyBytes: this.statsCache?.value.legacyBytes ?? null }
     this.statsCache = { at: Date.now(), value }
     return value
   }
@@ -457,11 +568,13 @@ export class DataCenter {
   measure(): Promise<Stats | null> {
     if (!this.ready) return Promise.resolve(null)
     return this.measuring ??= (async () => {
-      let bytes = 0
+      let bytes = 0, legacyBytes = 0
       try { bytes += fs.statSync(path.join(this.root, MANIFEST_FILE)).size } catch {}
-      for (const name of DIRECTORY_NAMES) for (const f of await listFiles(this.dirOf(name)).catch(() => [])) bytes += f.size
+      // The v0.6.0 JSON history a migration left in place (records, index, journal …) is counted on its own.
+      const legacy = /^(records|index|journal|pending|conflicts)\/|^(index-ready\.json|errors\.jsonl|writer\.lock|reap\.lock)$/
+      for (const name of DIRECTORY_NAMES) for (const f of await listFiles(this.dirOf(name)).catch(() => [])) { bytes += f.size; if (name === 'reviewHistory' && this.engine === 'sqlite' && legacy.test(f.rel)) legacyBytes += f.size }
       const base = await this.stats()
-      const value = { ...(base as Stats), bytes, measuredAt: new Date().toISOString() }
+      const value = { ...(base as Stats), bytes, legacyBytes: this.engine === 'sqlite' ? legacyBytes : null, measuredAt: new Date().toISOString() }
       this.statsCache = { at: Date.now(), value }
       return value
     })().finally(() => { this.measuring = null })
@@ -473,18 +586,22 @@ export class DataCenter {
       storageId: this.manifest?.storageId ?? null, schemaVersion: this.manifest?.schemaVersion ?? null, createdAt: this.manifest?.createdAt ?? null,
       directories: this.manifest?.directories ?? null, historyDir: this.dir('reviewHistory'),
       layout: this.manifest ? (this.manifest.directories.reviewHistory === LEGACY_HISTORY_DIR ? 'legacy' : 'standard') : null,
-      origin: this.manifest?.origin ?? null,
+      origin: this.manifest?.origin ?? null, engine: this.engine, historyFile: this.manifest?.storage?.reviewHistory.file ?? null,
+      historyMigration: this.manifest?.historyMigration ?? null, movedAt: this.manifest?.movedAt ?? null,
+      cloud: this.ready ? cloudFolder(this.root, this.deps.env) : '',
     }
   }
 
   // ---- Choosing another location --------------------------------------------------------------------------
   /** What a folder holds and which actions are safe there. Writes nothing except a removed probe file. */
   inspect(input: unknown): Inspection {
-    const base: Inspection = { valid: false, error: '', path: '', state: 'invalid', message: '', modes: [], exists: false, current: false, isDefault: false, writable: null, writeError: '', reparse: false, storageId: null, schemaVersion: null, freeBytes: null, incomplete: false }
+    const base: Inspection = { valid: false, error: '', path: '', state: 'invalid', message: '', modes: [], exists: false, current: false, isDefault: false, writable: null, writeError: '', reparse: false, storageId: null, schemaVersion: null, freeBytes: null, incomplete: false, cloud: '' }
     const c = checkPath(input)
     if (!c.ok) return { ...base, error: c.error, message: c.error }
     const p = c.path, real = realOf(p)
-    const r: Inspection = { ...base, valid: true, path: p, current: samePath(p, this.root), isDefault: samePath(p, this.defaultRoot), reparse: !samePath(real, p) }
+    const r: Inspection = { ...base, valid: true, path: p, current: samePath(p, this.root), isDefault: samePath(p, this.defaultRoot), reparse: !samePath(real, p), cloud: cloudFolder(p, this.deps.env) }
+    // A junction or symbolic link that leads to a network share is a network path.
+    if (/^[\\/]{2}/.test(real)) return { ...r, valid: false, state: 'invalid', message: '此路徑經過連結後指向網路位置；目前只支援這台電腦的本機磁碟。', modes: [] }
     const stop = (state: string, message: string) => ({ ...r, state, message, modes: [], valid: state === 'current' })
     if (r.current) return stop('current', '這就是目前使用的資料中心。')
     // The relay directories hold run state of this computer, never a data center.
@@ -558,6 +675,7 @@ export class DataCenter {
       progress({ phase: 'check', done: 0, total: 0, message: '正在檢查目的地…' })
       const target = this.inspect(input)
       if (!target.valid || target.current) return { ok: false, code: 'invalid', message: target.message || target.error }
+      if (await driveType(target.path) === 'Network') return { ok: false, code: 'network', message: '這是網路磁碟機（對應的網路位置）。審核歷程資料庫不支援網路磁碟，請改用本機磁碟。' }
       if (!target.modes.includes(mode)) return { ok: false, code: 'mode', message: target.message + (mode === 'migrate' && !this.ready ? '' : '（此位置不能「' + ({ use: '使用既有資料', fresh: '建立新資料中心', migrate: '搬移目前資料' } as const)[mode] + '」）') }
       if (mode === 'migrate' && (!wasReady || !this.manifest)) return { ok: false, code: 'source', message: '目前的資料中心無法使用，不能搬移；可改選既有資料中心或建立新的資料中心。' }
       let copied: { files: number; bytes: number; records: number } | undefined
@@ -592,9 +710,14 @@ export class DataCenter {
   /** Copies the portable directories to `target`, verifies every byte and record, then writes the manifest last. */
   private async copyTo(target: string, progress: (b: Busy) => void) {
     const sources = PORTABLE_DIRS.map(name => ({ name, from: this.dirOf(name), to: DEFAULT_DIRECTORIES[name] }))
+    // The live review history database is copied by the SQLite Backup API, never byte by byte (its WAL may hold data).
+    const dbName = this.engine === 'sqlite' ? this.manifest!.storage!.reviewHistory.file : ''
+    const dbFrom = dbName ? path.join(this.dirOf('reviewHistory'), dbName) : ''
+    const live = new Set(dbName ? [dbName, dbName + '-wal', dbName + '-shm', dbName + '-journal'].map(n => n.toLowerCase()) : [])
     const files: { from: string; to: string; rel: string; size: number }[] = []
-    for (const s of sources) for (const f of await listFiles(s.from)) files.push({ from: path.join(s.from, ...f.rel.split('/')), to: path.join(target, s.to, ...f.rel.split('/')), rel: s.to + '/' + f.rel, size: f.size })
-    const bytes = files.reduce((n, f) => n + f.size, 0)
+    for (const s of sources) for (const f of await listFiles(s.from, [], '', { links: 0 }, s.name === 'reviewHistory' ? live : new Set())) files.push({ from: path.join(s.from, ...f.rel.split('/')), to: path.join(target, s.to, ...f.rel.split('/')), rel: s.to + '/' + f.rel, size: f.size })
+    const dbBytes = dbFrom ? ['', '-wal'].reduce((n, x) => { try { return n + fs.statSync(dbFrom + x).size } catch { return n } }, 0) : 0
+    const bytes = files.reduce((n, f) => n + f.size, 0) + dbBytes
     const free = freeBytes(target)
     if (free !== null && free < bytes * 1.2 + 10 * 1048576) fail('no_space', '目的地可用空間不足（需要約 ' + Math.ceil((bytes * 1.2) / 1048576 + 10) + ' MB）。')
     const snapshot = files.map(f => f.rel + ':' + f.size).join('|')
@@ -624,18 +747,66 @@ export class DataCenter {
         if (new RegExp('^' + DEFAULT_DIRECTORIES.reviewHistory + '/index/[0-9a-f]{64}\\.json$').test(f.rel)) { let ids: any = null; try { ids = JSON.parse(b.toString('utf8')) } catch {} if (!Array.isArray(ids)) fail('verify_failed', '審核索引無法讀取（' + f.rel + '）') }
         if (++done % 25 === 0 || done === files.length) progress({ phase: 'verify', done, total: files.length, message: '正在驗證 ' + done + ' / ' + files.length + ' 個檔案…' })
       }
+      // The review history database: Backup API copy, then integrity, row count and every row's size and CRC compared.
+      let dbRows = 0, dbFingerprint = ''
+      if (dbFrom && fs.existsSync(dbFrom)) {
+        progress({ phase: 'copy', done: files.length, total: files.length, message: '正在以 SQLite 備份 API 複製審核歷程資料庫…' })
+        const r = await copyDatabase(dbFrom, path.join(target, DEFAULT_DIRECTORIES.reviewHistory, dbName))
+        dbRows = r.rows; dbFingerprint = r.fingerprint; records += r.rows
+        progress({ phase: 'verify', done: files.length, total: files.length, message: '已驗證審核歷程資料庫（' + r.rows + ' 筆）。' })
+      }
       // Nothing may have written to the source meanwhile (the caller stopped every writer; this proves it).
       const again: string[] = []
-      for (const s of sources) for (const f of await listFiles(s.from)) again.push(s.to + '/' + f.rel + ':' + f.size)
+      for (const s of sources) for (const f of await listFiles(s.from, [], '', { links: 0 }, s.name === 'reviewHistory' ? live : new Set())) again.push(s.to + '/' + f.rel + ':' + f.size)
       if (again.join('|') !== snapshot) fail('source_changed', '搬移期間來源資料有變動，為避免遺漏已中止')
-      const origin = { storageId: this.manifest!.storageId, migratedAt: new Date().toISOString() }
-      await writeJsonAtomic(path.join(target, MANIFEST_FILE), newManifest(this.deps.version, { origin }), { exclusive: true })
+      if (dbFrom && fs.existsSync(dbFrom) && databaseFingerprint(dbFrom).fingerprint !== dbFingerprint) fail('source_changed', '搬移期間審核歷程資料庫有變動，為避免遺漏已中止')
+      // A move keeps the data center's identity (storageId) and format; only the place changes.
+      const src = this.manifest!
+      await writeJsonAtomic(path.join(target, MANIFEST_FILE), { ...newManifest(this.deps.version, { storageId: src.storageId, engine: this.engine === 'sqlite' ? 'sqlite' : 'json', ...(this.engine === 'json' ? { reviewHistory: DEFAULT_DIRECTORIES.reviewHistory } : {}) }), createdAt: src.createdAt, movedAt: new Date().toISOString(), ...(src.storage ? { storage: src.storage, compression: src.compression } : {}), ...(src.historyMigration ? { historyMigration: src.historyMigration } : {}) }, { exclusive: true })
       fs.rmSync(path.join(target, JOURNAL_FILE), { force: true })
-      return { files: files.length, bytes, records }
+      return { files: files.length + (dbRows || (dbFrom && fs.existsSync(dbFrom)) ? 1 : 0), bytes, records }
     } catch (e) {
       // Only what this copy created: the listed directories and the journal; then the folder itself if this created it.
       try { this.clearIncomplete(target); if (!existed && !fs.readdirSync(target).length) fs.rmdirSync(target) } catch {}
       throw e
     }
   }
+}
+
+/** Row count and a fingerprint (every row's request ID, size, CRC and write time) of a database file, read only. */
+export function databaseFingerprint(file: string): { rows: number; fingerprint: string } {
+  const s = sqliteModule()
+  if (!s) fail('sqlite_unavailable', '這個執行環境沒有 node:sqlite，無法讀取審核歷程資料庫。')
+  const db = new s.DatabaseSync(file, { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT request_id, raw_size, raw_crc32, written_at FROM reviews ORDER BY request_id').all()
+    const h = createHash('sha256')
+    for (const r of rows) h.update(r.request_id + ':' + r.raw_size + ':' + r.raw_crc32 + ':' + r.written_at + '\n')
+    return { rows: rows.length, fingerprint: rows.length + ':' + h.digest('hex') }
+  } finally { db.close() }
+}
+/**
+ * Copies a review history database with the SQLite Backup API into `dest` (which must not exist), then checks the copy:
+ * integrity_check ok and the same rows (request ID, size, CRC, write time) as the source. A failed copy is removed.
+ */
+export async function copyDatabase(source: string, dest: string, options: { compare?: boolean } = {}): Promise<{ rows: number; fingerprint: string }> {
+  const s = sqliteModule()
+  if (!s) fail('sqlite_unavailable', '這個執行環境沒有 node:sqlite，無法複製審核歷程資料庫。')
+  if (fs.existsSync(dest)) fail('exists', '目的地已有審核歷程資料庫，未覆蓋。')
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  const tmp = dest + '.' + randomUUID().slice(0, 8) + '.tmp'
+  const db = new s.DatabaseSync(source, { timeout: 5000 })
+  try {
+    await backupDatabase(db, tmp)
+    const check = await integrityOf(tmp)
+    if (check.length !== 1 || check[0] !== 'ok') fail('verify_failed', '審核歷程資料庫的複本未通過完整性檢查')
+    // With every writer stopped (move, restore) the copy must equal the source row by row; a backup taken while
+    // writers continue is a consistent snapshot of some moment, checked for integrity only.
+    const b = databaseFingerprint(tmp)
+    if (options.compare !== false && databaseFingerprint(source).fingerprint !== b.fingerprint) fail('verify_failed', '審核歷程資料庫的複本內容與來源不一致')
+    // The copy is a single file (the Backup API writes no WAL into it); rename it into place.
+    for (const x of ['-wal', '-shm']) fs.rmSync(tmp + x, { force: true })
+    fs.renameSync(tmp, dest)
+    return b
+  } finally { try { db.close() } catch {} for (const x of ['', '-wal', '-shm', '-journal']) try { fs.rmSync(tmp + x, { force: true }) } catch {} }
 }

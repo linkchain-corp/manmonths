@@ -827,3 +827,5 @@ html.light .drag-src{filter:drop-shadow(0 6px 14px rgba(0,0,0,.18))}
 #dcApplyStatus{font-size:12px;overflow-wrap:anywhere}#dcApplyStatus:empty{display:none}
 .dc-modes input[type=radio]{width:auto;min-height:0;margin:3px 0 0;padding:0;flex:none}.dc-modes label>span{flex:1;min-width:0}
 .dc-bad{color:var(--bad)}.dc-warn{color:var(--warn)}
+.dc-history{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px;font-size:12px}.dc-history>div>label{display:block;font-size:12px;margin:8px 0 4px}
+.dc-history .row{flex-wrap:nowrap}.dc-history select,.dc-history input{min-width:0;flex:1}.dc-history>p{margin:4px 0;overflow-wrap:anywhere;white-space:pre-line}

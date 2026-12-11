@@ -1882,14 +1882,76 @@ function renderDataCenter(){
   $('dcSchema').title=dc.storageId||''
   const s=dc.stats
   $('dcSettings').textContent=s?s.settingsFiles+' 個檔案':'—'
-  $('dcRecords').textContent=s?s.historyRecords.toLocaleString()+' 筆':'—'
+  $('dcRecords').textContent=s&&s.historyRecords!=null?s.historyRecords.toLocaleString()+' 筆':dc.history?.error?'無法讀取（'+dc.history.error+'）':'—'
   $('dcBytes').textContent=s&&s.bytes!=null?sizeText(s.bytes)+'（'+fullTime(s.measuredAt)+' 計算）':'尚未計算'
   $('dcMeasure').disabled=dc.state!=='ready';$('dcOpen').disabled=dc.state!=='ready'
   $('dcNotice').hidden=!dc.notice;$('dcNotice').textContent=dc.notice||''
   $('dataCenterAlert').hidden=dc.state!=='unavailable';$('dataCenterAlertText').textContent=dc.state==='unavailable'?(dc.error?.message||'')+' 設定與審核歷程暫時無法讀取或儲存；TFS 查詢仍可使用。':''
   if(!$('dcPath').value&&document.activeElement!==$('dcPath'))$('dcPath').value=dc.root||''
+  renderHistoryStorage()
 }
-async function loadDataCenter(){try{dc=await bridge.request('dataCenter.status');renderDataCenter()}catch(e){$('dcState').textContent='無法讀取資料中心狀態：'+(e.message||'未知錯誤')}}
+// v0.6.1: the review history in SQLite. Figures come from structured columns and file sizes (worker caches 15 s).
+let dcHistoryBusy=false
+const MIGRATION_TEXT={idle:'',waiting:'等待中',running:'轉換中…',done:'已完成',failed:'失敗'}
+function renderHistoryStorage(){
+  const h=dc.history,sqlite=dc.engine==='sqlite',ready=dc.state==='ready'
+  $('dcEngine').textContent=!dc.engine?'—':sqlite?'SQLite（逐筆自適應 Gzip 壓縮）'+(dc.historyMigration?'；'+fullTime(dc.historyMigration.at)+' 由 JSON 轉換 '+Number(dc.historyMigration.records).toLocaleString()+' 筆':''):'JSON（v0.6.0 格式）'+(dc.readOnly?'':'，將自動轉換為 SQLite')
+  $('dcSaving').textContent=h&&h.rawBytes!=null?(h.records?'原始 '+sizeText(h.rawBytes)+' → 儲存 '+sizeText(h.bodyBytes)+(h.saving!=null?'（節省 '+Math.round(h.saving*100)+'%）':'')+'；Gzip '+h.gzipRows.toLocaleString()+' 筆、未壓縮 '+h.plainRows.toLocaleString()+' 筆':'尚無紀錄'):sqlite?'—':'未壓縮（JSON）'
+  $('dcDbSize').textContent=h&&h.dbBytes!=null?sizeText(h.dbBytes+h.walBytes)+'（主檔 '+sizeText(h.dbBytes)+' + WAL '+sizeText(h.walBytes)+'）':'—'
+  const legacy=dc.stats?.legacyBytes
+  $('dcLegacy').textContent=!sqlite?'—':legacy==null?'按「計算」後顯示':legacy?sizeText(legacy)+'（保留未刪除，可作為退回備份）':'無'
+  const warn=[]
+  if(h?.outbox)warn.push(h.outbox+' 筆審核歷程暫存在待寫入區（資料庫忙碌或無法寫入），會自動重試；完成前請勿刪除審核歷程資料夾內的 outbox。')
+  if(h?.conflicts)warn.push(h.conflicts+' 筆回報與既有紀錄不一致，未寫入，已另存於審核歷程資料夾內的 conflicts。')
+  if(h?.quarantined)warn.push(h.quarantined+' 筆損壞的資料已隔離到審核歷程資料夾內的 quarantine，並已由可用的來源重建。')
+  if(h?.error)warn.push('審核歷程資料庫無法開啟（'+h.error+'）；送出審核暫停，請重新整理狀態或聯絡維護者。')
+  if(dc.cloud)warn.push('資料中心位在 '+dc.cloud+' 同步資料夾內：同步程式可能在寫入時鎖定或複製資料庫檔案，建議改用不同步的本機資料夾。')
+  const m=dc.migration
+  if(!sqlite&&m?.state==='failed')warn.push('審核歷程轉換失敗：'+m.message+' 原有資料未變動，仍以 JSON 使用中；可按「立即轉換」重試。')
+  $('dcHistoryNotice').hidden=!warn.length;$('dcHistoryNotice').textContent=warn.join('\n');$('dcHistoryNotice').style.whiteSpace='pre-line'
+  $('dcHistory').hidden=!ready||!dc.engine
+  $('dcMigrateBox').hidden=sqlite||dc.readOnly
+  $('dcMigration').textContent=sqlite?'':'審核歷程仍是 v0.6.0 的 JSON 格式。沒有送出或回報寫入時會自動轉換（轉換期間暫停送出，完成並驗證後才切換；JSON 原檔保留）。'+(m&&m.state!=='idle'?'\n狀態：'+MIGRATION_TEXT[m.state]+(m.message&&m.state!=='running'?'——'+m.message:''):'')
+  $('dcBackupBox').hidden=!sqlite
+  if(!$('dcExportPath').value&&document.activeElement!==$('dcExportPath'))$('dcExportPath').value=dc.exportSuggestion||''
+  paintHistoryButtons()
+}
+function paintHistoryButtons(){
+  const busy=dcHistoryBusy||dcApplying||!!dc?.busy,ro=!!dc?.readOnly
+  $('dcMigrate').disabled=busy||ro;$('dcBackup').disabled=busy||ro;$('dcExport').disabled=busy
+  $('dcRestore').disabled=busy||ro||!$('dcBackupList').value
+}
+async function loadBackups(){
+  if(dc?.engine!=='sqlite')return
+  try{
+    const r=await bridge.request('history.backups'),sel=$('dcBackupList'),keep=sel.value
+    sel.replaceChildren(...(r.backups.length?r.backups.map(b=>{const o=node('option',fullTime(b.at)+'　'+(b.rows!=null?b.rows.toLocaleString()+' 筆':'無法讀取')+'　'+sizeText(b.bytes));o.value=b.name;o.title=b.name;return o}):[Object.assign(node('option','（沒有備份）'),{value:''})]))
+    if(keep&&[...sel.options].some(o=>o.value===keep))sel.value=keep
+  }catch{}
+  paintHistoryButtons()
+}
+async function historyTask(label,fn){
+  if(dcHistoryBusy)return
+  dcHistoryBusy=true;paintHistoryButtons();$('dcHistoryStatus').textContent=label
+  try{$('dcHistoryStatus').textContent=await fn()}
+  catch(e){$('dcHistoryStatus').textContent='未完成：'+(e.message||'未知錯誤')}
+  finally{dcHistoryBusy=false;showDcProgress(null);await loadDataCenter();await loadBackups()}
+}
+$('dcBackupList').onchange=()=>{restoreArmed=0;$('dcRestore').textContent='還原';paintHistoryButtons()}
+$('dcMigrate').onclick=()=>historyTask('正在轉換審核歷程…',async()=>{const r=await bridge.request('history.migrate',{},{timeoutMs:3600000});return r.ok?'審核歷程已轉換為 SQLite。':'尚未轉換：'+(r.message||MIGRATION_TEXT[r.state]||'未知原因')})
+$('dcBackup').onclick=()=>historyTask('正在建立備份…',async()=>{const r=await bridge.request('history.backup',{},{timeoutMs:600000});return '已建立備份 '+r.name+'（'+r.rows.toLocaleString()+' 筆，'+sizeText(r.bytes)+'，完整性檢查通過）。'})
+let restoreArmed=0
+$('dcRestore').onclick=()=>{
+  const name=$('dcBackupList').value;if(!name)return
+  if(Date.now()-restoreArmed>8000){restoreArmed=Date.now();$('dcRestore').textContent='確定還原？';$('dcHistoryStatus').textContent='再按一次「確定還原？」即以這份備份取代目前的審核歷程（目前的資料庫會改名保留）。';setTimeout(()=>{if(Date.now()-restoreArmed>=8000)$('dcRestore').textContent='還原'},8100);return}
+  restoreArmed=0;$('dcRestore').textContent='還原'
+  historyTask('正在還原…',async()=>{const r=await bridge.request('history.restore',{name},{timeoutMs:600000});return r.ok?'已還原 '+r.value.rows.toLocaleString()+' 筆。'+(r.value.replaced?'原本的資料庫保留為 '+r.value.replaced+'。':''):'未還原：'+r.message})
+}
+$('dcExport').onclick=()=>{
+  const path=$('dcExportPath').value.trim();if(!path)return
+  historyTask('正在匯出…',async()=>{const r=await bridge.request('history.exportJson',{path},{timeoutMs:3600000});if(!r.ok)return '未匯出：'+r.message;$('dcExportPath').value='';return '已匯出到 '+r.value.path+'：審核歷程 '+r.value.records.toLocaleString()+' 筆，已用 v0.6.0 格式逐筆驗證。目前的資料未變更。'})
+}
+async function loadDataCenter(){try{dc=await bridge.request('dataCenter.status');renderDataCenter();if(String(dc.backups)!==$('dcBackupList').dataset.count){$('dcBackupList').dataset.count=String(dc.backups);loadBackups()}}catch(e){$('dcState').textContent='無法讀取資料中心狀態：'+(e.message||'未知錯誤')}}
 function clearDcCheck(){dcChecked=null;$('dcResult').hidden=true;$('dcModes').hidden=true;$('dcModeList').replaceChildren();$('dcApply').disabled=true}
 function paintDcApply(){$('dcApply').disabled=dcApplying||!dcChecked||!dcChecked.modes.length||!!dcChecked.blocker||!$('dcModeList').querySelector('input:checked')||$('dcPath').value.trim()!==dcChecked.input}
 $('dcPath').oninput=()=>{if(dcChecked)clearDcCheck();$('dcApplyStatus').textContent=''}
@@ -1948,7 +2010,7 @@ function showDcProgress(b){
   const bar=$('dcBar');if(b.total){bar.max=b.total;bar.value=b.done}else bar.removeAttribute('value')
   $('dcProgressText').textContent=b.message||''
 }
-bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b)})
+bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b);paintHistoryButtons()})
 // Another location is in use now: everything portable is read again from it.
 bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await reloadPortable()})
 async function reloadPortable(){

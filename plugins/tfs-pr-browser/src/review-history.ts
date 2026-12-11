@@ -5,34 +5,21 @@ import * as childProcesses from 'node:child_process'
 
 export type ReviewIssue = { severity: 'critical' | 'high' | 'medium' | 'low'; title: string }
 
-export const createReviewHistory = (root: string) => reviewHistoryStore(root, { fs: filesystem, path: paths, crypto: cryptography, cp: childProcesses })
+export const createReviewHistory = (root: string) => reviewHistoryStore(root, { fs: filesystem, path: paths, crypto: cryptography, cp: childProcesses, model: reviewModel(cryptography, filesystem, paths) })
 
-/** Durable, local review history. Serialized into the relay: keep this factory self-contained. */
-export function reviewHistoryStore(root: string, modules?: { fs: any; path: any; crypto: any; cp?: any }) {
-  const fs = modules?.fs ?? require('node:fs'), path = modules?.path ?? require('node:path'), crypto = modules?.crypto ?? require('node:crypto')
+/**
+ * The meaning of a review record, shared by the v0.6.0 JSON store and the v0.6.1 SQLite store: how one event
+ * (a dispatch ledger entry or what a relay knows of one request) becomes a snapshot, how snapshots merge into the
+ * durable record (appliedEvents makes a merge idempotent), and what a relay directory holds for one request.
+ * Serialized into the relay with Function.prototype.toString(): self-contained, no outer names.
+ */
+export function reviewModel(crypto: any, fs?: any, path?: any) {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const phases = ['accepted', 'reviewing', 'needs_confirmation', 'completed', 'failed']
   const states = ['queued', 'sending', 'accepted', 'failed', 'rejected', 'expired', 'unknown']
-  const p = (...v: string[]) => path.join(root, ...v)
   const hash = (v: any) => crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex')
   const read = (file: string): any => { try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null } }
   const names = (dir: string): string[] => { try { return fs.readdirSync(dir) } catch { return [] } }
-  const atomic = (file: string, value: any) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const tmp = file + '.' + crypto.randomUUID() + '.tmp'
-    try {
-      const fd = fs.openSync(tmp, 'wx')
-      try { fs.writeFileSync(fd, JSON.stringify(value, null, 1)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-      fs.renameSync(tmp, file)
-    } finally { try { fs.rmSync(tmp, { force: true }) } catch {} }
-  }
-  let lastError: any = null
-  const error = (operation: string, e: any) => {
-    // Never log input, raw Bot text, URLs or exception messages (which may carry credentials).
-    lastError = { at: new Date().toISOString(), operation, code: String(e?.code || 'history_error') }
-    console.error('[TFSPR review-history] ' + JSON.stringify(lastError))
-    try { fs.mkdirSync(root, { recursive: true }); fs.appendFileSync(p('errors.jsonl'), JSON.stringify(lastError) + '\n') } catch {}
-  }
   const text = (v: any) => typeof v === 'string' && v ? v.slice(0, 500) : null
   const date = (v: any) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null
   const sha = (v: any) => /^[0-9a-f]{40}$/i.test(String(v)) ? String(v).toLowerCase() : null
@@ -174,6 +161,92 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
     r.appliedEvents.push(e.id)
     return r
   }
+  /** A stored record in the shape v0.6.0 keeps (schemaVersion 1, the arrays merge needs). */
+  const valid = (r: any, id?: string) => r?.schemaVersion === 1 && (id === undefined || r.requestId === id) && UUID.test(String(r?.requestId)) && Array.isArray(r.appliedEvents) && Array.isArray(r.legacyReplies) && Array.isArray(r.sources)
+  /** One event per distinct snapshot: the same snapshot seen again is the same event (idempotent). */
+  const eventOf = (input: any, source: string) => { const s = snapshot(input, source); return { id: hash(s), createdAt: new Date().toISOString(), snapshot: s } }
+  /** The query() row: the record plus the counts the UI reads. */
+  const withCounts = (r: any) => {
+    const counts = r.issues ? r.issues.reduce((c: any, i: any) => { c[i.severity]++; return c }, { critical: 0, high: 0, medium: 0, low: 0 }) : r.legacyCounts
+    return { ...r, issueCounts: counts, issueTotal: r.issues ? r.issues.length : r.legacyTotal ?? (counts && Object.keys(counts).length === 4 ? Object.values(counts).reduce((a: any, b: any) => a + b, 0) : null) }
+  }
+  const matches = (r: any, filter: any) => !Object.entries(filter).some(([k, v]) => r[k === 'sourceSha' ? 'sentSourceSha' : k === 'targetSha' ? 'sentTargetSha' : k] !== v)
+  const order = (a: any, b: any) => String(b.sentAt || '').localeCompare(String(a.sentAt || '')) || a.requestId.localeCompare(b.requestId)
+  /** Request IDs a relay directory holds data for. */
+  const relayIds = (dir: string) => {
+    const ids = new Set<string>()
+    for (const sub of ['queue', 'claimed', 'done', 'results', 'tracking', 'reports']) for (const n of names(path.join(dir, sub))) if (UUID.test(n.slice(0, -5)) && n.endsWith('.json')) ids.add(n.slice(0, -5).toLowerCase())
+    for (const n of names(path.join(dir, 'replies'))) {
+      if (!/^msg_[a-z0-9]+\.json$/i.test(n)) continue
+      const list = read(path.join(dir, 'replies', n))
+      for (const r of Array.isArray(list) ? list : []) if (UUID.test(String(r?.requestId))) ids.add(String(r.requestId).toLowerCase())
+    }
+    return ids
+  }
+  /** Everything a relay directory knows about one request, or null when it cannot be tied to one dispatch identity. `saved`: the stored record, if any. */
+  const relayInput = (dir: string, id: string, saved: any): any => {
+    const candidates = ['done', 'claimed', 'queue', 'tracking'].map(sub => read(path.join(dir, sub, id + '.json'))).filter(v => v?.requestId === id)
+    if (saved?.schemaVersion === 1 && saved.requestId === id && saved.prUrl && saved.botId) candidates.push({ requestId: id, prUrl: saved.prUrl, prId: saved.prId, prKey: saved.prKey, botId: saved.botId, botName: saved.botName, collection: saved.collection, collectionId: saved.collectionId, projectId: saved.projectId, repositoryId: saved.repositoryId, sha: saved.sentSourceSha, targetSha: saved.sentTargetSha, at: saved.sentAt, state: saved.dispatchState, messageId: saved.messageId })
+    const req = candidates.find(v => v.prUrl && v.botId), res = read(path.join(dir, 'results', id + '.json')), tracking = read(path.join(dir, 'tracking', id + '.json'))
+    if (!req || res && res.requestId !== id || req?.messageId && res?.messageId && req.messageId !== res.messageId) return null
+    if (candidates.some(v => v.prUrl && v.prUrl !== req.prUrl || v.botId && v.botId !== req.botId)) return null
+    const messageId = res?.messageId || req.messageId || candidates.find(v => v.messageId)?.messageId
+    if (tracking?.messageId && messageId && tracking.messageId !== messageId) return null
+    const replies = /^msg_[a-z0-9]+$/i.test(String(messageId)) ? read(path.join(dir, 'replies', messageId + '.json')) : []
+    const reports = read(path.join(dir, 'reports', id + '.json'))
+    return { ...req, ...(res || {}), at: req.at || req.sentAt || res?.at, updatedAt: res?.at || req.updatedAt || req.sentAt,
+      state: res?.state || req.state || (fs.existsSync(path.join(dir, 'queue', id + '.json')) ? 'queued' : null),
+      messageId, chatId: tracking?.chatId, timedOutAt: tracking?.timedOutAt, agentState: tracking?.state, replies: Array.isArray(replies) ? replies : [], reports: Array.isArray(reports) ? reports : [] }
+  }
+  /**
+   * Request IDs of a relay directory whose data the durable record already holds, so its relay files may be cleaned.
+   * `blocked`: requests with an event not applied yet (null: an unreadable one, which could belong to any request).
+   * Not covered either: a missing or unreadable record, data that cannot be tied to one dispatch, or any
+   * reply/result/chat/timeout the record does not have yet.
+   */
+  const coverage = (dir: string, blocked: Set<string> | null, recordOf: (id: string) => any) => {
+    const covered = new Set<string>()
+    if (!blocked) return covered
+    for (const id of relayIds(dir)) {
+      if (blocked.has(id)) continue
+      const r = recordOf(id), input = relayInput(dir, id, r)
+      if (!input || r?.schemaVersion !== 1 || r.requestId !== id || !Array.isArray(r.legacyReplies)) continue
+      const has = (replyId: any) => r.legacyReplies.find((x: any) => x.id === text(replyId))
+      if (input.state && states.includes(input.state) && !r.dispatchState) continue
+      if (input.messageId && /^msg_[a-z0-9]+$/i.test(String(input.messageId)) && r.messageId !== input.messageId) continue
+      if (UUID.test(String(input.chatId)) && !r.chatId || date(input.timedOutAt) && !r.timedOutAt) continue
+      if (!input.replies.filter((x: any) => x?.requestId === id && text(x.id)).every((x: any) => has(x.id))) continue
+      if (!input.reports.filter((x: any) => x && text(x.replyId)).every((x: any) => { const y = has(x.replyId); return y && (y.review || y.failureDetail || y.reportError) })) continue
+      covered.add(id)
+    }
+    return covered
+  }
+  return { UUID, states, hash, read, names, text, date, snapshot, empty, merge, valid, eventOf, withCounts, matches, order, relayIds, relayInput, coverage }
+}
+
+/** Durable, local review history (v0.6.0 JSON layout). Serialized into the relay: keep this factory self-contained. */
+export function reviewHistoryStore(root: string, modules?: { fs: any; path: any; crypto: any; cp?: any; model?: any }) {
+  const fs = modules?.fs ?? require('node:fs'), path = modules?.path ?? require('node:path'), crypto = modules?.crypto ?? require('node:crypto')
+  // The model must be given when this function is serialized on its own (it has no outer names).
+  const m: ReturnType<typeof reviewModel> = modules?.model ?? reviewModel(crypto, fs, path)
+  const { UUID, hash, read, names, merge, empty } = m
+  const p = (...v: string[]) => path.join(root, ...v)
+  const atomic = (file: string, value: any) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp'
+    try {
+      const fd = fs.openSync(tmp, 'wx')
+      try { fs.writeFileSync(fd, JSON.stringify(value, null, 1)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+      fs.renameSync(tmp, file)
+    } finally { try { fs.rmSync(tmp, { force: true }) } catch {} }
+  }
+  let lastError: any = null
+  const error = (operation: string, e: any) => {
+    // Never log input, raw Bot text, URLs or exception messages (which may carry credentials).
+    lastError = { at: new Date().toISOString(), operation, code: String(e?.code || 'history_error') }
+    console.error('[TFSPR review-history] ' + JSON.stringify(lastError))
+    try { fs.mkdirSync(root, { recursive: true }); fs.appendFileSync(p('errors.jsonl'), JSON.stringify(lastError) + '\n') } catch {}
+  }
   const recordFile = (id: string) => p('records', id + '.json')
   const indexFile = (key: string) => p('index', hash(key) + '.json')
   const indexKeys = (r: any) => [r.prUrl && 'url:' + r.prUrl, r.prKey && 'key:' + r.prKey].filter(Boolean) as string[]
@@ -226,7 +299,7 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
   }
   const load = (id: string): any => {
     const r = read(recordFile(id))
-    if (r?.schemaVersion === 1 && r.requestId === id && Array.isArray(r.appliedEvents) && Array.isArray(r.legacyReplies) && Array.isArray(r.sources)) return r
+    if (m.valid(r, id)) return r
     if (!fs.existsSync(recordFile(id))) return empty(id)
     error('corrupt_record', { code: 'corrupt_record' })
     const events = names(p('journal', id)).filter(n => n.endsWith('.json')).map(n => read(p('journal', id, n))).filter(e => e?.snapshot?.requestId === id).sort((a, b) => Number.isInteger(a.sequence) && Number.isInteger(b.sequence) ? a.sequence - b.sequence : a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
@@ -268,7 +341,7 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
   }
   const ingest = (input: any, source = 'dispatch') => {
     try {
-      const s = snapshot(input, source), id = hash(s)
+      const s = m.snapshot(input, source), id = hash(s)
       if (!fs.existsSync(p('journal', s.requestId, id + '.json')) || fs.existsSync(p('pending', id + '.json'))) {
         const e = { id, createdAt: new Date().toISOString(), snapshot: s }
         memoryPending.set(id, e)
@@ -278,70 +351,28 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
     } catch (e: any) { error('enqueue', e); return false }
   }
   const migrations: Record<string, any> = {}
-  /** Request IDs a relay directory holds data for. */
-  const relayIds = (dir: string) => {
-    const ids = new Set<string>()
-    for (const sub of ['queue', 'claimed', 'done', 'results', 'tracking', 'reports']) for (const n of names(path.join(dir, sub))) if (UUID.test(n.slice(0, -5)) && n.endsWith('.json')) ids.add(n.slice(0, -5).toLowerCase())
-    for (const n of names(path.join(dir, 'replies'))) {
-      if (!/^msg_[a-z0-9]+\.json$/i.test(n)) continue
-      const list = read(path.join(dir, 'replies', n))
-      for (const r of Array.isArray(list) ? list : []) if (UUID.test(String(r?.requestId))) ids.add(String(r.requestId).toLowerCase())
-    }
-    return ids
-  }
-  /** Everything a relay directory knows about one request, or null when it cannot be tied to one dispatch identity. */
-  const relayInput = (dir: string, id: string): any => {
-    const candidates = ['done', 'claimed', 'queue', 'tracking'].map(sub => read(path.join(dir, sub, id + '.json'))).filter(v => v?.requestId === id)
-    const saved = read(recordFile(id))
-    if (saved?.schemaVersion === 1 && saved.requestId === id && saved.prUrl && saved.botId) candidates.push({ requestId: id, prUrl: saved.prUrl, prId: saved.prId, prKey: saved.prKey, botId: saved.botId, botName: saved.botName, collection: saved.collection, collectionId: saved.collectionId, projectId: saved.projectId, repositoryId: saved.repositoryId, sha: saved.sentSourceSha, targetSha: saved.sentTargetSha, at: saved.sentAt, state: saved.dispatchState, messageId: saved.messageId })
-    const req = candidates.find(v => v.prUrl && v.botId), res = read(path.join(dir, 'results', id + '.json')), tracking = read(path.join(dir, 'tracking', id + '.json'))
-    if (!req || res && res.requestId !== id || req?.messageId && res?.messageId && req.messageId !== res.messageId) return null
-    if (candidates.some(v => v.prUrl && v.prUrl !== req.prUrl || v.botId && v.botId !== req.botId)) return null
-    const messageId = res?.messageId || req.messageId || candidates.find(v => v.messageId)?.messageId
-    if (tracking?.messageId && messageId && tracking.messageId !== messageId) return null
-    const replies = /^msg_[a-z0-9]+$/i.test(String(messageId)) ? read(path.join(dir, 'replies', messageId + '.json')) : []
-    const reports = read(path.join(dir, 'reports', id + '.json'))
-    return { ...req, ...(res || {}), at: req.at || req.sentAt || res?.at, updatedAt: res?.at || req.updatedAt || req.sentAt,
-      state: res?.state || req.state || (fs.existsSync(path.join(dir, 'queue', id + '.json')) ? 'queued' : null),
-      messageId, chatId: tracking?.chatId, timedOutAt: tracking?.timedOutAt, agentState: tracking?.state, replies: Array.isArray(replies) ? replies : [], reports: Array.isArray(reports) ? reports : [] }
-  }
   const migrateRelay = (dir: string) => {
     let imported = 0, unassociated = 0
-    for (const id of relayIds(dir)) {
-      const input = relayInput(dir, id)
+    for (const id of m.relayIds(dir)) {
+      const input = m.relayInput(dir, id, read(recordFile(id)))
       if (!input) { unassociated++; continue }
       if (ingest(input, 'relay:' + path.basename(dir))) imported++
     }
     migrations[path.basename(dir)] = { at: new Date().toISOString(), imported, unassociated }
     return { imported, unassociated }
   }
-  /**
-   * Request IDs of a relay directory whose data the durable record already holds, so its relay files may be cleaned.
-   * Not covered: a pending or isolated event of this request (also another process's), a missing or unreadable
-   * record, data that cannot be tied to one dispatch, or any reply/result/chat/timeout the record does not have yet.
-   */
-  const coverage = (dir: string) => {
-    const covered = new Set<string>(), blocked = new Set<string>()
+  /** Pending and isolated events of this process and others block their request; an unreadable one blocks all. */
+  const blockedIds = (): Set<string> | null => {
+    const blocked = new Set<string>()
     for (const e of memoryPending.values()) blocked.add(e.snapshot.requestId)
     for (const sub of ['pending', 'conflicts']) for (const n of names(p(sub)).filter(n => n.endsWith('.json'))) {
       const id = read(p(sub, n))?.snapshot?.requestId
-      if (!UUID.test(String(id))) return covered // An unreadable event could belong to any request.
+      if (!UUID.test(String(id))) return null
       blocked.add(String(id).toLowerCase())
     }
-    for (const id of relayIds(dir)) {
-      if (blocked.has(id)) continue
-      const r = read(recordFile(id)), input = relayInput(dir, id)
-      if (!input || r?.schemaVersion !== 1 || r.requestId !== id || !Array.isArray(r.legacyReplies)) continue
-      const has = (replyId: any) => r.legacyReplies.find((x: any) => x.id === text(replyId))
-      if (input.state && states.includes(input.state) && !r.dispatchState) continue
-      if (input.messageId && /^msg_[a-z0-9]+$/i.test(String(input.messageId)) && r.messageId !== input.messageId) continue
-      if (UUID.test(String(input.chatId)) && !r.chatId || date(input.timedOutAt) && !r.timedOutAt) continue
-      if (!input.replies.filter((x: any) => x?.requestId === id && text(x.id)).every((x: any) => has(x.id))) continue
-      if (!input.reports.filter((x: any) => x && text(x.replyId)).every((x: any) => { const y = has(x.replyId); return y && (y.review || y.failureDetail || y.reportError) })) continue
-      covered.add(id)
-    }
-    return covered
+    return blocked
   }
+  const coverage = (dir: string) => m.coverage(dir, blockedIds(), (id: string) => read(recordFile(id)))
   const rebuildIndex = () => {
     let locked = false
     try {
@@ -367,12 +398,11 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
       if (!UUID.test(id) || !fs.existsSync(recordFile(id))) continue
       try {
         const r = load(id)
-        if (Object.entries(filter).some(([k, v]) => r[k === 'sourceSha' ? 'sentSourceSha' : k === 'targetSha' ? 'sentTargetSha' : k] !== v)) continue
-        const counts = r.issues ? r.issues.reduce((c: any, i: any) => { c[i.severity]++; return c }, { critical: 0, high: 0, medium: 0, low: 0 }) : r.legacyCounts
-        out.push({ ...r, issueCounts: counts, issueTotal: r.issues ? r.issues.length : r.legacyTotal ?? (counts && Object.keys(counts).length === 4 ? Object.values(counts).reduce((a: any, b: any) => a + b, 0) : null) })
+        if (!m.matches(r, filter)) continue
+        out.push(m.withCounts(r))
       } catch (e: any) { error('query_record', e) }
     }
-    return out.sort((a, b) => String(b.sentAt || '').localeCompare(String(a.sentAt || '')) || a.requestId.localeCompare(b.requestId))
+    return out.sort(m.order)
   }
   /**
    * Cheap change marker of one PR's records (index entry plus each record file's size and time), so a caller can keep
@@ -389,7 +419,19 @@ export function reviewHistoryStore(root: string, modules?: { fs: any; path: any;
       return ids.map((id: any) => { try { const s = fs.statSync(recordFile(String(id))); return id + ':' + s.size + ':' + s.mtimeMs } catch { return id + ':-' } }).join(',')
     } catch { return null }
   }
-  return { root, ingest, retry, migrateRelay, coverage, query, stamp, rebuildIndex, diagnostics:() => ({ root, pending: new Set([...names(p('pending')).map(n => n.replace(/\.json$/, '')), ...memoryPending.keys()]).size, conflicts: names(p('conflicts')).filter(n => n.endsWith('.json')).length, lastError, migrations }) }
+  /** v0.6.1 migration: every stored request ID, and records read by the same rules as query() (journal recovery included). */
+  const listIds = () => names(p('records')).filter(n => n.endsWith('.json') && UUID.test(n.slice(0, -5))).map(n => n.slice(0, -5).toLowerCase()).sort()
+  const records = (ids: string[]) => {
+    const out: any[] = [], failed: { requestId: string; code: string }[] = []
+    for (const id of ids) { try { const r = load(id); if (m.valid(r, id)) out.push(r); else failed.push({ requestId: id, code: 'invalid_record' }) } catch (e: any) { failed.push({ requestId: id, code: String(e?.code || 'unreadable') }) } }
+    return { records: out, failed }
+  }
+  return { root, engine: 'json' as const, ingest, retry, migrateRelay, coverage, query, stamp, rebuildIndex, listIds, records, diagnostics: () => ({ root, engine: 'json', pending: new Set([...names(p('pending')).map(n => n.replace(/\.json$/, '')), ...memoryPending.keys()]).size, conflicts: names(p('conflicts')).filter(n => n.endsWith('.json')).length, lastError, migrations }) }
+}
+
+/** The legacy store as a self-contained expression (`root => store`), for a generated script (relay.cjs, tests). */
+export function legacyStoreSource(): string {
+  return "(root) => (" + reviewHistoryStore.toString() + ")(root, { fs: require('node:fs'), path: require('node:path'), crypto: require('node:crypto'), cp: require('node:child_process'), model: (" + reviewModel.toString() + ")(require('node:crypto'), require('node:fs'), require('node:path')) })"
 }
 
 // ---- Shared result interface (worker side; not serialized into the relay). ----

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFile, execFileSync } from 'node:child_process'
-import { createReviewHistory, reviewHistoryStore } from '../src/review-history'
+import { createReviewHistory, legacyStoreSource } from '../src/review-history'
 import { registerBotDispatch } from '../src/bot-dispatch'
 import { cleanupRelay } from '../src/dispatch'
 
@@ -132,7 +132,7 @@ test('history: independent Node writers merge same-request phases without corrup
   try {
     f.h.ingest(entry(1))
     const script = join(f.root, 'writer.cjs')
-    writeFileSync(script, 'const store=(' + reviewHistoryStore.toString() + ')(process.argv[2]);store.ingest(JSON.parse(process.argv[3]));')
+    writeFileSync(script, 'const store=(' + legacyStoreSource() + ')(process.argv[2]);store.ingest(JSON.parse(process.argv[3]));')
     const node = execFileSync('C:/Windows/System32/where.exe', ['node.exe'], { encoding: 'utf8' }).split(/\r?\n/).find(s => existsSync(s.trim()))!.trim()
     const run = (n: number) => new Promise<number>(resolve => execFile(node, [script, f.dir, JSON.stringify(entry(1, { replies: [reply(1, n === 8 ? 'completed' : 'reviewing', n)] }))], { windowsHide: true }, (e: any) => resolve(e ? 1 : 0)))
     const codes = await Promise.all([3, 4, 5, 6, 7, 8].map(run))

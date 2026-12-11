@@ -13,11 +13,12 @@ import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
+import { migrateHistory, migration, backupHistory, listBackups, restoreHistory, exportJson, exportSuggestion, historyFigures, type HistoryHost } from './history-ops'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.6.0'
+export const VERSION = '0.6.1'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -209,7 +210,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('clipboard.write', async (input: any) => writeClipboard(String(input?.text ?? '')))
   orca.panels.handle('clipboard.writeSoul', async () => writeClipboard(DEFAULT_SOUL))
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
-    dispatcher: createDispatcher({ historyDir: () => dataCenter.historyDir() }), settings: store,
+    dispatcher: createDispatcher({ historyTarget: () => dataCenter.historyTarget() }), settings: store,
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.
@@ -223,7 +224,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       dispatcher.migrateHistory()
       const total = { results: 0, done: 0, replies: 0, temp: 0, tracking: 0, reports: 0, kept: 0 }
       for (const dir of dispatcher.relayDirs()) { const r = cleanupRelay(dir, Date.now(), undefined, history.coverage(dir)); for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += r[k] }
-      lastCleanup = { at: new Date().toISOString(), ...total }
+      // Daily: write the WAL back and cut it to its size limit (skipped when another process holds the database).
+      let checkpoint: any = null
+      if (history.engine === 'sqlite') try { checkpoint = (history as any).checkpoint('TRUNCATE') } catch (e: any) { checkpoint = { error: String(e?.code || 'busy') } }
+      lastCleanup = { at: new Date().toISOString(), ...total, checkpoint }
     } catch (e) { lastCleanup = { at: new Date().toISOString(), error: (e as Error).message } }
   }
   orca.panels.handle('cache.clear', async () => { engine.clearCaches(); engine.metrics.reset(); return { cleared: true } })
@@ -242,7 +246,61 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (h) { if (drain) h.retry(); const pending = h.diagnostics().pending; if (pending) return '審核歷程還有 ' + pending + ' 筆事件尚未寫入（檔案可能被占用），請稍後再試。' }
     return ''
   }
-  const dcStatus = async () => { await dcReady; return { ...dataCenter.status(), stats: await dataCenter.stats(), blocker: dataCenter.changing ? '' : switchBlocker(false) } }
+  // ---- v0.6.1 SQLite review history: figures, migration, backup, restore, v0.6.0 export ----------------------------
+  const historyHost: HistoryHost = { dataCenter, blocker: switchBlocker, closeHistory: () => dispatcher.closeHistory(), version: VERSION }
+  let figures: { at: number; value: any } | null = null
+  /** Counts and sizes from structured columns and file sizes only, at most every 15 seconds (never decodes a record). */
+  const historyNow = () => {
+    if (dataCenter.changing || dataCenter.engine !== 'sqlite') return null
+    if (figures && Date.now() - figures.at < 15000) return figures.value
+    let value: any = null
+    try { value = historyFigures(dispatcher.history) } catch (e) { dataCenter.logError('history_figures', e) }
+    if (!value && dispatcher.historyError()) value = { engine: 'sqlite', error: dispatcher.historyError() }
+    figures = { at: Date.now(), value }
+    return value
+  }
+  const dcStatus = async () => {
+    await dcReady
+    const history = historyNow(), stats = await dataCenter.stats()
+    if (stats && history && Number.isInteger(history.records)) stats.historyRecords = history.records
+    return { ...dataCenter.status(), stats, history, migration: { ...migration }, backups: dataCenter.engine === 'sqlite' ? listBackups(dataCenter).length : 0, exportSuggestion: exportSuggestion(dataCenter), blocker: dataCenter.changing ? '' : switchBlocker(false) }
+  }
+  const announce = async () => { figures = null; engine.clearCaches(); try { orca.panels.post('dataCenter.changed', await dcStatus() as any) } catch {} }
+  /** v0.6.0 data centers are converted when nothing writes (sends paused meanwhile); tried again every minute until done. */
+  let migrating: Promise<unknown> | null = null
+  const autoMigrate = () => {
+    if (migrating || !dataCenter.ready || dataCenter.readOnly || dataCenter.changing || dataCenter.engine !== 'json' || migration.state === 'failed') return migrating
+    return migrating = (async () => {
+      migration.state = 'running'; migration.message = '正在將審核歷程轉換為 SQLite…'
+      const r = await migrateHistory(historyHost)
+      if (r.ok && !r.already) { orca.log('[TFSPR] 審核歷程已轉換為 SQLite：' + r.report?.records + ' 筆'); figures = null; await announce() }
+      else if (!r.ok) { orca.log('[TFSPR] 審核歷程尚未轉換（' + r.code + '）'); try { orca.panels.post('dataCenter.changed', await dcStatus() as any) } catch {} }
+    })().finally(() => { migrating = null })
+  }
+  void dcReady.then(() => { const t = setTimeout(autoMigrate, 10000); (t as any).unref?.() })
+  timers.push(setInterval(autoMigrate, 60000))
+  orca.panels.handle('history.migrate', async () => {
+    await dcReady
+    if (dataCenter.engine !== 'json') return { ok: true, already: true }
+    // Started by the person: a failed attempt may be tried again.
+    if (migration.state === 'failed') migration.state = 'idle'
+    if (migrating) await migrating; else await autoMigrate()
+    return { ok: migration.state === 'done', state: migration.state, message: migration.message }
+  })
+  orca.panels.handle('history.backups', async () => { await dcReady; return { backups: listBackups(dataCenter) } })
+  orca.panels.handle('history.backup', async () => {
+    await dcReady
+    if (dataCenter.changing) throw new Error('已有一個資料儲存作業進行中。')
+    const r = await backupHistory(dataCenter, 'manual')
+    return { ...r, backups: listBackups(dataCenter) }
+  })
+  orca.panels.handle('history.restore', async (input: any) => {
+    await dcReady
+    const r = await restoreHistory(historyHost, String(input?.name ?? '').slice(0, 120))
+    if (r.ok) await announce()
+    return r
+  })
+  orca.panels.handle('history.exportJson', async (input: any) => { await dcReady; return exportJson(historyHost, String(input?.path ?? '').slice(0, 400)) })
   orca.panels.handle('dataCenter.status', async () => dcStatus())
   orca.panels.handle('dataCenter.measure', async () => { await dcReady; return { stats: await dataCenter.measure() } })
   orca.panels.handle('dataCenter.inspect', async (input: any) => { await dcReady; return { ...dataCenter.inspect(String(input?.path ?? '').slice(0, 400)), blocker: switchBlocker(false) } })
@@ -259,6 +317,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ready = loadBase(); await ready; void reviewCounter.refresh()
       void loadPrefs()
       try { dispatcher.migrateHistory() } catch (e) { dataCenter.logError('migrate_relay_history', e) }
+      figures = null; migration.state = 'idle'
       orca.panels.post('dataCenter.changed', await dcStatus() as any)
     }
     return result

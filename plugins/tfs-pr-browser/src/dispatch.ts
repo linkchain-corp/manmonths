@@ -4,6 +4,8 @@ import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { relayScript } from './relay'
 import { createReviewHistory } from './review-history'
+import { createSqliteHistory } from './review-store'
+import type { HistoryTarget } from './data-center'
 import { getBase } from './core'
 
 export const RELAY_TITLE = 'TFSPR-Bot-Relay'
@@ -125,6 +127,18 @@ export function legacyRelayDirs(env: NodeJS.ProcessEnv = process.env): { dir: st
   return [{ dir: relayV4Dir(env), chatMode: 'review' }, { dir: legacyRelayDir(env), chatMode: 'home' }]
 }
 
+/** The relay's runtime: Orca's own executable as Node (ELECTRON_RUN_AS_NODE=1, the worker's runtime) or, as a checked fallback, a system Node. */
+export type RelayRuntime = { kind: 'orca' | 'node'; exe: string; node: string; sqlite: boolean }
+/** Oldest Node whose node:sqlite needs no flag (DatabaseSync); the relay checks it again when it starts. */
+export const NODE_SQLITE_MIN = '22.13.0'
+/** Orca.exe candidates: the worker's own executable, the one next to the CLI, the default per-user install. */
+export function orcaExecutables(env: NodeJS.ProcessEnv = process.env, execPath = process.execPath, cli: string | null = resolveCli(env, existsSync, execPath)): string[] {
+  const list = [basename(execPath).toLowerCase() === 'orca.exe' ? execPath : '', cli ? join(dirname(cli), '..', '..', 'Orca.exe') : '', env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Programs', 'orca', 'Orca.exe') : '']
+  return [...new Set(list.filter(Boolean))]
+}
+/** Probes one runtime: runs a one-line check as Node and reads its Node version and whether node:sqlite opens. */
+export const PROBE = "let s=false;try{new (require('node:sqlite').DatabaseSync)(':memory:').close();s=true}catch{}process.stdout.write(JSON.stringify({node:process.versions.node,electron:process.versions.electron||null,sqlite:s}))"
+
 /** The plugin worker does not get ORCA_CLI_COMMAND; find this Orca's own CLI next to its executable first. */
 export function resolveCli(env: NodeJS.ProcessEnv = process.env, exists: (p: string) => boolean = existsSync, execPath = process.execPath): string | null {
   const candidates = [env.ORCA_CLI_COMMAND, join(dirname(execPath), 'resources', 'bin', 'orca.exe'), env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : '']
@@ -176,7 +190,7 @@ const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLo
  * `historyDir` (v0.6.0): where the review history lives now (the data center's pr-logs); '' while the data center
  * cannot be used or is moving, and then nothing is written to any history. Default: next to the relay directory.
  */
-export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv; sleep?: (ms: number) => Promise<void>; dir?: string; legacyDir?: string; legacyDirs?: { dir: string; chatMode: 'review' | 'home' }[]; historyDir?: () => string } = {}) {
+export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv; sleep?: (ms: number) => Promise<void>; dir?: string; legacyDir?: string; legacyDirs?: { dir: string; chatMode: 'review' | 'home' }[]; historyDir?: () => string; historyTarget?: () => HistoryTarget | null; probe?: (exe: string, env: NodeJS.ProcessEnv) => Promise<string>; execPath?: string } = {}) {
   const run = options.exec ?? exec
   const env = options.env ?? process.env
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
@@ -185,15 +199,26 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
   const legacyDir = legacies[legacies.length - 1].dir
   /** Where a relay that does not say otherwise (v0.5.x, or no historyDir in its config) writes the history. */
   const relayDefaultHistory = join(dirname(dir), 'review-history')
-  const historyDir = options.historyDir ?? (() => relayDefaultHistory)
-  let opened: { root: string; store: ReturnType<typeof createReviewHistory> } | null = null
+  // `historyDir` alone (tests, v0.6.0 callers) means the JSON history of that directory.
+  const historyTarget = options.historyTarget ?? (() => { const d = (options.historyDir ?? (() => relayDefaultHistory))(); return d ? { dir: d, engine: 'json' as const, file: '', codec: 'none' as const } : null })
+  type Store = ReturnType<typeof createReviewHistory> | ReturnType<typeof createSqliteHistory>
+  let opened: { key: string; root: string; target: HistoryTarget; store: Store } | null = null
+  let openError: { key: string; code: string; at: number } | null = null
+  /** Closes the open review history (the SQLite connection), e.g. before the data center restores or moves it. */
+  const closeHistory = () => { const o = opened; opened = null; openError = null; if (o && o.store.engine === 'sqlite') (o.store as any).close() }
   /** The review history of the current data center; undefined while it cannot be used (nothing is written then). */
-  const historyOf = () => {
-    const root = historyDir()
-    if (!root) return undefined
-    if (!opened || opened.root !== root) opened = { root, store: createReviewHistory(root) }
+  const historyOf = (): Store | undefined => {
+    const t = historyTarget()
+    if (!t) return undefined
+    const key = t.engine + '|' + t.dir + '|' + t.file
+    if (opened && opened.key === key && !(opened.store as any).closed) return opened.store
+    if (openError && openError.key === key && Date.now() - openError.at < 30000) return undefined
+    closeHistory()
+    try { opened = { key, root: t.dir, target: t, store: t.engine === 'sqlite' ? createSqliteHistory(t.dir, { file: t.file, writer: 'plugin', mode: 'worker', codec: t.codec }) : createReviewHistory(t.dir) } }
+    catch (e: any) { openError = { key, code: String(e?.code || 'open_failed'), at: Date.now() }; console.error('[TFSPR review-history] open failed ' + openError.code); return undefined }
     return opened.store
   }
+  const historyError = () => openError ? openError.code : ''
   /** Every relay directory this worker reads, newest protocol first. */
   const relayDirs = () => [dir, ...legacies.map(l => l.dir)]
   const migrateHistory = () => { const h = historyOf(); return h ? relayDirs().map(d => h.migrateRelay(d)) : [] }
@@ -259,13 +284,39 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     if (!existsSync(homes[0].path)) throw new CliError('Bot 工作區路徑不存在，未建立中繼。', 'bot_home')
     return String(homes[0].path)
   }
-  async function nodePath(): Promise<string> {
-    if (basename(process.execPath).toLowerCase() === 'node.exe') return process.execPath
-    const r = await run('C:/Windows/System32/where.exe', ['node.exe'], 8000)
-    const found = r.code === 0 ? r.stdout.split(/\r?\n/).map(s => s.trim()).find(s => /node\.exe$/i.test(s) && existsSync(s)) : undefined
-    if (!found) throw new CliError('找不到 Node.js（node.exe）。中繼需要 Node.js；未建立中繼、未送出。', 'no_node')
+  const probe = options.probe ?? ((exe: string, probeEnv: NodeJS.ProcessEnv) => new Promise<string>(resolve => execFile(exe, ['-e', PROBE], { env: probeEnv, windowsHide: true, timeout: 20000, encoding: 'utf8' }, (_e: any, out: string) => resolve(String(out || '')))))
+  let runtimeFound: Promise<RelayRuntime> | null = null
+  /**
+   * Where the relay runs. First Orca's own executable as Node (ELECTRON_RUN_AS_NODE=1: the same runtime as this worker,
+   * nothing for the person to install); a system Node only as a fallback, and only one whose node:sqlite works.
+   */
+  function relayRuntime(): Promise<RelayRuntime> {
+    const found = runtimeFound ??= (async () => {
+      const parse = (text: string) => { try { const v = JSON.parse(text.trim().split(/\r?\n/).pop() || ''); return typeof v?.node === 'string' ? v : null } catch { return null } }
+      for (const exe of orcaExecutables(env, options.execPath ?? process.execPath)) {
+        if (!existsSync(exe)) continue
+        const v = parse(await probe(exe, { ...env, ELECTRON_RUN_AS_NODE: '1' }))
+        if (v?.sqlite) return { kind: 'orca', exe, node: v.node, sqlite: true } as RelayRuntime
+      }
+      const candidates: string[] = basename(options.execPath ?? process.execPath).toLowerCase() === 'node.exe' ? [options.execPath ?? process.execPath] : []
+      const r = await run('C:/Windows/System32/where.exe', ['node.exe'], 8000)
+      if (r.code === 0) candidates.push(...r.stdout.split(/\r?\n/).map(s => s.trim()).filter(s => /node\.exe$/i.test(s) && existsSync(s)))
+      let old = ''
+      for (const exe of [...new Set(candidates)]) {
+        const v = parse(await probe(exe, env))
+        if (v?.sqlite && !versionBelow(v.node, NODE_SQLITE_MIN)) return { kind: 'node', exe, node: v.node, sqlite: true } as RelayRuntime
+        if (v) old = v.node
+      }
+      throw new CliError(old ? '找不到可執行中繼的環境：無法以 Orca 執行環境啟動，系統 Node.js ' + old + ' 也太舊（需要 ' + NODE_SQLITE_MIN + ' 以上，才有內建 SQLite）。未建立中繼、未送出。' : '找不到可執行中繼的環境（Orca 執行環境無法使用，也沒有 Node.js ' + NODE_SQLITE_MIN + ' 以上）。未建立中繼、未送出。', 'no_runtime')
+    })()
+    // A failed search is tried again next time (Orca may have been updated meanwhile).
+    found.catch(() => { if (runtimeFound === found) runtimeFound = null })
     return found
   }
+  /** PowerShell command of the relay terminal. Orca.exe is a GUI-subsystem program: piping its output makes PowerShell wait for it and show what it prints. */
+  const relayCommand = (rt: RelayRuntime) => rt.kind === 'orca'
+    ? "$env:ELECTRON_RUN_AS_NODE='1'; & " + psQuote(rt.exe) + ' ' + psQuote(file('relay.cjs')) + ' ' + psQuote(dir) + ' 2>&1 | Out-Host ; exit'
+    : '& ' + psQuote(rt.exe) + ' ' + psQuote(file('relay.cjs')) + ' ' + psQuote(dir) + ' ; exit'
 
   const heartbeat = () => readJson(file('heartbeat.json'))
   const terminalState = () => readJson(file('terminal.json'))
@@ -283,14 +334,17 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
   /** Make sure our own relay terminal runs in the Bot's home. Never types into a terminal; a dead relay's terminal is closed and replaced. */
   async function ensureRelay(bot: Bot): Promise<string> {
     const status = relayStatus()
-    // The relay must write the review history where the plugin reads it (the current data center).
-    const historyRoot = historyOf()?.root
-    if (!historyRoot) throw new CliError('資料中心目前無法使用或正在搬移，無法保存審核歷程。請到「設定 → 資料儲存」確認後再送審。未送出。', 'data_center')
+    // The relay must write the review history where the plugin reads it (the current data center), with the same engine.
+    const store = historyOf(), target = opened?.target
+    if (!store || !target) throw new CliError(historyError() === 'sqlite_unavailable' ? '這個 Orca 執行環境沒有內建 SQLite（node:sqlite），無法開啟審核歷程。請更新 Orca。未送出。' : historyError() ? '審核歷程資料庫無法開啟（' + historyError() + '）。請到「設定 → 資料儲存」確認後再送審。未送出。' : '資料中心目前無法使用或正在搬移，無法保存審核歷程。請到「設定 → 資料儲存」確認後再送審。未送出。', 'data_center')
+    const historyRoot = target.dir
     if (status.running) {
       if (status.heartbeat.version !== RELAY_VERSION) throw new CliError('中繼仍使用舊版派送規則。請等現有請求收到最終回覆後，在面板關閉中繼再送審，外掛會建立新版中繼。未送出。', 'relay_upgrade')
       // A relay started before the data center changed (or by v0.5.x, which says nothing) keeps its old history location.
       const writes = typeof status.heartbeat.historyDir === 'string' && status.heartbeat.historyDir ? status.heartbeat.historyDir : relayDefaultHistory
-      if (!samePath(writes, historyRoot)) throw new CliError('執行中的中繼仍寫入另一個審核歷程位置（資料儲存位置變更前啟動）。請等現有審核回報後，在「審核 Bot」面板關閉中繼再送審；外掛會用目前的資料中心重新啟動中繼。未送出。', 'relay_history')
+      // A relay of v0.6.0 (no historyEngine) writes JSON: it must not write next to a SQLite history, nor the reverse.
+      const engine = status.heartbeat.historyEngine === 'sqlite' ? 'sqlite' : 'json', dbFile = String(status.heartbeat.historyFile || '')
+      if (!samePath(writes, historyRoot) || engine !== target.engine || engine === 'sqlite' && !samePath(dbFile, target.file)) throw new CliError('執行中的中繼仍寫入另一個審核歷程位置（資料儲存位置變更前啟動）。請等現有審核回報後，在「審核 Bot」面板關閉中繼再送審；外掛會用目前的資料中心重新啟動中繼。未送出。', 'relay_history')
       return String(status.heartbeat.handle)
     }
     if (status.pendingCreate) throw new CliError('上次建立中繼 terminal 的結果不明。請在 Orca 檢查 Bot 工作區是否有「' + RELAY_TITLE + '」，關閉多餘的分頁後按「重設中繼」。未送出。', 'relay_unknown')
@@ -301,14 +355,14 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
       const present = Array.isArray(listed?.result?.terminals) && listed.result.terminals.some((t: any) => t?.handle === old.handle)
       if (present) await cli(['terminal', 'close', '--terminal', old.handle]).catch(() => null)
     }
-    const node = await nodePath(), cliPath = resolveCli(env)
+    const runtime = await relayRuntime(), cliPath = resolveCli(env)
     mkdirSync(dir, { recursive: true })
     writeFileSync(file('relay.cjs'), relayScript(), 'utf8')
-    // historyDir: passed explicitly, never derived from the relay directory (v0.6.0 data center).
-    writeJson(file('config.json'), { cli: cliPath ? [cliPath] : [], idleMinutes: 60, base: getBase(), historyDir: historyRoot })
+    // historyDir: passed explicitly, never derived from the relay directory (v0.6.0 data center); v0.6.1 adds the engine.
+    writeJson(file('config.json'), { cli: cliPath ? [cliPath] : [], idleMinutes: 60, base: getBase(), historyDir: historyRoot, historyEngine: target.engine, ...(target.engine === 'sqlite' ? { historyFile: target.file, historyCodec: target.codec } : {}), runtime: { kind: runtime.kind, node: runtime.node } })
     // Record the intent before creating: an ambiguous create must never lead to a second terminal.
     writeJson(file('terminal.json'), { workspace, handle: null, botId: bot.id, createdAt: new Date().toISOString() })
-    const command = '& ' + psQuote(node) + ' ' + psQuote(file('relay.cjs')) + ' ' + psQuote(dir) + ' ; exit'
+    const command = relayCommand(runtime)
     const created = await cli(['terminal', 'create', '--worktree', workspace, '--title', RELAY_TITLE, '--shell', 'powershell.exe', '--command', command], 45000)
     const terminal = created.result?.terminal
     if (!/^term_/.test(String(terminal?.handle)) || terminal?.executionHostId !== 'local') throw new CliError('建立中繼 terminal 沒有回傳可驗證的本機 handle。請檢查 Orca 後按「重設中繼」。', 'relay_unknown')
@@ -395,6 +449,6 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     for (const d of relayDirs()) for (const sub of ['queue', 'claimed']) { try { n += readdirSync(join(d, sub)).filter(x => /^[0-9a-f-]{36}\.json$/i.test(x)).length } catch {} }
     return n
   }
-  return { cli, orcaSupport, bots, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, get history() { return historyOf() }, migrateHistory, queued }
+  return { cli, orcaSupport, bots, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, get history() { return historyOf() }, historyError, closeHistory, relayRuntime, relayCommand, migrateHistory, queued }
 }
 export type Dispatcher = ReturnType<typeof createDispatcher>
