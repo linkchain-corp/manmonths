@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.5.9
+# TFS PR 清單 v0.6.0
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 
@@ -41,6 +41,17 @@ Worker 以專案、存放庫、狀態、建立者與關聯存放庫範圍共用 
 正式外掛圖片位於 `assets/`：256×256 PNG 圖示、1600×1000 WebP 封面與六張功能展示圖，均列入發佈白名單與 GitHub 安裝資料夾。展示圖使用目前外掛 HTML/CSS/JS，在獨立 Orca 沙箱面板中搭配虛構 DEMO 資料，透過原生 `plugin shot` 擷取；不連線正式 TFS，不啟動 HTTP Server。圖示與封面採藍色 Project、青綠色 Repository 及 AI 星芒，未仿造官方驗證標誌。
 
 圖片欄位、繁體中文替代文字與說明依 [Orca 官方 Manifest 規格](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-manifest.md) 設定。封面與截圖自 Orca 1.4.245 起支援；Activity Bar 使用填滿模式的單一 SVG Path，以 PR 為主、TFS 為輔，顏色隨主題切換，需要 Orca 1.4.274。資源不由 PR 查詢或 Worker 載入，不增加 Runtime 套件。
+
+## 資料儲存中心（v0.6.0）
+
+外掛設定與 PR 審核歷程存放在「資料中心」資料夾，與外掛安裝目錄分開：重新安裝、更新或移除外掛都不會刪除它。預設位置是 `%LOCALAPPDATA%\Orca-TFSPR`（沿用既有的審核歷程，不搬動）；可在「設定 → 資料儲存」改到 D 槽、E 槽等任何本機資料夾。
+
+- **設定位置**：輸入完整路徑（支援中文、空白），按「檢查」。外掛會確認資料夾是否存在、可否讀寫與建立檔案、可用空間，以及它是新資料夾、既有資料中心或含其他檔案。檢查通過並選擇處理方式後才能套用。Orca 目前沒有資料夾選擇視窗 API，因此需手動輸入路徑；「開啟資料夾」以檔案總管開啟目前使用中的位置。
+- **切換方式**：「搬移目前資料」先複製、逐一比對內容與審核歷程後才切換，原位置保留不刪除；「建立空的資料中心」；「使用此位置已有的資料」（重新安裝、或資料夾裡已有資料中心）。已有資料的資料夾不會被覆蓋或合併；失敗時維持原位置。審核 Bot 中繼執行中、正在送出或有待寫入的審核歷程時不能切換。
+- **資料夾內容**：`manifest.json`（格式、版本、識別碼、相對路徑，不含絕對路徑）、`settings/`（連線、偏好、版面、配色、Orca 專案關聯、Bot 選擇）、`pr-logs/`（審核歷程 `records/`、`index/`）、`bots/`、`cache/`、`runtime/`、`backups/`（匯入或搬移前的設定備份）、`logs/`。沿用預設位置時，審核歷程維持原本的 `review-history/`。
+- **無法使用時**：磁碟不存在、資料夾被移動、沒有權限或 `manifest.json` 損毀時，面板頂端會顯示原因；外掛不會在別處另建資料中心，也不會以預設值覆蓋。TFS 查詢仍可使用。
+- **備份與重新安裝**：關閉 Orca（或確認沒有進行中的審核）後複製整個資料夾即可備份。重新安裝後，同一台電腦通常會自動找到上次的位置；否則在「資料儲存」輸入原資料夾並選「使用此位置已有的資料」。
+- **機密資料**：資料中心不含帳號、密碼或 Token；TFS 連線沿用 Windows 整合驗證。送 Bot 的待送紀錄仍在 Orca Storage。Bot 與 Orca 專案關聯以本機 Orca 為準，資料中心只供同一台電腦使用，不保證可直接搬到另一台電腦。
 
 ## Bot 獨立審核與重審
 

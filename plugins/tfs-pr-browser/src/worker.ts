@@ -10,10 +10,14 @@ import { cacheModeOf } from './cache'
 import { createReviewCounter } from './review-count'
 import { Associations } from './associations'
 import { SyncEngine, ACTIVITY_MAX } from './sync'
-import { cleanupRelay } from './dispatch'
+import { cleanupRelay, createDispatcher } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
+import { DataCenter, PANEL_KEYS } from './data-center'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 
-export const VERSION = '0.5.9'
+export const VERSION = '0.6.0'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -22,31 +26,58 @@ let stopReviewCounter: (() => void) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
   let baseError = ''
+  // v0.6.0 data center: every portable setting and the review history live in the folder the person chose; Orca
+  // storage keeps only the bootstrap (where that folder is) and the send ledgers. The worker is the only writer.
+  const dataCenter = new DataCenter({ storage: orca.storage, settings: orca.settings, version: VERSION, post: (event, payload) => { try { orca.panels.post(event, payload as any) } catch {} }, log: m => orca.log(m) })
+  const store = dataCenter.storage()
+  const dcReady = (async () => {
+    await dataCenter.init()
+    try { const r = await dataCenter.importLegacy(); if (r.imported.length) orca.log('[TFSPR] v0.5.x 設定已複製到資料中心：' + r.imported.join(', ')) } catch (e) { dataCenter.logError('import_legacy', e) }
+    await mirrorConnection()
+  })()
   // v0.5.3 project aliases and custom group order, per collection; the worker is their only writer.
-  const layout = new LayoutStore(orca.storage as any, scope => { if (scope === scopeOf(getBase())) { try { orca.panels.post('layout.changed', layout.dto(getBase()) as any) } catch {} } })
+  const layout = new LayoutStore(store, scope => { if (scope === scopeOf(getBase())) { try { orca.panels.post('layout.changed', layout.dto(getBase()) as any) } catch {} } })
   void layout.load()
   setAliasLookup(id => layout.ready ? layout.view(getBase()).alias(id) : '')
   const engine = new SyncEngine({ get, post: (event, payload, panel) => { try { orca.panels.post(event, payload, panel ? { panel } : undefined) } catch {} }, baseError: () => baseError, log: m => orca.log(m),
     layout: () => layout.ready && getBase() ? layout.view(getBase()) : undefined,
     listed: (projects, repos) => { const base = getBase(); if (base) void layout.appendKnown(base, projects ? projects.map(p => p.id) : null, repos ? repos.map(r => ({ projectId: r.projectId, id: r.id })) : null) } })
-  const associations = new Associations(orca, force => engine.repoList('', force))
+  const associations = new Associations(orca, force => engine.repoList('', force), undefined, store)
   const reviewCounter = createReviewCounter(engine, getBase, async status => { await orca.host.call('statusBar.update', { id: 'tfs-reader', ...status }) })
   stopReviewCounter = reviewCounter.stop
   const queryTokens = new Map<string, symbol>()
-  // The TFS collection URL is a plugin setting, so the source holds no company address.
+  // The TFS collection URL lives in the data center (settings/connection.json); the Orca setting mirrors it so the
+  // Orca Settings page shows (and can change) it. While the data center cannot be read, the Orca setting is used as is.
+  const readConnection = async () => dataCenter.ready ? await dataCenter.get(BASE_SETTING) : await orca.settings.get(BASE_SETTING)
+  async function mirrorConnection() {
+    if (!dataCenter.ready) return
+    try { const dc = String(await dataCenter.get(BASE_SETTING) ?? ''), shown = String(await orca.settings.get(BASE_SETTING) ?? ''); if (dc !== shown) await orca.settings.set(BASE_SETTING, dc) } catch (e) { dataCenter.logError('connection_mirror', e) }
+  }
   const loadBase = async () => {
     const before = getBase()
-    try { setBase(await orca.settings.get(BASE_SETTING)); baseError = '' } catch (e) { setBase(''); baseError = (e as Error).message }
+    try { setBase(await readConnection()); baseError = '' } catch (e) { setBase(''); baseError = (e as Error).message }
     if (before !== getBase()) { queryTokens.clear(); associations.invalidate(); engine.reset(); reviewCounter.reset() }
   }
-  let ready = loadBase()
-  orca.settings.onDidChange(({ key }) => { if (key === BASE_SETTING) { ready = loadBase(); void ready.then(reviewCounter.refresh) } })
+  let ready = dcReady.then(loadBase)
+  orca.settings.onDidChange(({ key }) => {
+    if (key !== BASE_SETTING) return
+    // Changed on Orca's Settings page (or by the mirror itself, which then matches and writes nothing).
+    ready = (async () => {
+      await dcReady
+      if (dataCenter.ready && !dataCenter.readOnly && !dataCenter.changing) try {
+        const shown = String(await orca.settings.get(BASE_SETTING) ?? '').trim(), saved = String(await dataCenter.get(BASE_SETTING) ?? '')
+        if (shown !== saved) { let parsed: string | null = null; try { parsed = parseBase(shown) } catch {} if (parsed !== null && parsed !== saved) await dataCenter.set(BASE_SETTING, parsed || null) }
+      } catch (e) { dataCenter.logError('connection_sync', e) }
+      await loadBase()
+    })()
+    void ready.then(reviewCounter.refresh)
+  })
   void ready.then(reviewCounter.refresh)
   timers.push(setInterval(() => { void ready.then(reviewCounter.refresh) }, 5 * 60000))
   timers.push(setInterval(() => { void reviewCounter.rotate() }, 4000))
-  const loadPrefs = async () => { try { const p: any = await orca.storage.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)) } catch {} }
+  const loadPrefs = async () => { try { const p: any = await store.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)) } catch {} }
   void loadPrefs()
-  orca.storage.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })
+  store.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })
   void (async () => { for (const key of LEGACY_KEYS) try { if (await orca.storage.get(key) !== null) await orca.storage.delete(key) } catch {} })()
 
   const panelOf = (ctx: any) => String(ctx?.panel?.id ?? 'orca-cli')
@@ -110,12 +141,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       error: [p, r].filter(x => x.status === 'rejected').map(x => ((x as PromiseRejectedResult).reason?.message || '讀取失敗')).join('；') }
   })
   orca.panels.handle('connection.get', async () => { await ready; return { base: getBase(), configured: !!getBase(), error: baseError } })
-  orca.panels.handle('connection.save', async (input: any) => { const base = parseBase(String(input?.base ?? '').slice(0, 300)); if (!base) throw new Error('請填入 TFS Collection 網址。'); if (/\/(?:_git|_apis|pullrequest)(?:\/|$)/i.test(new URL(base).pathname)) throw new Error('請填入 TFS Collection 網址，不是單一 PR、存放庫或 API 網址。'); await orca.settings.set(BASE_SETTING, base); ready = loadBase(); await ready; return { base: getBase(), configured: !!getBase() } })
+  /** Saves the collection URL in the data center, then mirrors it to the Orca setting. */
+  const saveConnection = async (base: string) => {
+    await dcReady
+    if (!dataCenter.ready) throw new Error('資料中心目前無法使用（' + (dataCenter.error?.message || '未知原因') + '），TFS 連線未儲存。請先到「設定 → 資料儲存」確認位置。')
+    await dataCenter.set(BASE_SETTING, base)
+    await mirrorConnection()
+    ready = loadBase(); await ready
+  }
+  orca.panels.handle('connection.save', async (input: any) => { const base = parseBase(String(input?.base ?? '').slice(0, 300)); if (!base) throw new Error('請填入 TFS Collection 網址。'); if (/\/(?:_git|_apis|pullrequest)(?:\/|$)/i.test(new URL(base).pathname)) throw new Error('請填入 TFS Collection 網址，不是單一 PR、存放庫或 API 網址。'); await saveConnection(base); return { base: getBase(), configured: !!getBase() } })
   // ---- v0.5.4 settings export / import (moving between a folder install and a Git install, or another computer) ----
   // v0.5.7: `{ copy: false }` only builds the text (the panel saves it to a file through Orca's save dialog).
   orca.panels.handle('settings.export', async (input: any) => {
     await ready
-    const get = async (key: string) => { try { return await orca.storage.get(key) } catch { return null } }
+    if (!dataCenter.ready) throw new Error('資料中心目前無法使用（' + (dataCenter.error?.message || '未知原因') + '），無法匯出設定。')
+    const get = async (key: string) => { try { return await store.get(key) } catch { return null } }
     const text = buildExport(VERSION, getBase(), { prefs: await get(KEYS.prefs), repoColors: await get(KEYS.repoColors), layout: await get(KEYS.layout), dispatchBot: await get(KEYS.bot), repositoryLinks: await get(KEYS.links), onboarding: await get(KEYS.onboarding) })
     if (input?.copy === false) return { text, copied: false, reason: '' }
     const copy = await writeSettingsExport(text)
@@ -147,10 +187,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!parsed.ok) throw new Error(parsed.error)
     const want = new Set<Part>((Array.isArray(input?.parts) ? input.parts : []).filter((p: any) => (PARTS as readonly string[]).includes(p)))
     const d = parsed.data, done: Record<string, unknown> = {}, failed: Record<string, string> = {}
+    // A copy of the current settings files in backups/ before anything is replaced (stops the import when it fails).
+    await dataCenter.backupSettings('before-import')
     const step = async (part: Part, fn: () => Promise<unknown>) => { if (!want.has(part)) return; try { done[part] = await fn() ?? true } catch (e) { failed[part] = (e as Error).message || '未知錯誤' } }
-    await step('connection', async () => { if (!d.connection || d.connection === getBase()) return false; await orca.settings.set(BASE_SETTING, d.connection); ready = loadBase(); await ready; return true })
+    await step('connection', async () => { if (!d.connection || d.connection === getBase()) return false; await saveConnection(d.connection); return true })
     await step('layout', async () => d.layout ? layout.importScopes(d.layout, mergeScopes) : 0)
-    await step('dispatchBot', async () => { if (!d.dispatchBot) return false; await orca.storage.set(KEYS.bot, d.dispatchBot); return true })
+    await step('dispatchBot', async () => { if (!d.dispatchBot) return false; await store.set(KEYS.bot, d.dispatchBot); return true })
     await step('repositoryLinks', async () => { if (!d.repositoryLinks) return { imported: 0, skipped: 0 }; const r = await associations.importLinks(d.repositoryLinks, mergeLinks); engine.clearCaches(); return r })
     const panel: Record<string, unknown> = {}
     if (want.has('prefs') && d.prefs) panel.prefs = d.prefs
@@ -166,21 +208,69 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('pr.unpin', async (_input: any, ctx) => { engine.unpin(panelOf(ctx)); return { ok: true } })
   orca.panels.handle('clipboard.write', async (input: any) => writeClipboard(String(input?.text ?? '')))
   orca.panels.handle('clipboard.writeSoul', async () => writeClipboard(DEFAULT_SOUL))
-  const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr })
+  const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
+    dispatcher: createDispatcher({ historyDir: () => dataCenter.historyDir() }), settings: store,
+    paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.
   // Files of a request are removed only when the review history already holds all of its data (checked per request,
   // also against pending and isolated events of other processes); the rest is kept for the next run.
   const cleanup = () => {
     try {
+      // Without a usable review history nothing can prove a relay file is saved: nothing is cleaned.
+      const history = dispatcher.history
+      if (!history) { lastCleanup = { at: new Date().toISOString(), skipped: 'data_center' }; return }
       dispatcher.migrateHistory()
       const total = { results: 0, done: 0, replies: 0, temp: 0, tracking: 0, reports: 0, kept: 0 }
-      for (const dir of dispatcher.relayDirs()) { const r = cleanupRelay(dir, Date.now(), undefined, dispatcher.history.coverage(dir)); for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += r[k] }
+      for (const dir of dispatcher.relayDirs()) { const r = cleanupRelay(dir, Date.now(), undefined, history.coverage(dir)); for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += r[k] }
       lastCleanup = { at: new Date().toISOString(), ...total }
     } catch (e) { lastCleanup = { at: new Date().toISOString(), error: (e as Error).message } }
   }
   orca.panels.handle('cache.clear', async () => { engine.clearCaches(); engine.metrics.reset(); return { cleared: true } })
-  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, reviewHistory: dispatcher.history.diagnostics() }))
+  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, reviewHistory: dispatcher.history?.diagnostics() ?? null, dataCenter: dataCenter.status() }))
+  // ---- v0.6.0 data center: the panel's own settings, status, checks and switching ----------------------------
+  const panelKey = (input: any) => { const key = String(input?.key ?? ''); if (!PANEL_KEYS.includes(key)) throw Object.assign(new Error('不支援的設定項目'), { code: 'invalid_params' }); return key }
+  orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
+  orca.panels.handle('store.set', async (input: any) => { const key = panelKey(input); await store.set(key, input?.value ?? null); return { ok: true } })
+  /** Why the data center may not switch now (''): every writer of the review history must be stopped. */
+  const switchBlocker = (drain: boolean) => {
+    const r = dispatcher.relayStatus()
+    if (r.running || r.pendingCreate) return '審核 Bot 中繼正在執行' + (r.pendingCreate ? '（或建立結果不明）' : '') + '。為避免審核歷程寫到舊位置，請等審核結果回報後，在「審核 Bot」面板按「關閉中繼」，再切換資料儲存位置。'
+    if (r.legacy?.running) return '舊版中繼仍在等候審核結果，請等它結束後再切換資料儲存位置。'
+    if (dispatcher.sending() || dispatcher.queued()) return '仍有審核請求正在送出或排隊，請等送出完成後再切換。'
+    const h = dispatcher.history
+    if (h) { if (drain) h.retry(); const pending = h.diagnostics().pending; if (pending) return '審核歷程還有 ' + pending + ' 筆事件尚未寫入（檔案可能被占用），請稍後再試。' }
+    return ''
+  }
+  const dcStatus = async () => { await dcReady; return { ...dataCenter.status(), stats: await dataCenter.stats(), blocker: dataCenter.changing ? '' : switchBlocker(false) } }
+  orca.panels.handle('dataCenter.status', async () => dcStatus())
+  orca.panels.handle('dataCenter.measure', async () => { await dcReady; return { stats: await dataCenter.measure() } })
+  orca.panels.handle('dataCenter.inspect', async (input: any) => { await dcReady; return { ...dataCenter.inspect(String(input?.path ?? '').slice(0, 400)), blocker: switchBlocker(false) } })
+  orca.panels.handle('dataCenter.apply', async (input: any) => {
+    await dcReady
+    const mode = ['use', 'fresh', 'migrate'].includes(input?.mode) ? input.mode : ''
+    if (!mode) throw Object.assign(new Error('無效的操作'), { code: 'invalid_params' })
+    const result = await dataCenter.switchTo(String(input?.path ?? '').slice(0, 400), mode, () => switchBlocker(true))
+    if (result.ok) {
+      // Everything read from the old location is read again from the new one.
+      engine.clearCaches(); associations.invalidate()
+      await layout.load(true)
+      await mirrorConnection()
+      ready = loadBase(); await ready; void reviewCounter.refresh()
+      void loadPrefs()
+      try { dispatcher.migrateHistory() } catch (e) { dataCenter.logError('migrate_relay_history', e) }
+      orca.panels.post('dataCenter.changed', await dcStatus() as any)
+    }
+    return result
+  })
+  // Opens the current data center in Windows Explorer (Orca's host API has no "open folder"; only this fixed path).
+  orca.panels.handle('dataCenter.open', async () => {
+    await dcReady
+    if (!dataCenter.ready || !existsSync(dataCenter.root)) return { opened: false, message: '資料中心目前無法使用，無法開啟資料夾。' }
+    if (process.platform !== 'win32') return { opened: false, message: '此平台不支援開啟資料夾。' }
+    const explorer = join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe')
+    return new Promise(resolve => execFile(explorer, [dataCenter.root], { windowsHide: false }, (e: any) => resolve(e && e.code === 'ENOENT' ? { opened: false, message: '找不到 Windows 檔案總管。' } : { opened: true })))
+  })
   // Idle upkeep: free caches after 15 minutes without use; clean finished relay files daily.
   timers.push(setInterval(() => engine.sweep(), 60000))
   timers.push(setInterval(cleanup, 24 * 3600000))

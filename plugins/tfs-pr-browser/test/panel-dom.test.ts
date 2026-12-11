@@ -71,6 +71,13 @@ async function setup(opts:Opts={}){
       if(name==='layout.inventory'){if(state.inventoryFail)throw new Error('TFS HTTP 503');return {layout:layoutStore.dto(LBASE),projects:opts.projects||[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'}],repos:[{id:G(11),name:'web',projectId:G(1)},{id:G(12),name:'api',projectId:G(1)},{id:G(21),name:'web',projectId:G(2)}],error:''}}
       if(name==='links.open'&&state.workspaceOpenError)throw new Error(state.workspaceOpenError)
       if(name==='links.set'){const row=opts.links?.find(r=>r.id===input.projectId);if(row){row.state=input.repoId?'linked':'unlinked';row.link=input.repoId?{tfsProjectId:input.tfsProjectId,repoId:input.repoId,source:'manual'}:null}return {ok:true}}
+      // v0.6.0: the panel's own settings go through the worker (data center); the same test map stands in for it.
+      if(name==='store.get')return {value:storage.has(input.key)?storage.get(input.key):null}
+      if(name==='store.set'){if(input.key==='onboarding.v1.dismissed'&&opts.introWriteFails)throw new Error('無法儲存');if(input.value===null)storage.delete(input.key);else storage.set(input.key,JSON.parse(JSON.stringify(input.value)));return {ok:true}}
+      if(name==='dataCenter.status')return state.dataCenter??{state:'ready',root:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',isDefault:true,defaultRoot:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',readOnly:false,error:null,notice:'',busy:null,storageId:'11111111-2222-4333-8444-555555555555',schemaVersion:1,layout:'standard',stats:{settingsFiles:6,historyRecords:128,bytes:null,measuredAt:null},blocker:''}
+      if(name==='dataCenter.inspect'&&state.inspectHook)return state.inspectHook(input)
+      if(name==='dataCenter.apply'&&state.applyHook)return state.applyHook(input)
+      if(name==='dataCenter.measure')return {stats:{settingsFiles:6,historyRecords:128,bytes:13107200,measuredAt:'2026-12-01T02:03:04Z'}}
       if(name==='connection.get')return opts.connection??{configured:true,base:'https://tfs.example.com/tfs/DefaultCollection'}
       if(name==='connection.save'){if(input.base==='bad')throw new Error('TFS Collection 網址格式不正確');return {configured:true,base:input.base}}
       if(name==='relay.status')return botList.relay
@@ -107,7 +114,9 @@ async function setup(opts:Opts={}){
   const by=(id:string)=>win.document.getElementById(id)
   const complete=async(extra:any={})=>{await emit('view.changed',{...summary(state.lastRequest),...extra})}
   const buttons=(root:any,text:string)=>[...root.querySelectorAll('button')].filter((b:any)=>b.textContent===text) as any[]
-  return {win,dom,tick,emit,state,row,calls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},sendReplies,setDispatch:(v:any)=>{dispatch=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
+  // Requests that reach TFS, Orca or the worker's TFS state; v0.6.0 local settings saves (store.*) are not counted.
+  const remoteCalls=()=>calls.filter(c=>!c.name.startsWith('store.')).length
+  return {win,dom,tick,emit,state,row,calls,remoteCalls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},sendReplies,setDispatch:(v:any)=>{dispatch=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
 }
 
 test('DOM desktop Panel never opens a browser on startup or management navigation; TFS opens only on explicit click',async()=>{
@@ -963,16 +972,16 @@ test('Welcome shows live TFS results, optional states and a single primary start
   assert.equal(t.by('introBotState').textContent,'已就緒')
   assert.equal(t.by('introBotAction').textContent,'管理 Bot')
   assert.equal(t.by('introLinksState').textContent,'尚未載入')
-  const before=t.calls.length
+  const before=t.remoteCalls()
   t.by('startIntro').click();await t.tick(0)
   assert.equal(t.by('onboarding').hidden,true)
   assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
   assert.equal(t.win.document.activeElement,t.by('search'))
-  assert.equal(t.calls.length,before)
+  assert.equal(t.remoteCalls(),before)
   t.by('helpBtn').click();t.by('replayIntro').click();await t.tick(0)
   assert.equal(t.by('onboarding').hidden,false)
   assert.equal(t.by('introTfsState').textContent,'可使用')
-  assert.equal(t.calls.length,before)
+  assert.equal(t.remoteCalls(),before)
   assert.equal(t.callsOf('connection.get').length,1);assert.equal(t.callsOf('bot.list').length,1)
   assert.equal(t.callsOf('links.list').length,0);assert.equal(t.callsOf('view.query').length,1)
  } finally {t.close()}
@@ -1380,7 +1389,7 @@ test('stage 3 card: conclusion, counts, sorted issues, SHAs, Bot and count; expa
  const {t,badge,over,tip}=c
  try{
   assert.equal(badge().textContent,'需要修正 · 7 項');assert.equal(badge().getAttribute('title'),null,'no native tooltip')
-  const calls=t.calls.length
+  const calls=t.remoteCalls()
   over(badge());await t.tick(299);assert.equal(tip.hidden,true,'waits about 300 ms');await t.tick(1);assert.equal(tip.hidden,false)
   assert.equal(tip.getAttribute('role'),'dialog');assert.equal(tip.getAttribute('aria-modal'),'false');assert.equal(badge().getAttribute('aria-describedby'),'reviewTip')
   assert.deepEqual([...tip.querySelectorAll('.rt-cell b')].map((b:any)=>b.textContent),['1','1','4','1'])
@@ -1393,7 +1402,7 @@ test('stage 3 card: conclusion, counts, sorted issues, SHAs, Bot and count; expa
   const sha=tip.querySelector('.rt-sha');assert.equal(sha.textContent,SHA.slice(0,8));assert.equal(sha.title,SHA)
   sha.click();assert.equal(sha.textContent,SHA);assert.equal(sha.classList.contains('full'),true)
   for(const text of ['PR 審核','最新版本（Source 與 Target 皆與最新相同）','累計審核','未驗證事項及審核限制','未執行整合測試','審核完成'])assert.equal(tip.textContent.includes(text),true,text)
-  assert.equal(t.calls.length,calls,'hovering, expanding and showing a SHA call neither TFS nor Orca')
+  assert.equal(t.remoteCalls(),calls,'hovering, expanding and showing a SHA call neither TFS nor Orca')
  }finally{t.close()}
 })
 
@@ -2141,4 +2150,96 @@ test('DOM v0.5.6 import from a file: the file text fills the box and goes throug
   input.dispatchEvent(new t.win.Event('change'));await t.tick(0)
   assert.match(t.by('importStatus').textContent,/檔案太大/);assert.equal(t.callsOf('settings.importPreview').length,before)
  }finally{t.close()}
+})
+
+// ---- v0.6.0 data storage (data center) ---------------------------------------------------------
+test('v0.6.0 data storage: real status, the path in use apart from the one typed, size only on request',async()=>{
+ const t=await setup()
+ try{
+  t.by('settingsBtn').click();await t.tick(0)
+  t.by('storageSection').open=true;await t.tick(0)
+  assert.equal(t.by('dcRoot').textContent,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR')
+  assert.match(t.by('dcState').textContent,/^正常 · 預設位置/)
+  assert.match(t.by('dcSchema').textContent,/^1（資料中心識別碼 11111111…）/)
+  assert.equal(t.by('dcSettings').textContent,'6 個檔案');assert.equal(t.by('dcRecords').textContent,'128 筆')
+  assert.equal(t.by('dcBytes').textContent,'尚未計算');assert.equal(t.callsOf('dataCenter.measure').length,0,'no size scan when the page opens')
+  t.by('dcMeasure').click();await t.tick(0)
+  assert.match(t.by('dcBytes').textContent,/^12\.5 MB/)
+  assert.equal(t.by('dataCenterAlert').hidden,true)
+  assert.equal(t.by('dcPath').value,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR','prefilled with the path in use')
+  assert.equal(t.by('dcApply').disabled,true,'nothing to apply before a check')
+  assert.equal(t.win.document.querySelector('#storageSection').textContent.includes('瀏覽'),false,'no folder picker button: the host API has none')
+ }finally{t.close()}
+})
+
+test('v0.6.0 data storage: check → choose → apply; editing the path or a blocker disables apply; progress and result shown',async()=>{
+ const t=await setup()
+ try{
+  const target='D:\\Orca\\TFS PR 資料'
+  t.state.inspectHook=(input:any)=>({valid:true,path:input.path,state:'new',message:'資料夾不存在，套用時會建立新的資料中心。',modes:['migrate','fresh'],exists:false,current:false,isDefault:false,writable:true,writeError:'',reparse:false,storageId:null,schemaVersion:null,freeBytes:2*1073741824,incomplete:false,blocker:''})
+  let applied:any=null
+  t.state.applyHook=async(input:any)=>{applied=input;await t.emit('dataCenter.progress',{phase:'copy',done:5,total:10,message:'正在複製 5 / 10 個檔案…'});assert.equal(t.by('dcProgress').hidden,false);assert.equal(t.by('dcProgressText').textContent,'正在複製 5 / 10 個檔案…');assert.equal(t.by('dcApply').disabled,true,'no second apply while running');return {ok:true,status:{root:target},copied:{files:10,bytes:4096,records:3}}}
+  t.by('settingsBtn').click();await t.tick(0);t.by('storageSection').open=true
+  const path=t.by('dcPath');path.value=target;path.dispatchEvent(new t.win.Event('input'))
+  t.by('dcCheck').click();await t.tick(0)
+  assert.match(t.by('dcCheckResult').textContent,/套用時會建立新的資料中心/);assert.match(t.by('dcCheckResult').textContent,/讀寫及建立檔案：可/);assert.match(t.by('dcCheckResult').textContent,/可用空間：2\.00 GB/)
+  const radios=[...t.by('dcModeList').querySelectorAll('input')] as any[]
+  assert.deepEqual(radios.map(r=>r.value),['migrate','fresh']);assert.equal(radios.some(r=>r.checked),false,'the person chooses whether to move the data')
+  assert.equal(t.by('dcApply').disabled,true)
+  radios[0].checked=true;radios[0].dispatchEvent(new t.win.Event('change'));assert.equal(t.by('dcApply').disabled,false)
+  path.value=target+'2';path.dispatchEvent(new t.win.Event('input'));assert.equal(t.by('dcApply').disabled,true,'a changed path needs a new check');assert.equal(t.by('dcResult').hidden,true)
+  path.value=target;path.dispatchEvent(new t.win.Event('input'));t.by('dcCheck').click();await t.tick(0)
+  const again=t.by('dcModeList').querySelector('input[value=migrate]');again.checked=true;again.dispatchEvent(new t.win.Event('change'))
+  t.by('dcApply').click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(applied)),{path:target,mode:'migrate'})
+  assert.match(t.by('dcApplyStatus').textContent,/已切換到 D:\\Orca\\TFS PR 資料。已複製並驗證 10 個檔案（4\.0 KB，審核歷程 3 筆）；原位置的資料保留未刪除。/)
+  assert.equal(t.by('dcProgress').hidden,true)
+  // A writer running: the reason is shown and nothing can be applied.
+  t.state.inspectHook=(input:any)=>({valid:true,path:input.path,state:'empty',message:'空資料夾，可建立新的資料中心。',modes:['migrate','fresh'],writable:true,freeBytes:null,blocker:'審核 Bot 中繼正在執行。'})
+  path.value='E:\\x';path.dispatchEvent(new t.win.Event('input'));t.by('dcCheck').click();await t.tick(0)
+  const r=t.by('dcModeList').querySelector('input');r.checked=true;r.dispatchEvent(new t.win.Event('change'))
+  assert.match(t.by('dcCheckResult').textContent,/目前不能切換：審核 Bot 中繼正在執行/);assert.equal(t.by('dcApply').disabled,true)
+  // An existing data center: one choice, already selected; a refused path offers nothing.
+  t.state.inspectHook=(input:any)=>({valid:false,path:'',state:'invalid',message:'不可使用中繼的執行目錄。',modes:[],blocker:''})
+  path.value='C:\\bad';path.dispatchEvent(new t.win.Event('input'));t.by('dcCheck').click();await t.tick(0)
+  assert.equal(t.by('dcModes').hidden,true);assert.equal(t.by('dcApply').disabled,true);assert.match(t.by('dcCheckResult').textContent,/不可使用中繼的執行目錄/)
+  t.by('dcCancel').click();assert.equal(path.value,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR');assert.match(t.by('dcApplyStatus').textContent,/已取消/)
+ }finally{t.close()}
+})
+
+test('v0.6.0 data storage: an unavailable data center is shown at the top with its reason and a way to the setting',async()=>{
+ const t=await setup()
+ try{
+  t.state.dataCenter={state:'unavailable',root:'E:\\OrcaData\\TFS-PR-Browser',isDefault:false,defaultRoot:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',readOnly:false,error:{code:'drive_missing',message:'磁碟不存在或無法存取。外掛不會在別處另建資料中心。'},notice:'',busy:null,storageId:null,schemaVersion:null,stats:null,blocker:''}
+  t.by('settingsBtn').click();await t.tick(0)
+  assert.equal(t.by('dataCenterAlert').hidden,false);assert.match(t.by('dataCenterAlertText').textContent,/磁碟不存在.*TFS 查詢仍可使用/)
+  assert.match(t.by('dcState').textContent,/^無法使用：磁碟不存在/);assert.equal(t.by('dcOpen').disabled,true);assert.equal(t.by('dcMeasure').disabled,true)
+  t.by('dataCenterAlert').querySelector('[data-guide=storage]').click();await t.tick(0)
+  assert.equal(t.by('storageSection').open,true);assert.equal(t.win.document.activeElement,t.by('dcPath'))
+  t.by('dcDefault').click();assert.equal(t.by('dcPath').value,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR')
+ }finally{t.close()}
+})
+
+test('v0.6.0 data storage: after a switch the panel reads its preferences, colours and connection again from the new location',async()=>{
+ const t=await setup({storedPrefs:{version:3,sort:'created-desc'},virtualTimers:true})
+ try{
+  t.storage.set('prefs',{version:3,sort:'title-asc',pageSize:50})
+  const queries=t.callsOf('view.query').length
+  await t.emit('dataCenter.changed',{state:'ready',root:'D:\\Orca\\TFS-PR-Browser',isDefault:false,defaultRoot:'C:\\x',readOnly:false,error:null,notice:'',storageId:'22222222-2222-4222-8222-222222222222',schemaVersion:1,stats:{settingsFiles:6,historyRecords:3,bytes:null,measuredAt:null},blocker:''})
+  await t.tick(0)
+  assert.equal(t.by('sort').value,'title-asc');assert.equal(t.by('pageSize').value,'50')
+  assert.equal(t.by('dcRoot').textContent,'D:\\Orca\\TFS-PR-Browser')
+  assert.ok(t.callsOf('view.query').length>queries,'the list is read again');assert.ok(t.callsOf('connection.get').length>=2)
+  // The panel writes its settings through the worker (data center), never into Orca storage directly.
+  t.by('sort').value='created-asc';t.by('sort').dispatchEvent(new t.win.Event('change'));await t.tick(350)
+  assert.ok(t.callsOf('store.set').some(c=>c.input.key==='prefs'&&c.input.value.sort==='created-asc'))
+ }finally{t.close()}
+})
+
+test('v0.6.0 data storage styles use the theme variables only (light and dark follow Orca)',async()=>{
+ const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8')
+ const block=css.slice(css.indexOf('/* v0.6.0 data storage'))
+ assert.ok(block.length>100)
+ assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours: only var(--…)')
+ assert.match(block,/var\(--line\)/);assert.match(block,/var\(--radius\)/)
 })

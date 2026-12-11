@@ -1038,7 +1038,7 @@ test('upgrade v4 → v5: the v4 relay keeps its pending answers; v5 reads them, 
     writeFileSync(join(v4, 'queue', ID(8) + '.json'), '{}')
     assert.equal(d.withdraw(ID(8)), true)
     d.migrateHistory()
-    assert.equal(d.history.query({ requestId: pending })[0].chatId, CHAT(4))
+    assert.equal(d.history!.query({ requestId: pending })[0].chatId, CHAT(4))
     assert.deepEqual(d.relayDirs(), [dir, v4, v3])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

@@ -1,5 +1,7 @@
 import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
+// v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
+const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
 const INTRO_KEY='onboarding.v1.dismissed'
 const introState={connection:'loading',botsLoaded:false,linksKnown:false,linksSupported:true,relay:null}
 let introStamp=''
@@ -74,9 +76,9 @@ function chevron(){const ns='http://www.w3.org/2000/svg',svg=document.createElem
 // are dropped once and dealt again.
 const REPO_COLORS_KEY='repoColors.v3',LEGACY_REPO_COLORS=['repoColors.v1','repoColors.v2']
 let repoColors={},repoColorRevision=0,repoColorsTimer=0,repoShown=new Map()
-function saveRepoColors(){clearTimeout(repoColorsTimer);repoColorsTimer=setTimeout(async()=>{repoColorsTimer=0;try{const r=mergeRepoColors(await orca.storage.get(REPO_COLORS_KEY),repoColors);repoColors=r.map;await orca.storage.set(REPO_COLORS_KEY,repoColors);if(r.changed){repoColorRevision++;if(lastPage)renderPage(lastPage)}}catch{}},300)}
+function saveRepoColors(){clearTimeout(repoColorsTimer);repoColorsTimer=setTimeout(async()=>{repoColorsTimer=0;try{const r=mergeRepoColors(await store.get(REPO_COLORS_KEY),repoColors);repoColors=r.map;await store.set(REPO_COLORS_KEY,repoColors);if(r.changed){repoColorRevision++;if(lastPage)renderPage(lastPage)}}catch{}},300)}
 async function loadRepoColors(){
-  try{repoColors=normalizeRepoColors(await orca.storage.get(REPO_COLORS_KEY))}catch{repoColors={}}
+  try{repoColors=normalizeRepoColors(await store.get(REPO_COLORS_KEY))}catch{repoColors={}}
   for(const key of LEGACY_REPO_COLORS){try{if(await orca.storage.get(key)!=null)await orca.storage.set(key,null)}catch{}}
 }
 const storedColour=(projectId,repoId)=>repoColors[projectId]?.[repoId]??0
@@ -93,7 +95,7 @@ function paintRepo(el,projectId,repoId){
   const c=repoShades(index);el.classList.add('rc');el.dataset.color=String(index)
   for(const [k,v] of [['bg-d',c.bgD],['fg-d',c.fgD],['hover-d',c.hoverD],['body-d',c.bodyD],['bg-l',c.bgL],['fg-l',c.fgL],['hover-l',c.hoverL],['body-l',c.bodyL]])el.style.setProperty('--rc-'+k,v)
 }
-function savePrefs(){mirrorLegacy(prefs);clearTimeout(prefsTimer);prefsTimer=setTimeout(()=>{orca.storage.set('prefs',prefs).catch(()=>{})},300)}
+function savePrefs(){mirrorLegacy(prefs);clearTimeout(prefsTimer);prefsTimer=setTimeout(()=>{store.set('prefs',prefs).catch(()=>{})},300)}
 function saveCollapsed(){prefs.collapsed=[...collapsed].slice(-MAX_COLLAPSED);collapsed=new Set(prefs.collapsed);savePrefs()}
 function applyPrefsToControls(){
   $('queryRange').value=prefs.range
@@ -236,6 +238,8 @@ function renderIntro(){
 }
 function openDrawer(id){showManagement(id)}
 function guideTo(action){
+  // Data storage first: when the data center cannot be read the connection is unknown too.
+  if(action==='storage'){$('onboarding').hidden=true;openDrawer('settingsPanel');$('storageSection').open=true;loadDataCenter();$('dcPath').focus();return}
   if(!connectionConfigured){$('onboarding').hidden=false;renderIntro();$('introCollectionUrl').focus();return}
   if(!$('onboarding').hidden)$('dismissIntro').click()
   if(action==='search'){closeManagement();$('onboarding').hidden=true;$('search').focus();return}
@@ -244,7 +248,7 @@ function guideTo(action){
   openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'collectionUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
-$('dismissIntro').onclick=async()=>{if(!connectionConfigured)return;introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await orca.storage.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
+$('dismissIntro').onclick=async()=>{if(!connectionConfigured)return;introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await store.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
 $('startIntro').onclick=()=>{if(!connectionConfigured)return;$('dismissIntro').click();$('search').focus()}
 $('replayIntro').onclick=()=>{closeManagement();renderIntro();$('onboarding').hidden=false;$('introTitle').focus()}
 $('searchHelp').onclick=()=>{openDrawer('helpPanel');$('helpPanel').querySelector('summary:not([hidden])').focus()}
@@ -1744,7 +1748,7 @@ $('layoutSection').addEventListener('toggle',()=>{if(lmVisible()){if(!inv.projec
 $('cacheMode').onchange=()=>{prefs.cacheMode=$('cacheMode').value;explainCacheMode();savePrefs();setTimeout(loadDiagnostics,400)}
 $('clearCache').onclick=async()=>{try{await bridge.request('cache.clear')}catch{}loadDiagnostics()}
 $('resetPrefs').onclick=async()=>{
-  prefs=normalizePrefs(null);try{await orca.storage.set('prefs',prefs)}catch{}
+  prefs=normalizePrefs(null);try{await store.set('prefs',prefs)}catch{}
   collapsed.clear();$('search').value='';setScope('all');selectedCreators=[];fillPeople()
   applyPrefsToControls();applyDetailLayout();fillProjects();$('rows').replaceChildren();schedule(true);loadDiagnostics()
 }
@@ -1826,9 +1830,9 @@ $('importApply').onclick=async()=>{
     const r=await bridge.request('settings.import',{text:importPending,parts})
     const failed={...r.failed}
     // The panel owns these three keys: normalised here, then written once.
-    if(r.panel.prefs){try{clearTimeout(prefsTimer);prefs=normalizePrefs(r.panel.prefs);await orca.storage.set('prefs',prefs);collapsed=new Set(prefs.collapsed);applyPrefsToControls();applyDetailLayout();explainCacheMode();fillProjects()}catch(e){failed.prefs=e.message||'寫入失敗'}}
-    if(r.panel.repoColors){try{clearTimeout(repoColorsTimer);repoColorsTimer=0;repoColors=normalizeRepoColors(r.panel.repoColors);await orca.storage.set(REPO_COLORS_KEY,repoColors);repoColorRevision++}catch(e){failed.repoColors=e.message||'寫入失敗'}}
-    if(r.panel.onboarding){try{introDismissed=true;$('onboarding').hidden=true;await orca.storage.set(INTRO_KEY,true)}catch(e){failed.onboarding=e.message||'寫入失敗'}}
+    if(r.panel.prefs){try{clearTimeout(prefsTimer);prefs=normalizePrefs(r.panel.prefs);await store.set('prefs',prefs);collapsed=new Set(prefs.collapsed);applyPrefsToControls();applyDetailLayout();explainCacheMode();fillProjects()}catch(e){failed.prefs=e.message||'寫入失敗'}}
+    if(r.panel.repoColors){try{clearTimeout(repoColorsTimer);repoColorsTimer=0;repoColors=normalizeRepoColors(r.panel.repoColors);await store.set(REPO_COLORS_KEY,repoColors);repoColorRevision++}catch(e){failed.repoColors=e.message||'寫入失敗'}}
+    if(r.panel.onboarding){try{introDismissed=true;$('onboarding').hidden=true;await store.set(INTRO_KEY,true)}catch(e){failed.onboarding=e.message||'寫入失敗'}}
     if(r.done.connection===true){$('collectionUrl').value=r.base||'';connectionConfigured=!!r.base;$('connectionNotice').hidden=connectionConfigured}
     const ok=parts.filter(k=>!failed[k]).map(k=>{const v=r.done[k];return IMPORT_LABELS[k]+(k==='repositoryLinks'&&v&&typeof v==='object'?' '+v.imported+' 筆':'')})
     const bad=Object.entries(failed).map(([k,m])=>IMPORT_LABELS[k]+'（'+m+'）')
@@ -1841,7 +1845,7 @@ $('importApply').onclick=async()=>{
   finally{b.disabled=false}
 }
 $('diagnostics').onclick=()=>loadDiagnostics()
-$('settingsPanel').addEventListener('toggle',()=>{if($('settingsPanel').open){loadDiagnostics();if(lmVisible()){if(!inv.projects&&!inv.loading)loadInventory();else if(lmDirty)renderLayoutManager(true)}}})
+$('settingsPanel').addEventListener('toggle',()=>{if($('settingsPanel').open){loadDiagnostics();loadDataCenter();if(lmVisible()){if(!inv.projects&&!inv.loading)loadInventory();else if(lmDirty)renderLayoutManager(true)}}})
 const mib=b=>(b/1048576).toFixed(2)+' MiB'
 async function loadDiagnostics(){
   try{
@@ -1861,6 +1865,100 @@ async function loadDiagnostics(){
     add('最近錯誤',d.errors.length?d.errors.map(e=>fullTime(e.at)+' '+e.where+'：'+e.message).join('\n'):'無')
     $('diagnosticText').textContent=JSON.stringify(d,null,2)
   }catch(e){$('diagnosticText').textContent=e.message}
+}
+
+// ---- v0.6.0 Data storage (data center) ---------------------------------------------------------
+// Status comes from one cheap worker call (directory counts, cached); the size only when the person asks for it.
+// The path being typed is kept apart from the one in use; 套用 works only for the path just checked, unchanged.
+let dc=null,dcChecked=null,dcApplying=false
+const DC_MODES={migrate:['搬移目前資料到新位置','先複製全部設定與審核歷程，逐一驗證後才切換；原位置的資料保留，不會刪除。'],fresh:['不搬移，建立空的資料中心','之後的設定與審核歷程存在新位置；原位置的資料保留，可隨時切回。'],use:['使用此位置已有的資料','讀取該資料中心原本的設定與審核歷程，不覆蓋、不合併。']}
+const sizeText=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':n<1073741824?(n/1048576).toFixed(1)+' MB':(n/1073741824).toFixed(2)+' GB'
+function renderDataCenter(){
+  if(!dc)return
+  const root=$('dcRoot');root.textContent=dc.root||'（未知）';root.title=dc.root||''
+  const st=dc.state==='ready'?'正常'+(dc.readOnly?'（只能讀取，變更不會儲存）':'')+(dc.isDefault?' · 預設位置':'')+(dc.layout==='legacy'?' · 審核歷程沿用 v0.5.x 位置（review-history）':''):dc.state==='unavailable'?'無法使用：'+(dc.error?.message||'未知原因'):'讀取中…'
+  $('dcState').textContent=st;$('dcState').classList.toggle('dc-bad',dc.state==='unavailable');$('dcState').classList.toggle('dc-warn',dc.state==='ready'&&dc.readOnly)
+  $('dcSchema').textContent=dc.schemaVersion!=null?dc.schemaVersion+(dc.storageId?'（資料中心識別碼 '+dc.storageId.slice(0,8)+'…）':''):'—'
+  $('dcSchema').title=dc.storageId||''
+  const s=dc.stats
+  $('dcSettings').textContent=s?s.settingsFiles+' 個檔案':'—'
+  $('dcRecords').textContent=s?s.historyRecords.toLocaleString()+' 筆':'—'
+  $('dcBytes').textContent=s&&s.bytes!=null?sizeText(s.bytes)+'（'+fullTime(s.measuredAt)+' 計算）':'尚未計算'
+  $('dcMeasure').disabled=dc.state!=='ready';$('dcOpen').disabled=dc.state!=='ready'
+  $('dcNotice').hidden=!dc.notice;$('dcNotice').textContent=dc.notice||''
+  $('dataCenterAlert').hidden=dc.state!=='unavailable';$('dataCenterAlertText').textContent=dc.state==='unavailable'?(dc.error?.message||'')+' 設定與審核歷程暫時無法讀取或儲存；TFS 查詢仍可使用。':''
+  if(!$('dcPath').value&&document.activeElement!==$('dcPath'))$('dcPath').value=dc.root||''
+}
+async function loadDataCenter(){try{dc=await bridge.request('dataCenter.status');renderDataCenter()}catch(e){$('dcState').textContent='無法讀取資料中心狀態：'+(e.message||'未知錯誤')}}
+function clearDcCheck(){dcChecked=null;$('dcResult').hidden=true;$('dcModes').hidden=true;$('dcModeList').replaceChildren();$('dcApply').disabled=true}
+function paintDcApply(){$('dcApply').disabled=dcApplying||!dcChecked||!dcChecked.modes.length||!!dcChecked.blocker||!$('dcModeList').querySelector('input:checked')||$('dcPath').value.trim()!==dcChecked.input}
+$('dcPath').oninput=()=>{if(dcChecked)clearDcCheck();$('dcApplyStatus').textContent=''}
+$('dcPath').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('dcCheck').click()}}
+$('dcDefault').onclick=()=>{if(!dc)return;$('dcPath').value=dc.defaultRoot;clearDcCheck();$('dcPath').focus()}
+$('dcRefresh').onclick=()=>loadDataCenter()
+$('dcCancel').onclick=()=>{clearDcCheck();$('dcPath').value=dc?.root||'';$('dcApplyStatus').textContent='已取消，資料儲存位置未變更。'}
+$('dcMeasure').onclick=async()=>{const b=$('dcMeasure');b.disabled=true;$('dcBytes').textContent='計算中…';try{const r=await bridge.request('dataCenter.measure',{},{timeoutMs:300000});if(dc&&r.stats)dc.stats=r.stats;renderDataCenter()}catch(e){$('dcBytes').textContent='無法計算：'+(e.message||'未知錯誤')}finally{b.disabled=dc?.state!=='ready'}}
+$('dcOpen').onclick=async()=>{try{const r=await bridge.request('dataCenter.open');if(!r.opened)toast(r.message||'未開啟資料夾')}catch(e){toast('未開啟資料夾：'+(e.message||'未知錯誤'))}}
+$('dcCheck').onclick=async()=>{
+  const input=$('dcPath').value.trim(),b=$('dcCheck');clearDcCheck();$('dcApplyStatus').textContent=''
+  b.disabled=true;$('dcResult').hidden=false;$('dcCheckResult').textContent='正在檢查…'
+  try{
+    const r=await bridge.request('dataCenter.inspect',{path:input},{timeoutMs:60000})
+    if($('dcPath').value.trim()!==input)return
+    dcChecked={...r,input}
+    const facts=[]
+    if(r.valid&&r.path&&r.path!==input)facts.push('實際路徑：'+r.path)
+    if(r.reparse)facts.push('此路徑經過 Junction 或符號連結，實際位置已一併檢查。')
+    if(r.writable===true)facts.push('讀寫及建立檔案：可')
+    else if(r.writable===false)facts.push('讀寫及建立檔案：不可（'+r.writeError+'）')
+    if(r.freeBytes!=null)facts.push('可用空間：'+sizeText(r.freeBytes))
+    $('dcCheckResult').textContent=(r.message||r.error||'')+(facts.length?'\n'+facts.join('；'):'')+(r.blocker&&r.modes.length?'\n目前不能切換：'+r.blocker:'')
+    $('dcCheckResult').style.whiteSpace='pre-line'
+    if(r.modes.length){
+      const list=$('dcModeList')
+      for(const m of r.modes){const label=node('label'),radio=node('input'),text=node('span');radio.type='radio';radio.name='dcMode';radio.value=m;radio.checked=r.modes.length===1;radio.onchange=paintDcApply;text.append(node('strong',DC_MODES[m][0]),node('span',DC_MODES[m][1],'muted'));label.append(radio,text);list.append(label)}
+      $('dcModes').hidden=false
+    }
+    paintDcApply()
+  }catch(e){$('dcCheckResult').textContent='無法檢查：'+(e.message||'未知錯誤')}
+  finally{b.disabled=false}
+}
+/** Saves what is waiting to be saved before the location changes (it belongs to the current data center). */
+async function flushPortable(){
+  if(prefsTimer){clearTimeout(prefsTimer);prefsTimer=0;try{await store.set('prefs',prefs)}catch{}}
+  if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;try{await store.set(REPO_COLORS_KEY,repoColors)}catch{}}
+}
+$('dcApply').onclick=async()=>{
+  const mode=$('dcModeList').querySelector('input:checked')?.value
+  if(dcApplying||!dcChecked||!mode||$('dcPath').value.trim()!==dcChecked.input)return
+  dcApplying=true;paintDcApply();$('dcCheck').disabled=true;$('dcCancel').disabled=true;$('dcPath').readOnly=true
+  $('dcApplyStatus').textContent='';showDcProgress({phase:'check',done:0,total:0,message:'正在準備…'})
+  try{
+    await flushPortable()
+    const r=await bridge.request('dataCenter.apply',{path:dcChecked.path,mode},{timeoutMs:3600000})
+    if(r.ok){
+      clearDcCheck();$('dcPath').value=r.status.root
+      $('dcApplyStatus').textContent='已切換到 '+r.status.root+'。'+(r.copied?'已複製並驗證 '+r.copied.files+' 個檔案（'+sizeText(r.copied.bytes)+'，審核歷程 '+r.copied.records+' 筆）；原位置的資料保留未刪除。':'')
+    }else $('dcApplyStatus').textContent='未切換：'+r.message
+  }catch(e){$('dcApplyStatus').textContent='未切換：'+(e.message||'未知錯誤')+'（若作業仍在背景進行，完成後狀態會自動更新）'}
+  finally{dcApplying=false;$('dcCheck').disabled=false;$('dcCancel').disabled=false;$('dcPath').readOnly=false;showDcProgress(null);paintDcApply();loadDataCenter()}
+}
+function showDcProgress(b){
+  $('dcProgress').hidden=!b;if(!b)return
+  const bar=$('dcBar');if(b.total){bar.max=b.total;bar.value=b.done}else bar.removeAttribute('value')
+  $('dcProgressText').textContent=b.message||''
+}
+bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b)})
+// Another location is in use now: everything portable is read again from it.
+bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await reloadPortable()})
+async function reloadPortable(){
+  try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
+  await loadRepoColors();repoColorRevision++
+  try{introDismissed=(await store.get(INTRO_KEY))===true||introDismissed}catch{}
+  applyPrefsToControls();applyDetailLayout();explainCacheMode()
+  try{const c=await bridge.request('connection.get');connectionConfigured=c.configured===true;$('collectionUrl').value=c.base||'';$('connectionNotice').hidden=connectionConfigured}catch{}
+  await loadLayout();loadBots();fillProjects()
+  $('rows').replaceChildren();schedule(true,true)
 }
 
 // ---- Send to the review Bot through the plugin's relay terminal ----------------------------------
@@ -2161,14 +2259,15 @@ bridge.on('view.progress',p=>{if(p.requestId===String(clock.version))showProgres
 bridge.on('layout.changed',dto=>applyLayout(dto))
 bridge.on('collection.changed',()=>{inv.projects=null;inv.repos=null;inv.error='';lmOpen.clear();loadLayout();projects=[];repos=[];reposLoaded=false;projectsLoaded=false;projectsReady=false;people=[];peopleState='none';dispatchInfo.clear();reviewInfo.clear();dispatchNotes.clear();clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;selectedKey='';selectedRow=null;det=null;$('detail').hidden=true;$('layout').classList.remove('hasDetail');$('rows').replaceChildren();fillProjects();schedule(true,true)})
 // Free this panel's list in the worker when the panel closes; the request may not finish, which is fine.
-addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;orca.storage.set(REPO_COLORS_KEY,repoColors).catch(()=>{})}activeWorkspace?.close();clearTimeout(dispatchTimer);bridge.request('view.release').catch(()=>{})})
+addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;store.set(REPO_COLORS_KEY,repoColors).catch(()=>{})}activeWorkspace?.close();clearTimeout(dispatchTimer);bridge.request('view.release').catch(()=>{})})
 async function start(){
-  try{prefs=normalizePrefs(await orca.storage.get('prefs'))}catch{prefs=normalizePrefs(null)}
+  try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   applyDetailLayout()
   await loadRepoColors()
   await loadLayout()
   applyPrefsToControls();explainCacheMode()
-  try{const dismissed=await orca.storage.get(INTRO_KEY);$('onboarding').hidden=introDismissed||dismissed===true}catch{$('onboarding').hidden=false}
+  try{const dismissed=await store.get(INTRO_KEY);$('onboarding').hidden=introDismissed||dismissed===true}catch{$('onboarding').hidden=false}
+  loadDataCenter()
   try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured===true;$('collectionUrl').value=connection.base||'';if(!connectionConfigured){$('onboarding').hidden=false;showConnectionNeeded()}}catch{connectionConfigured=false;$('onboarding').hidden=false;showConnectionNeeded()}
   try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;renderIntro();prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
   $('queryRange').value=prefs.range

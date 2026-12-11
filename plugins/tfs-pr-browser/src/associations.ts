@@ -52,7 +52,9 @@ export class Associations {
   private collection = ''
   private pending: Promise<any> | null = null
   private writes: Promise<unknown> = Promise.resolve()
-  constructor(private orca: OrcaWorkerApi, private repositories: (force: boolean) => Promise<Repo[]>, private detect = localRemotes) {}
+  /** v0.6.0: the links are kept in the data center (`store`); Orca storage only when none is given (tests). */
+  private store: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
+  constructor(private orca: OrcaWorkerApi, private repositories: (force: boolean) => Promise<Repo[]>, private detect = localRemotes, store?: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }) { this.store = store ?? orca.storage }
   supported() { return this.orca.host.has('project.list') && this.orca.host.has('workspace.list') && this.orca.host.has('workspace.readContext') }
   invalidate() { this.at = 0 }
   /** v0.5.4 settings import: only links of Orca projects that exist here (same project id and host). */
@@ -67,9 +69,9 @@ export class Associations {
     const task = this.writes.then(async () => {
       const { usable, skipped } = await this.matchLinks(links)
       if (usable.length) {
-        const saved = await this.orca.storage.get(KEY)
+        const saved = await this.store.get(KEY)
         const current = Array.isArray(saved) ? saved.filter((l: any) => l && typeof l.projectId === 'string') as Link[] : []
-        await this.orca.storage.set(KEY, merge(current, usable) as any)
+        await this.store.set(KEY, merge(current, usable) as any)
         this.at = 0
       }
       return { imported: usable.length, skipped }
@@ -98,7 +100,7 @@ export class Associations {
     const base = getBase()
     const [ps, ws, repos, saved] = await Promise.all([
       this.orca.host.call('project.list', {}).catch(() => { throw new Error('無法讀取 Orca 專案清單，請確認 Workspace 讀取權限與主機連線。') }), this.orca.host.call('workspace.list', {}).catch(() => { throw new Error('無法讀取 Orca Workspace 清單，請確認讀取權限與主機連線。') }),
-      this.repositories(force), this.orca.storage.get(KEY),
+      this.repositories(force), this.store.get(KEY),
     ])
     if (base !== getBase()) throw new Error('TFS Collection 已變更，請重新偵測關聯。')
     if (ps.truncated || ws.truncated || ps.projects.length > 300) throw new Error('Orca 專案或 Workspace 清單超過整合上限，請縮小範圍或使用全部 TFS。')
@@ -124,7 +126,7 @@ export class Associations {
     if (base !== getBase()) throw new Error('TFS Collection 已變更，請重新偵測關聯。')
     const retained = links.filter(l => l.collection !== base || !ps.projects.some(p => p.id === l.projectId && p.hostId === l.hostId))
     const current = rows.map(r => r.link).filter(Boolean)
-    await this.orca.storage.set(KEY, [...retained, ...current].slice(-300))
+    await this.store.set(KEY, [...retained, ...current].slice(-300))
     this.rows = rows
     this.links = [...retained, ...current].slice(-300)
     this.at = Date.now()
@@ -148,7 +150,7 @@ export class Associations {
     // Explicitly unlinked projects stay unlinked across restarts.
     if (!repo) links.push({ projectId: row.id, hostId: row.hostId, collection: getBase(), tfsProjectId: '', repoId: '', source: 'none' })
     if (repo) links.push({ projectId: row.id, hostId: row.hostId, collection: getBase(), tfsProjectId: repo.projectId, repoId: repo.id, source: 'manual' })
-    await this.orca.storage.set(KEY, links.slice(-300))
+    await this.store.set(KEY, links.slice(-300))
     this.at = 0
     return this.inventory()
   }

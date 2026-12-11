@@ -107,7 +107,7 @@ export function parseStatusReply(body: string): { status: any; text: string; err
  * plugin metadata in TFS comments (no more [TFSPR-REVIEW]). A v4 relay keeps running on relay-v4 for its own pending
  * answers; nothing writes to its queue any more.
  *
- * Directory protocol (dir = %LOCALAPPDATA%\Orca-TFSPR\relay-v5):
+ * Directory protocol (dir = %LOCALAPPDATA%\Orca-TFSPR\relay-v5; config.json historyDir = the data center's review history):
  *   queue/<uuid>.json      request written atomically by the worker
  *   claimed/<uuid>.json    claimed by atomic rename; a claimed request is never sent twice
  *   results/<uuid>.json    sending | accepted | failed | rejected | expired | unknown
@@ -119,7 +119,10 @@ export function parseStatusReply(body: string): { status: any; text: string; err
  */
 export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHistoryStore, parseStatus?: typeof parseStatusReply): void {
   const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), os = require('node:os'), crypto = require('node:crypto')
-  const history = historyFactory ? historyFactory(path.join(path.dirname(dir), 'review-history')) : null
+  // v0.6.0: the worker names the review history directory (the data center's pr-logs) in config.json. Read once at
+  // start: a relay keeps one location for its whole life (the plugin closes it before the data center changes).
+  const historyRoot = (() => { try { const c = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')); if (c && typeof c.historyDir === 'string' && path.isAbsolute(c.historyDir)) return c.historyDir } catch {} return path.join(path.dirname(dir), 'review-history') })()
+  const history = historyFactory ? historyFactory(historyRoot) : null
   const preserve = (id: string) => {
     if (!history) return
     const req = readJson(p('done', id + '.json')) || readJson(p('claimed', id + '.json')) || readJson(p('queue', id + '.json')) || readJson(p('tracking', id + '.json'))
@@ -152,7 +155,7 @@ export function relayMain(dir: any, opts: any, historyFactory?: typeof reviewHis
   const aliases = new Map<string, string>()
   let lastActivity = Date.now(), stopping = false
   const watching = () => { let n = 0; for (const id of awaiting.values()) { const t = readJson(p('tracking', id + '.json')); if (t && !t.timedOutAt) n++ } return n }
-  const beat = (state: string, extra?: any) => { try { writeJson(p('heartbeat.json'), { version: VERSION, pid: process.pid, handle, state, startedAt, at: new Date().toISOString(), pendingReviews: awaiting.size, ...(extra || {}) }) } catch {} }
+  const beat = (state: string, extra?: any) => { try { writeJson(p('heartbeat.json'), { version: VERSION, pid: process.pid, handle, state, startedAt, at: new Date().toISOString(), pendingReviews: awaiting.size, historyDir: history ? historyRoot : null, ...(extra || {}) }) } catch {} }
 
   // Single instance: a lock file holding the owner's pid. The pid alone cannot prove the owner is alive:
   // on Windows process.kill(pid, 0) answers EPERM for some pids that no longer exist, and pids are reused.

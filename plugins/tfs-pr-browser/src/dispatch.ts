@@ -169,18 +169,34 @@ const exec: Exec = (file, args, timeoutMs) => new Promise(resolve => {
 
 export class CliError extends Error { constructor(message: string, readonly code: string) { super(message) } }
 
-/** `legacyDir` (tests) is one older Home Chat (v3) directory; by default the v4 and v3 directories are read. */
-export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv; sleep?: (ms: number) => Promise<void>; dir?: string; legacyDir?: string; legacyDirs?: { dir: string; chatMode: 'review' | 'home' }[] } = {}) {
+/** Two paths name the same folder (case-insensitive on Windows). */
+const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase().replace(/[\\/]+$/, '') === b.toLowerCase().replace(/[\\/]+$/, '') : a.replace(/\/+$/, '') === b.replace(/\/+$/, '')
+/**
+ * `legacyDir` (tests) is one older Home Chat (v3) directory; by default the v4 and v3 directories are read.
+ * `historyDir` (v0.6.0): where the review history lives now (the data center's pr-logs); '' while the data center
+ * cannot be used or is moving, and then nothing is written to any history. Default: next to the relay directory.
+ */
+export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv; sleep?: (ms: number) => Promise<void>; dir?: string; legacyDir?: string; legacyDirs?: { dir: string; chatMode: 'review' | 'home' }[]; historyDir?: () => string } = {}) {
   const run = options.exec ?? exec
   const env = options.env ?? process.env
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
   const dir = options.dir ?? relayDir(env)
   const legacies = options.legacyDirs ?? (options.legacyDir || options.dir ? [{ dir: options.legacyDir ?? join(dir, 'legacy'), chatMode: 'home' as const }] : legacyRelayDirs(env))
   const legacyDir = legacies[legacies.length - 1].dir
-  const history = createReviewHistory(join(dirname(dir), 'review-history'))
+  /** Where a relay that does not say otherwise (v0.5.x, or no historyDir in its config) writes the history. */
+  const relayDefaultHistory = join(dirname(dir), 'review-history')
+  const historyDir = options.historyDir ?? (() => relayDefaultHistory)
+  let opened: { root: string; store: ReturnType<typeof createReviewHistory> } | null = null
+  /** The review history of the current data center; undefined while it cannot be used (nothing is written then). */
+  const historyOf = () => {
+    const root = historyDir()
+    if (!root) return undefined
+    if (!opened || opened.root !== root) opened = { root, store: createReviewHistory(root) }
+    return opened.store
+  }
   /** Every relay directory this worker reads, newest protocol first. */
   const relayDirs = () => [dir, ...legacies.map(l => l.dir)]
-  const migrateHistory = () => relayDirs().map(d => history.migrateRelay(d))
+  const migrateHistory = () => { const h = historyOf(); return h ? relayDirs().map(d => h.migrateRelay(d)) : [] }
   const file = (...parts: string[]) => join(dir, ...parts)
   const readJson = (path: string): any => { try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null } }
   /** First of the current and older relay directories that has this file. */
@@ -267,8 +283,14 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
   /** Make sure our own relay terminal runs in the Bot's home. Never types into a terminal; a dead relay's terminal is closed and replaced. */
   async function ensureRelay(bot: Bot): Promise<string> {
     const status = relayStatus()
+    // The relay must write the review history where the plugin reads it (the current data center).
+    const historyRoot = historyOf()?.root
+    if (!historyRoot) throw new CliError('資料中心目前無法使用或正在搬移，無法保存審核歷程。請到「設定 → 資料儲存」確認後再送審。未送出。', 'data_center')
     if (status.running) {
       if (status.heartbeat.version !== RELAY_VERSION) throw new CliError('中繼仍使用舊版派送規則。請等現有請求收到最終回覆後，在面板關閉中繼再送審，外掛會建立新版中繼。未送出。', 'relay_upgrade')
+      // A relay started before the data center changed (or by v0.5.x, which says nothing) keeps its old history location.
+      const writes = typeof status.heartbeat.historyDir === 'string' && status.heartbeat.historyDir ? status.heartbeat.historyDir : relayDefaultHistory
+      if (!samePath(writes, historyRoot)) throw new CliError('執行中的中繼仍寫入另一個審核歷程位置（資料儲存位置變更前啟動）。請等現有審核回報後，在「審核 Bot」面板關閉中繼再送審；外掛會用目前的資料中心重新啟動中繼。未送出。', 'relay_history')
       return String(status.heartbeat.handle)
     }
     if (status.pendingCreate) throw new CliError('上次建立中繼 terminal 的結果不明。請在 Orca 檢查 Bot 工作區是否有「' + RELAY_TITLE + '」，關閉多餘的分頁後按「重設中繼」。未送出。', 'relay_unknown')
@@ -282,7 +304,8 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     const node = await nodePath(), cliPath = resolveCli(env)
     mkdirSync(dir, { recursive: true })
     writeFileSync(file('relay.cjs'), relayScript(), 'utf8')
-    writeJson(file('config.json'), { cli: cliPath ? [cliPath] : [], idleMinutes: 60, base: getBase() })
+    // historyDir: passed explicitly, never derived from the relay directory (v0.6.0 data center).
+    writeJson(file('config.json'), { cli: cliPath ? [cliPath] : [], idleMinutes: 60, base: getBase(), historyDir: historyRoot })
     // Record the intent before creating: an ambiguous create must never lead to a second terminal.
     writeJson(file('terminal.json'), { workspace, handle: null, botId: bot.id, createdAt: new Date().toISOString() })
     const command = '& ' + psQuote(node) + ' ' + psQuote(file('relay.cjs')) + ' ' + psQuote(dir) + ' ; exit'
@@ -306,7 +329,7 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     if (config && config.base !== getBase()) writeJson(file('config.json'), { ...config, base: getBase() })
     const target = file('queue', request.requestId + '.json'), tmp = target + '.tmp'
     writeFileSync(tmp, JSON.stringify(request)); renameSync(tmp, target)
-    history.ingest({ ...request, state: 'queued', at: request.at }, 'dispatch-queue')
+    historyOf()?.ingest({ ...request, state: 'queued', at: request.at }, 'dispatch-queue')
   }
   // Requests sent by an older relay live in its directory: read their results and answers there.
   const result = (requestId: string) => UUID.test(requestId) ? readAny('results', requestId + '.json') : null
@@ -366,6 +389,12 @@ export function createDispatcher(options: { exec?: Exec; env?: NodeJS.ProcessEnv
     if (!UUID.test(chatId)) throw new CliError('Chat ID 不正確。', 'bad_chat')
     return cli(['bot', 'chats', 'open', chatId, '--bot', bot.id, '--focus'])
   }
-  return { cli, orcaSupport, bots, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, history, migrateHistory }
+  /** Requests waiting in a relay queue or being sent (none may exist while the data center switches). */
+  function queued(): number {
+    let n = 0
+    for (const d of relayDirs()) for (const sub of ['queue', 'claimed']) { try { n += readdirSync(join(d, sub)).filter(x => /^[0-9a-f-]{36}\.json$/i.test(x)).length } catch {} }
+    return n
+  }
+  return { cli, orcaSupport, bots, resolveBot, chats, ensureRelay, enqueue, result, replies, tracking, lastSent, sentRecords, withdraw, relayStatus, closeRelay, resetRelay, openChat, dir, legacyDir, relayDirs, get history() { return historyOf() }, migrateHistory, queued }
 }
 export type Dispatcher = ReturnType<typeof createDispatcher>

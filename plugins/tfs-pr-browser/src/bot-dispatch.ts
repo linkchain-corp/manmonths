@@ -31,8 +31,14 @@ export function createLock() {
  * never overwrite each other. Only the relay start and enqueue are serialized; waiting for the
  * relay's answer happens outside the lock, so one slow send does not block another PR.
  */
-export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, options: { dispatcher?: Dispatcher; resultWaitMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {}) {
+export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, options: { dispatcher?: Dispatcher; resultWaitMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number
+  /** v0.6.0: where the chosen Bot is kept (the data center); the send ledgers stay in Orca storage. */
+  settings?: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
+  /** v0.6.0: a reason no send may start now (the data center is switching), or ''. */
+  paused?: () => string } = {}) {
   const d = options.dispatcher ?? createDispatcher()
+  const settings = options.settings ?? orca.storage
+  const paused = options.paused ?? (() => '')
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
   const now = options.now ?? Date.now
   const resultWaitMs = options.resultWaitMs ?? 75000
@@ -230,7 +236,8 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   handle('reviewHistory.retry', async () => { await historyReady; await migrateStorageHistory(); d.history?.retry(); return d.history?.diagnostics() ?? null })
   handle('bot.list', async () => {
     try {
-      const bots = await d.bots(), saved = String(await orca.storage.get(BOT) ?? '')
+      // The saved choice is optional: an unreadable data center falls back to the default Bot name.
+      const bots = await d.bots(), saved = String(await settings.get(BOT).catch(() => '') ?? '')
       const selected = bots.find(b => b.id === saved && !b.paused) ?? bots.find(b => b.name === DEFAULT_BOT && !b.paused) ?? null
       return { ok: true, bots, selected: selected?.id ?? '', relay: d.relayStatus() }
     } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
@@ -240,12 +247,13 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   handle('bot.select', async (input: any) => {
     const id = String(input?.botId ?? '')
     if (!UUID.test(id)) throw new Error('Bot ID 格式不正確')
-    await orca.storage.set(BOT, id); return { ok: true }
+    await settings.set(BOT, id); return { ok: true }
   })
 
   handle('dispatch.send', async (input: any) => {
     const key = String(input?.key ?? '')
     if (sendingKeys.has(key)) return { state: 'busy', error: { code: 'busy', message: '這個 PR 正在送出中，請等候結果。' } }
+    if (paused()) return { state: 'error', error: { code: 'data_center', message: paused() } }
     const row = deps.findRow(key)
     if (!row) return { state: 'error', error: { code: 'stale', message: '清單已過期，請重新整理後再送。' } }
     const support = await d.orcaSupport()
@@ -285,6 +293,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       if (chatWarning) reasons.push(chatWarning)
       if (reasons.length && input?.confirm !== true) return { state: 'confirm', reasons, entry: previous ?? null, sha: pr.sourceCommit }
       const entry = await relayLock(async () => {
+        if (paused()) throw new CliError(paused(), 'data_center')
         await d.ensureRelay(bot)
         const at = new Date(now())
         // The reviewed version is Source + Target SHA as TFS has them now; targetSha is left out when TFS did not give one.
@@ -345,5 +354,6 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   handle('relay.start', async (input: any) => relayLock(async () => { try { const support = await d.orcaSupport(); if (!support.ok) return { started: false, error: { code: 'orca_too_old', message: support.message } }; const bot = await d.resolveBot(String(input?.botId ?? '')); return { started: true, handle: await d.ensureRelay(bot), relay: d.relayStatus() } } catch (e) { return { started: false, error: errorOf(e), relay: d.relayStatus() } } }))
   handle('relay.close', async () => relayLock(() => d.closeRelay()))
   handle('relay.reset', async () => relayLock(async () => { try { return d.resetRelay() } catch (e) { return { reset: false, error: errorOf(e) } } }))
-  return d
+  // v0.6.0 `sending`: sends being prepared right now (none may be while the data center switches).
+  return Object.assign(d, { sending: () => sendingKeys.size })
 }

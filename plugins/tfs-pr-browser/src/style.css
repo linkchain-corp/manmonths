@@ -816,3 +816,14 @@ html.light .drag-src{filter:drop-shadow(0 6px 14px rgba(0,0,0,.18))}
 .tx-parts input:disabled+span{opacity:.6}
 
 #introConnectionForm{margin-bottom:16px;display:grid;gap:8px}#introConnectionForm[hidden]{display:none}#introCollectionUrl{width:100%;box-sizing:border-box}#introConnectionStatus{color:var(--warn);overflow-wrap:anywhere}
+/* v0.6.0 data storage: long paths wrap and stay selectable; the same buttons, type and radius as other settings. */
+.dc-status{margin-top:6px}.dc-path{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;user-select:all;font-size:11.5px}
+.dc-change{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px}.dc-change>label{display:block;font-size:12px;margin-bottom:4px}
+.dc-change .row{flex-wrap:nowrap}.dc-change input{min-width:0;flex:1}
+.dc-result{margin-top:6px}.dc-result>p{margin:4px 0;overflow-wrap:anywhere;font-size:12px}
+.dc-modes{border:1px solid var(--line);border-radius:var(--radius);margin:6px 0;padding:6px 10px;font-size:12px}.dc-modes legend{padding:0 4px;color:var(--muted)}
+.dc-modes label{display:flex;gap:6px;align-items:flex-start;padding:3px 0;cursor:pointer}.dc-modes label .muted{display:block;font-size:11px}
+.dc-progress{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px}.dc-progress progress{flex:0 0 160px;accent-color:var(--pri)}
+#dcApplyStatus{font-size:12px;overflow-wrap:anywhere}#dcApplyStatus:empty{display:none}
+.dc-modes input[type=radio]{width:auto;min-height:0;margin:3px 0 0;padding:0;flex:none}.dc-modes label>span{flex:1;min-width:0}
+.dc-bad{color:var(--bad)}.dc-warn{color:var(--warn)}
