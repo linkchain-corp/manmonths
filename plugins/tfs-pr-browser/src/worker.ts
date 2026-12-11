@@ -13,7 +13,7 @@ import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 
-export const VERSION = '0.5.8'
+export const VERSION = '0.5.9'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']

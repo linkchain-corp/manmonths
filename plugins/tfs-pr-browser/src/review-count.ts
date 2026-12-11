@@ -2,7 +2,7 @@
 export const COUNT_ROLES = ['all', 'review', 'mine'] as const
 type CountRole = typeof COUNT_ROLES[number]
 type CountStatus = { text: string; tooltip: string; tone: 'neutral' | 'accent' | 'warning' | 'success' }
-const LABELS = { all: '全部 PR', review: '待我審核', mine: '我建立的' }
+const LABELS = { all: '全部 PR', review: '待我審核 PR', mine: '我建立的 PR' }
 const TONES = { all: 'accent', review: 'warning', mine: 'success' } as const
 
 function valueOf(s: any, role: CountRole): string {
