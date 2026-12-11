@@ -3,7 +3,7 @@
   "id": "tfs-pr-browser",
   "publisher": "linkchain-corp",
   "name": "TFS PR 清單",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "在 Orca 集中瀏覽與搜尋 TFS／Azure DevOps Server 的 PR，掌握待審核、建立者與處理狀態；可選用 AI Bot 協助審核及 Orca 專案關聯。",
   "author": {
     "name": "人月",
@@ -32,18 +32,18 @@
     "statusBarItems": [
       {
         "id": "tfs-reader",
-        "tooltip": "唯讀 TFS PR 清單",
+        "tooltip": "整個 Collection 作用中的待我審核 PR 數量，正在準備更新",
         "icon": "branch",
-        "text": "TFS PR"
+        "text": "待我審核 —"
       }
     ],
     "settings": [
       {
         "key": "tfsCollectionUrl",
         "title": "TFS Collection 網址",
-        "description": "TFS／Azure DevOps Server 的 Collection 網址（必須是 https）。預設為公司 TFS，通常不用修改；清空時外掛不會連線。",
+        "description": "TFS／Azure DevOps Server 的 HTTPS Collection 網址。安裝後請先在快速入門填入並儲存；未設定時不會連線。",
         "type": "string",
-        "default": "https://tfs.lingcheng.tw/tfs/DefaultCollection",
+        "default": "",
         "maxLength": 300,
         "placeholder": "https://tfs.example.com/tfs/DefaultCollection"
       }

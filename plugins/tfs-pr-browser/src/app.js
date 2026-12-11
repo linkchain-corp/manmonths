@@ -228,10 +228,15 @@ function renderIntro(){
   $('introLinksState').textContent=!introState.linksSupported?'目前版本不支援':invalid?(linked?'部分關聯需確認':'關聯需確認'):linked?'已就緒 · '+linked+' 個':introState.linksKnown?'尚未關聯':'尚未載入'
   $('introLinksText').textContent=!introState.linksSupported?'仍可直接使用全部 TFS 查詢。':linked?'已關聯的專案可用於縮小查詢範圍；也可繼續查詢全部 TFS。':introState.linksKnown?'可直接查詢全部 TFS；需要時再關聯 Orca 專案或 Workspace。':'尚未載入關聯資料。可直接查詢 TFS，或進入管理查看既有設定。'
   $('introLinksAction').textContent=introState.linksKnown&&!linked?'設定關聯':'管理關聯';$('introLinksAction').hidden=!introState.linksSupported;$('introLinksRow').dataset.tone=invalid?'warn':linked?'ready':''
-  $('introReadiness').textContent=missing?'尚需設定 TFS 連線；你仍可先進入主畫面。':state==='ok'?'已可使用，從 PR 清單開始。':state==='partial'?'可以開始瀏覽；部分專案目前無法讀取。':state==='error'?'可先進入主畫面，查看查詢錯誤並調整設定。':'可先進入清單，TFS 查詢會繼續進行。'
+  $('introReadiness').textContent=missing?'請先填入並儲存 TFS Collection 網址，才能開始使用。':state==='ok'?'已可使用，從 PR 清單開始。':state==='partial'?'可以開始瀏覽；部分專案目前無法讀取。':state==='error'?'可先進入主畫面，查看查詢錯誤並調整設定。':'可先進入清單，TFS 查詢會繼續進行。'
+  $('introConnectionForm').hidden=!missing
+  for(const el of $('app').children)if(el.id!=='onboarding'&&el.tagName!=='SCRIPT')el.inert=missing
+  for(const id of ['dismissIntro','startIntro','introBotAction','introLinksAction'])$(id).disabled=missing
+  if(missing)$('introTfsAction').hidden=true
 }
 function openDrawer(id){showManagement(id)}
 function guideTo(action){
+  if(!connectionConfigured){$('onboarding').hidden=false;renderIntro();$('introCollectionUrl').focus();return}
   if(!$('onboarding').hidden)$('dismissIntro').click()
   if(action==='search'){closeManagement();$('onboarding').hidden=true;$('search').focus();return}
   if(action==='links'){openDrawer('linksPanel');return}
@@ -239,8 +244,8 @@ function guideTo(action){
   openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'collectionUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
-$('dismissIntro').onclick=async()=>{introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await orca.storage.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
-$('startIntro').onclick=()=>{$('dismissIntro').click();$('search').focus()}
+$('dismissIntro').onclick=async()=>{if(!connectionConfigured)return;introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await orca.storage.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
+$('startIntro').onclick=()=>{if(!connectionConfigured)return;$('dismissIntro').click();$('search').focus()}
 $('replayIntro').onclick=()=>{closeManagement();renderIntro();$('onboarding').hidden=false;$('introTitle').focus()}
 $('searchHelp').onclick=()=>{openDrawer('helpPanel');$('helpPanel').querySelector('summary:not([hidden])').focus()}
 for(const button of document.querySelectorAll('[data-search-example]'))button.onclick=()=>{$('search').value=button.dataset.searchExample;guideTo('search');schedule(true)}
@@ -250,6 +255,12 @@ function showConnectionNeeded(){
   $('connectionNotice').hidden=false;$('listPane').classList.remove('loading');$('rows').setAttribute('aria-busy','false')
   $('rows').replaceChildren(node('div','尚未設定 TFS 連線；請先確認上方連線設定。Bot 與專案關聯皆為選用。','empty'))
   $('count').textContent='尚未連線';setSync('idle','尚未設定 TFS');$('error').hidden=true
+}
+$('introConnectionForm').onsubmit=async e=>{
+  e.preventDefault();const button=$('introSaveConnection');button.disabled=true;$('introConnectionStatus').textContent='正在儲存…'
+  try{const result=await bridge.request('connection.save',{base:$('introCollectionUrl').value});if(result.configured!==true)throw new Error('請填入有效的 TFS Collection 網址。');connectionConfigured=true;$('collectionUrl').value=result.base||'';$('connectionNotice').hidden=true;connectionPending=true;$('introConnectionStatus').textContent='';renderIntro();schedule(true,true);$('startIntro').focus()}
+  catch(error){$('introConnectionStatus').textContent='未儲存：'+(error.message||'請稍後重試。');$('introCollectionUrl').focus()}
+  finally{button.disabled=false}
 }
 $('connectionForm').onsubmit=async e=>{
   e.preventDefault();const button=$('saveConnection');button.disabled=true;$('connectionStatus').textContent='正在儲存連線設定…'
@@ -1452,6 +1463,7 @@ let managementPage='',returnFocus=null,returnScroll=0
 const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','botPanel','settingsPanel','helpPanel','linksPanel'].includes(el.id))
 for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
 function showManagement(id){
+  if(!connectionConfigured){$('onboarding').hidden=false;renderIntro();$('introCollectionUrl').focus();return}
   activeWorkspace?.close()
   if(!managementPage){returnFocus=document.activeElement;returnScroll=window.scrollY}
   managementPage=id;$('onboarding').hidden=true;$('management').hidden=false
@@ -1477,7 +1489,7 @@ for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManageme
 document.addEventListener('keydown',e=>{
   if(!$('onboarding').hidden){
     if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();$('dismissIntro').click();return}
-    if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button')].filter(b=>!b.hidden&&!b.disabled),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
+    if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button,input')].filter(b=>!b.hidden&&!b.disabled&&!b.closest('[hidden]')),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
     return
   }
   if(e.key==='Escape'&&managementPage){e.preventDefault();e.stopImmediatePropagation();closeManagement()}
@@ -2157,7 +2169,7 @@ async function start(){
   await loadLayout()
   applyPrefsToControls();explainCacheMode()
   try{const dismissed=await orca.storage.get(INTRO_KEY);$('onboarding').hidden=introDismissed||dismissed===true}catch{$('onboarding').hidden=false}
-  try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured!==false;$('collectionUrl').value=connection.base||'';if(!connectionConfigured)showConnectionNeeded()}catch{}
+  try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured===true;$('collectionUrl').value=connection.base||'';if(!connectionConfigured){$('onboarding').hidden=false;showConnectionNeeded()}}catch{connectionConfigured=false;$('onboarding').hidden=false;showConnectionNeeded()}
   try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;renderIntro();prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
   $('queryRange').value=prefs.range
   renderIntro();if(!$('onboarding').hidden)$('introTitle').focus()

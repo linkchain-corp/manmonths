@@ -504,12 +504,14 @@ test('未設定連線：提供直接設定入口，不誤判無 PR；儲存後�
   assert.equal(t.callsOf('view.query').length,0)
   assert.equal(t.by('count').textContent,'尚未連線')
   t.win.document.querySelector('#connectionNotice [data-guide]').click();await t.tick(0)
-  assert.equal(t.by('settingsPanel').open,true);assert.equal(t.win.document.activeElement,t.by('collectionUrl'))
-  t.by('collectionUrl').value='bad';t.by('connectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
-  assert.equal(t.by('connectionStatus').textContent.includes('未儲存'),true);assert.equal(t.callsOf('view.query').length,0)
-  t.by('collectionUrl').value='https://tfs.example.com/tfs/C';t.by('connectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.win.document.activeElement,t.by('introCollectionUrl'))
+  t.by('introCollectionUrl').value='bad';t.by('introConnectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.equal(t.by('introConnectionStatus').textContent.includes('未儲存'),true);assert.equal(t.callsOf('view.query').length,0)
+  assert.equal(t.by('startIntro').disabled,true);assert.equal(t.by('onboarding').hidden,false)
+  t.by('introCollectionUrl').value='https://tfs.example.com/tfs/C';t.by('introConnectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
   assert.equal(t.by('connectionNotice').hidden,true);assert.equal(t.callsOf('view.query').length,1)
-  await t.complete();assert.equal(t.by('connectionStatus').textContent.includes('連線成功'),true)
+  assert.equal(t.by('startIntro').disabled,false);assert.equal(t.by('onboarding').hidden,false)
+  t.by('startIntro').click();await t.tick(0);assert.equal(t.by('onboarding').hidden,true)
  }finally{t.close()}
 })
 
@@ -976,20 +978,26 @@ test('Welcome shows live TFS results, optional states and a single primary start
  } finally {t.close()}
 })
 
-test('Welcome keeps start available with no connection, Bot or associations and offers only relevant setup',async()=>{
- const t=await setup({connection:{configured:false,base:''},bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
+test('Welcome requires a saved connection even if onboarding was dismissed before; Escape and navigation cannot bypass it',async()=>{
+ const t=await setup({introDismissed:true,connection:{configured:false,base:''},bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
  try {
   assert.equal(t.by('introTfsState').textContent,'尚未設定')
-  assert.equal(t.by('introTfsAction').hidden,false)
+  assert.equal(t.by('introTfsAction').hidden,true)
   assert.equal(t.by('introTfsAction').textContent,'設定連線')
   assert.equal(t.by('introBotState').textContent,'尚未設定')
   assert.equal(t.by('introBotAction').textContent,'設定 Bot')
-  assert.equal(t.by('startIntro').disabled,false)
+  assert.equal(t.by('startIntro').disabled,true)
   assert.equal(t.callsOf('view.query').length,0)
   t.by('startIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,true)
+  assert.equal(t.by('onboarding').hidden,false)
   assert.equal(t.by('connectionNotice').hidden,false)
-  assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
+  t.by('dismissIntro').click();await t.tick(0);assert.equal(t.by('onboarding').hidden,false)
+  t.by('introCollectionUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false)
+  t.by('settingsBtn').click();assert.equal(t.by('management').hidden,true)
+  assert.equal(t.by('introConnectionForm').hidden,false)
+  t.by('introCollectionUrl').focus();t.by('introCollectionUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true}))
+  assert.equal(t.win.document.activeElement,t.by('introSaveConnection'))
  } finally {t.close()}
 })
 

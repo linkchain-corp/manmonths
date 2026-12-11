@@ -10,7 +10,7 @@ setBase('https://tfs.example.com/tfs/DefaultCollection')
 test('發佈設定保留公司 TFS 預設值與既有外掛 ID',async()=>{
   const manifest=JSON.parse(await readFile(new URL('../orca-plugin.json',import.meta.url),'utf8'))
   assert.equal(manifest.id,'tfs-pr-browser')
-  assert.equal(manifest.contributes.settings.find((s:any)=>s.key==='tfsCollectionUrl').default,'https://tfs.lingcheng.tw/tfs/DefaultCollection')
+  assert.equal(manifest.contributes.settings.find((s:any)=>s.key==='tfsCollectionUrl').default,'')
 })
 const project={id:'00000000-0000-4000-8000-000000000001',name:'DEMO-002',description:'範例平台'}
 const raw=(id=1,creator='U1',name='同名')=>({repository:{id:'repo1',name:'Web'},pullRequestId:id,createdBy:{id:creator,displayName:name,uniqueName:'EXAMPLE\\'+creator},status:'active',title:'新增 A PR 中文',creationDate:'2026-01-01T00:00:00Z',reviewers:[{id:'G1',vote:0}],sourceRefName:'refs/heads/test',targetRefName:'refs/heads/main'})

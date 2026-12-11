@@ -7,16 +7,18 @@ import { BASE_SETTING, getBase, setBase, parseBase, GUID, lower, setAliasLookup 
 import { LayoutStore, LAYOUT_KEY, scopeOf } from './layout'
 import { collate } from './view'
 import { cacheModeOf } from './cache'
+import { createReviewCounter } from './review-count'
 import { Associations } from './associations'
 import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 
-export const VERSION = '0.5.6'
+export const VERSION = '0.5.7'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
 const timers: ReturnType<typeof setInterval>[] = []
+let stopReviewCounter: (() => void) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
   let baseError = ''
@@ -28,15 +30,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     layout: () => layout.ready && getBase() ? layout.view(getBase()) : undefined,
     listed: (projects, repos) => { const base = getBase(); if (base) void layout.appendKnown(base, projects ? projects.map(p => p.id) : null, repos ? repos.map(r => ({ projectId: r.projectId, id: r.id })) : null) } })
   const associations = new Associations(orca, force => engine.repoList('', force))
+  const reviewCounter = createReviewCounter(engine, getBase, async status => { await orca.host.call('statusBar.update', { id: 'tfs-reader', ...status }) })
+  stopReviewCounter = reviewCounter.stop
   const queryTokens = new Map<string, symbol>()
   // The TFS collection URL is a plugin setting, so the source holds no company address.
   const loadBase = async () => {
     const before = getBase()
     try { setBase(await orca.settings.get(BASE_SETTING)); baseError = '' } catch (e) { setBase(''); baseError = (e as Error).message }
-    if (before !== getBase()) { queryTokens.clear(); associations.invalidate(); engine.reset() }
+    if (before !== getBase()) { queryTokens.clear(); associations.invalidate(); engine.reset(); reviewCounter.reset() }
   }
   let ready = loadBase()
-  orca.settings.onDidChange(({ key }) => { if (key === BASE_SETTING) ready = loadBase() })
+  orca.settings.onDidChange(({ key }) => { if (key === BASE_SETTING) { ready = loadBase(); void ready.then(reviewCounter.refresh) } })
+  void ready.then(reviewCounter.refresh)
+  timers.push(setInterval(() => { void ready.then(reviewCounter.refresh) }, 5 * 60000))
   const loadPrefs = async () => { try { const p: any = await orca.storage.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)) } catch {} }
   void loadPrefs()
   orca.storage.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })
@@ -105,7 +111,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('connection.get', async () => { await ready; return { base: getBase(), configured: !!getBase(), error: baseError } })
   orca.panels.handle('connection.save', async (input: any) => { const base = parseBase(String(input?.base ?? '').slice(0, 300)); if (!base) throw new Error('請填入 TFS Collection 網址。'); if (/\/(?:_git|_apis|pullrequest)(?:\/|$)/i.test(new URL(base).pathname)) throw new Error('請填入 TFS Collection 網址，不是單一 PR、存放庫或 API 網址。'); await orca.settings.set(BASE_SETTING, base); ready = loadBase(); await ready; return { base: getBase(), configured: !!getBase() } })
   // ---- v0.5.4 settings export / import (moving between a folder install and a Git install, or another computer) ----
-  // v0.5.6: `{ copy: false }` only builds the text (the panel saves it to a file through Orca's save dialog).
+  // v0.5.7: `{ copy: false }` only builds the text (the panel saves it to a file through Orca's save dialog).
   orca.panels.handle('settings.export', async (input: any) => {
     await ready
     const get = async (key: string) => { try { return await orca.storage.get(key) } catch { return null } }
@@ -180,4 +186,4 @@ export default function activate(orca: OrcaWorkerApi): void {
   const first = setTimeout(cleanup, 30000)
   for (const t of [...timers, first]) (t as any).unref?.()
 }
-export function deactivate() { for (const t of timers.splice(0)) clearInterval(t) }
+export function deactivate() { stopReviewCounter?.(); stopReviewCounter = undefined; for (const t of timers.splice(0)) clearInterval(t) }
