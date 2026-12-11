@@ -68,7 +68,7 @@
     <p id="dcHistoryNotice" class="alert warn" role="status" hidden></p>
     <div class="row"><button type="button" id="dcOpen" class="btn small" title="用 Windows 檔案總管開啟目前使用的資料中心">開啟資料夾</button><button type="button" id="dcRefresh" class="btn small">重新整理狀態</button></div>
     <div id="dcHistory" class="dc-history" hidden>
-      <div id="dcMigrateBox" hidden><p id="dcMigration" role="status" class="hint"></p><div class="row"><button type="button" id="dcMigrate" class="btn small">立即轉換為 SQLite</button></div></div>
+      <div id="dcMigrateBox" hidden><p id="dcMigration" role="status" class="hint"></p><div class="row"><button type="button" id="dcMigrate" class="btn small">立即轉換為 SQLite</button><button type="button" id="dcMigrateAccept" class="btn small" hidden>略過無法讀取的紀錄並轉換</button></div></div>
       <div id="dcBackupBox" hidden>
         <label for="dcBackupList">審核歷程備份（SQLite 線上備份，完成後檢查完整性）</label>
         <div class="row"><button type="button" id="dcBackup" class="btn small">建立備份</button><select id="dcBackupList" aria-label="選擇要還原的備份"><option value="">（沒有備份）</option></select><button type="button" id="dcRestore" class="btn small" disabled>還原</button></div>

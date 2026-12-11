@@ -42,10 +42,20 @@ const remove = (file: string) => { for (const x of ['', '-wal', '-shm', '-journa
 const exists = (file: string) => fs.existsSync(file)
 
 // ---- Migration -------------------------------------------------------------------------------------------------
-export type MigrationState = { state: 'idle' | 'waiting' | 'running' | 'done' | 'failed'; message: string; at: string | null; report?: MigrationReport | null }
+export type MigrationState = { state: 'idle' | 'waiting' | 'running' | 'confirm' | 'done' | 'failed'; message: string; at: string | null; report?: MigrationReport | null; unreadable?: { requestId: string; code: string }[] }
 export const migration: MigrationState = { state: 'idle', message: '', at: null, report: null }
+/** "3 筆（corrupt_json 2、invalid_record 1）": counts by reason code only (no content). */
+export const unreadableSummary = (list: { code: string }[]) => {
+  const by = new Map<string, number>()
+  for (const u of list) by.set(u.code, (by.get(u.code) ?? 0) + 1)
+  return list.length + ' 筆（' + [...by].map(([c, n]) => c + ' ' + n).join('、') + '）'
+}
 
-export async function migrateHistory(host: HistoryHost): Promise<{ ok: true; report: MigrationReport | null; already?: boolean } | { ok: false; code: string; message: string }> {
+/**
+ * `acceptUnreadable`: the person saw which old records cannot be read and chose to convert the rest. Without it a
+ * migration that meets unreadable records stops before switching (state 'confirm'); nothing is changed either way.
+ */
+export async function migrateHistory(host: HistoryHost, options: { acceptUnreadable?: boolean } = {}): Promise<{ ok: true; report: MigrationReport | null; already?: boolean } | { ok: false; code: string; message: string }> {
   const dc = host.dataCenter
   if (dc.engine === 'sqlite') return { ok: true, report: null, already: true }
   const run = await dc.exclusive(() => host.blocker(true), async progress => {
@@ -73,6 +83,11 @@ export async function migrateHistory(host: HistoryHost): Promise<{ ok: true; rep
         host.fault?.('copy')
         progress({ phase: 'copy', done: Math.min(ids.length, i + BATCH), total: ids.length, message: '正在轉換審核歷程 ' + Math.min(ids.length, i + BATCH) + ' / ' + ids.length + ' 筆…' })
         await yieldNow()
+      }
+      // Unreadable v0.6.0 records are never skipped silently: the person decides (their files stay where they are).
+      if (unreadable.length && !options.acceptUnreadable) {
+        migration.unreadable = unreadable.slice(0, 200)
+        fail('unreadable', '有 ' + unreadableSummary(unreadable) + ' 舊版審核歷程無法讀取（v0.6.0 也讀不到），尚未轉換，原始檔案都保留在原處。確認後可略過這些紀錄繼續轉換。')
       }
       // 2. Verify every record read back equals what the v0.6.0 store reads, and collect the PR lookup keys.
       const urls = new Set<string>(), keys = new Set<string>(), bad = new Set(unreadable.map(u => u.requestId))
@@ -123,8 +138,9 @@ export async function migrateHistory(host: HistoryHost): Promise<{ ok: true; rep
     } finally { if (store) try { store.close() } catch {} if (!switched) remove(temp) }
   })
   migration.at = new Date().toISOString()
-  if (run.ok) { migration.state = 'done'; migration.report = run.value; migration.message = '已轉換 ' + run.value.records + ' 筆審核歷程到 SQLite。' + (run.value.unreadable.length ? '另有 ' + run.value.unreadable.length + ' 筆舊紀錄原本就無法讀取（v0.6.0 也讀不到），檔案保留在原處。' : ''); return { ok: true, report: run.value } }
-  migration.state = run.code === 'blocked' || run.code === 'busy' || run.code === 'pending' ? 'waiting' : 'failed'
+  if (run.ok) { migration.state = 'done'; migration.report = run.value; migration.unreadable = undefined; migration.message = '已轉換 ' + run.value.records + ' 筆審核歷程到 SQLite。' + (run.value.unreadable.length ? '另有 ' + run.value.unreadable.length + ' 筆舊紀錄原本就無法讀取（v0.6.0 也讀不到），檔案保留在原處。' : ''); return { ok: true, report: run.value } }
+  migration.state = run.code === 'blocked' || run.code === 'busy' || run.code === 'pending' ? 'waiting' : run.code === 'unreadable' ? 'confirm' : 'failed'
+  if (run.code !== 'unreadable') migration.unreadable = undefined
   migration.message = run.message
   return run
 }
@@ -282,7 +298,7 @@ const writeSync = (file: string, text: string) => { const fd = fs.openSync(file,
 /** Data storage figures of the review history, from structured columns and file sizes only (cached by the caller). */
 export function historyFigures(store: any, extra: { legacyBytes?: number | null } = {}) {
   if (!store || store.engine !== 'sqlite') return null
-  const s = store.stats()
-  return { engine: 'sqlite', records: s.records, rawBytes: s.rawBytes, bodyBytes: s.bodyBytes, storedBytes: s.storedBytes, dbBytes: s.dbBytes, walBytes: s.walBytes, saving: s.rawBytes > 0 ? Math.max(0, 1 - s.bodyBytes / s.rawBytes) : null, gzipRows: s.gzipRows, plainRows: s.plainRows, outbox: s.outbox, waiting: s.waiting, conflicts: s.conflicts, quarantined: s.quarantined, legacyBytes: extra.legacyBytes ?? null }
+  const s = store.stats(), d = store.diagnostics?.()
+  return { engine: 'sqlite', records: s.records, rawBytes: s.rawBytes, bodyBytes: s.bodyBytes, storedBytes: s.storedBytes, dbBytes: s.dbBytes, walBytes: s.walBytes, saving: s.rawBytes > 0 ? Math.max(0, 1 - s.bodyBytes / s.rawBytes) : null, gzipRows: s.gzipRows, plainRows: s.plainRows, outbox: s.outbox, waiting: s.waiting, unsaved: s.unsaved ?? 0, conflicts: s.conflicts, quarantined: s.quarantined, recoveredPartial: s.recoveredPartial ?? 0, recoveredComplete: s.recoveredComplete ?? 0, outboxSetAside: s.outboxSetAside ?? 0, isolateFailed: d?.stats?.isolateFailed ?? 0, lastError: d?.lastError ? { at: d.lastError.at, operation: d.lastError.operation, code: d.lastError.code } : null, legacyBytes: extra.legacyBytes ?? null }
 }
 export const _test = { BATCH, randomUUID }

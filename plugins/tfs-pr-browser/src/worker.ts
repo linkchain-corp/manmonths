@@ -268,22 +268,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   const announce = async () => { figures = null; engine.clearCaches(); try { orca.panels.post('dataCenter.changed', await dcStatus() as any) } catch {} }
   /** v0.6.0 data centers are converted when nothing writes (sends paused meanwhile); tried again every minute until done. */
   let migrating: Promise<unknown> | null = null
-  const autoMigrate = () => {
-    if (migrating || !dataCenter.ready || dataCenter.readOnly || dataCenter.changing || dataCenter.engine !== 'json' || migration.state === 'failed') return migrating
+  /** Never retried on its own after a failure or while waiting for the person's decision on unreadable records. */
+  const autoMigrate = (options: { acceptUnreadable?: boolean } = {}) => {
+    if (migrating || !dataCenter.ready || dataCenter.readOnly || dataCenter.changing || dataCenter.engine !== 'json' || migration.state === 'failed' || migration.state === 'confirm') return migrating
     return migrating = (async () => {
       migration.state = 'running'; migration.message = '正在將審核歷程轉換為 SQLite…'
-      const r = await migrateHistory(historyHost)
+      const r = await migrateHistory(historyHost, options)
       if (r.ok && !r.already) { orca.log('[TFSPR] 審核歷程已轉換為 SQLite：' + r.report?.records + ' 筆'); figures = null; await announce() }
       else if (!r.ok) { orca.log('[TFSPR] 審核歷程尚未轉換（' + r.code + '）'); try { orca.panels.post('dataCenter.changed', await dcStatus() as any) } catch {} }
     })().finally(() => { migrating = null })
   }
   void dcReady.then(() => { const t = setTimeout(autoMigrate, 10000); (t as any).unref?.() })
   timers.push(setInterval(autoMigrate, 60000))
-  orca.panels.handle('history.migrate', async () => {
+  orca.panels.handle('history.migrate', async (input: any) => {
     await dcReady
     if (dataCenter.engine !== 'json') return { ok: true, already: true }
     // Started by the person: a failed attempt may be tried again.
-    if (migration.state === 'failed') migration.state = 'idle'
+    // acceptUnreadable: the person confirmed converting without the unreadable records listed in the status.
+    if (migration.state === 'failed' || migration.state === 'confirm') migration.state = 'idle'
+    if (input?.acceptUnreadable === true) { if (migrating) await migrating; await autoMigrate({ acceptUnreadable: true }); return { ok: migration.state === 'done', state: migration.state, message: migration.message } }
     if (migrating) await migrating; else await autoMigrate()
     return { ok: migration.state === 'done', state: migration.state, message: migration.message }
   })

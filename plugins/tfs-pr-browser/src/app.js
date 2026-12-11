@@ -1892,7 +1892,7 @@ function renderDataCenter(){
 }
 // v0.6.1: the review history in SQLite. Figures come from structured columns and file sizes (worker caches 15 s).
 let dcHistoryBusy=false
-const MIGRATION_TEXT={idle:'',waiting:'等待中',running:'轉換中…',done:'已完成',failed:'失敗'}
+const MIGRATION_TEXT={idle:'',waiting:'等待中',running:'轉換中…',confirm:'等待確認',done:'已完成',failed:'失敗'}
 function renderHistoryStorage(){
   const h=dc.history,sqlite=dc.engine==='sqlite',ready=dc.state==='ready'
   $('dcEngine').textContent=!dc.engine?'—':sqlite?'SQLite（逐筆自適應 Gzip 壓縮）'+(dc.historyMigration?'；'+fullTime(dc.historyMigration.at)+' 由 JSON 轉換 '+Number(dc.historyMigration.records).toLocaleString()+' 筆':''):'JSON（v0.6.0 格式）'+(dc.readOnly?'':'，將自動轉換為 SQLite')
@@ -1901,24 +1901,30 @@ function renderHistoryStorage(){
   const legacy=dc.stats?.legacyBytes
   $('dcLegacy').textContent=!sqlite?'—':legacy==null?'按「計算」後顯示':legacy?sizeText(legacy)+'（保留未刪除，可作為退回備份）':'無'
   const warn=[]
+  if(h?.unsaved)warn.push(h.unsaved+' 筆審核歷程事件尚未保存：資料庫與待寫入區都無法寫入，外掛會持續重試，來源紀錄（中繼檔案、送出紀錄）保留未刪；請勿關閉 Orca，並確認資料中心磁碟可寫入。')
   if(h?.outbox)warn.push(h.outbox+' 筆審核歷程暫存在待寫入區（資料庫忙碌或無法寫入），會自動重試；完成前請勿刪除審核歷程資料夾內的 outbox。')
   if(h?.conflicts)warn.push(h.conflicts+' 筆回報與既有紀錄不一致，未寫入，已另存於審核歷程資料夾內的 conflicts。')
-  if(h?.quarantined)warn.push(h.quarantined+' 筆損壞的資料已隔離到審核歷程資料夾內的 quarantine，並已由可用的來源重建。')
+  if(h?.recoveredPartial)warn.push(h.recoveredPartial+' 筆損壞的紀錄只能部分復原（舊版 JSON／Journal 沒有完整資料）：原始內容已隔離保存於審核歷程資料夾內的 quarantine，未刪除；中繼檔案仍在時會自動補回。')
+  if(h?.recoveredComplete)warn.push(h.recoveredComplete+' 筆損壞的紀錄已由舊版 JSON／Journal 完整復原，原始內容另存於 quarantine。')
+  if(h?.outboxSetAside)warn.push(h.outboxSetAside+' 個無法辨識的待寫入檔案已移到 quarantine（未刪除）。')
+  if(h?.isolateFailed)warn.push('有回報與既有紀錄不一致，但無法寫入 conflicts 資料夾；該事件仍保留在待寫入區，會再重試。')
   if(h?.error)warn.push('審核歷程資料庫無法開啟（'+h.error+'）；送出審核暫停，請重新整理狀態或聯絡維護者。')
   if(dc.cloud)warn.push('資料中心位在 '+dc.cloud+' 同步資料夾內：同步程式可能在寫入時鎖定或複製資料庫檔案，建議改用不同步的本機資料夾。')
   const m=dc.migration
+  if(!sqlite&&m?.state==='confirm')warn.push(m.message+(m.unreadable?.length?'\n無法讀取的請求：'+m.unreadable.slice(0,10).map(u=>u.requestId.slice(0,8)+'…（'+u.code+'）').join('、')+(m.unreadable.length>10?' 等':''):''))
   if(!sqlite&&m?.state==='failed')warn.push('審核歷程轉換失敗：'+m.message+' 原有資料未變動，仍以 JSON 使用中；可按「立即轉換」重試。')
   $('dcHistoryNotice').hidden=!warn.length;$('dcHistoryNotice').textContent=warn.join('\n');$('dcHistoryNotice').style.whiteSpace='pre-line'
   $('dcHistory').hidden=!ready||!dc.engine
   $('dcMigrateBox').hidden=sqlite||dc.readOnly
   $('dcMigration').textContent=sqlite?'':'審核歷程仍是 v0.6.0 的 JSON 格式。沒有送出或回報寫入時會自動轉換（轉換期間暫停送出，完成並驗證後才切換；JSON 原檔保留）。'+(m&&m.state!=='idle'?'\n狀態：'+MIGRATION_TEXT[m.state]+(m.message&&m.state!=='running'?'——'+m.message:''):'')
+  $('dcMigrateAccept').hidden=sqlite||m?.state!=='confirm'
   $('dcBackupBox').hidden=!sqlite
   if(!$('dcExportPath').value&&document.activeElement!==$('dcExportPath'))$('dcExportPath').value=dc.exportSuggestion||''
   paintHistoryButtons()
 }
 function paintHistoryButtons(){
   const busy=dcHistoryBusy||dcApplying||!!dc?.busy,ro=!!dc?.readOnly
-  $('dcMigrate').disabled=busy||ro;$('dcBackup').disabled=busy||ro;$('dcExport').disabled=busy
+  $('dcMigrate').disabled=busy||ro;$('dcMigrateAccept').disabled=busy||ro;$('dcBackup').disabled=busy||ro;$('dcExport').disabled=busy
   $('dcRestore').disabled=busy||ro||!$('dcBackupList').value
 }
 async function loadBackups(){
@@ -1940,7 +1946,12 @@ async function historyTask(label,fn){
 $('dcBackupList').onchange=()=>{restoreArmed=0;$('dcRestore').textContent='還原';paintHistoryButtons()}
 $('dcMigrate').onclick=()=>historyTask('正在轉換審核歷程…',async()=>{const r=await bridge.request('history.migrate',{},{timeoutMs:3600000});return r.ok?'審核歷程已轉換為 SQLite。':'尚未轉換：'+(r.message||MIGRATION_TEXT[r.state]||'未知原因')})
 $('dcBackup').onclick=()=>historyTask('正在建立備份…',async()=>{const r=await bridge.request('history.backup',{},{timeoutMs:600000});return '已建立備份 '+r.name+'（'+r.rows.toLocaleString()+' 筆，'+sizeText(r.bytes)+'，完整性檢查通過）。'})
-let restoreArmed=0
+let restoreArmed=0,acceptArmed=0
+$('dcMigrateAccept').onclick=()=>{
+  if(Date.now()-acceptArmed>8000){acceptArmed=Date.now();$('dcMigrateAccept').textContent='確定略過並轉換？';$('dcHistoryStatus').textContent='再按一次即轉換其餘紀錄；無法讀取的紀錄不會轉入資料庫，原始檔案保留在原處、不刪除。';setTimeout(()=>{if(Date.now()-acceptArmed>=8000)$('dcMigrateAccept').textContent='略過無法讀取的紀錄並轉換'},8100);return}
+  acceptArmed=0;$('dcMigrateAccept').textContent='略過無法讀取的紀錄並轉換'
+  historyTask('正在轉換審核歷程…',async()=>{const r=await bridge.request('history.migrate',{acceptUnreadable:true},{timeoutMs:3600000});return r.ok?'審核歷程已轉換為 SQLite（已略過無法讀取的紀錄，原始檔案保留）。':'尚未轉換：'+(r.message||MIGRATION_TEXT[r.state]||'未知原因')})
+}
 $('dcRestore').onclick=()=>{
   const name=$('dcBackupList').value;if(!name)return
   if(Date.now()-restoreArmed>8000){restoreArmed=Date.now();$('dcRestore').textContent='確定還原？';$('dcHistoryStatus').textContent='再按一次「確定還原？」即以這份備份取代目前的審核歷程（目前的資料庫會改名保留）。';setTimeout(()=>{if(Date.now()-restoreArmed>=8000)$('dcRestore').textContent='還原'},8100);return}

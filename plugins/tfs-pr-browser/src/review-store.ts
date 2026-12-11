@@ -148,6 +148,7 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
   const BODY = 'request_id, codec, raw_size, raw_crc32, body'
   const q = {
     row: db.prepare('SELECT ' + BODY + ' FROM reviews WHERE request_id = ?'),
+    rowFull: db.prepare('SELECT ' + BODY + ', written_by, updated_at FROM reviews WHERE request_id = ?'),
     put: db.prepare('INSERT INTO reviews (' + COLS.join(',') + ') VALUES (' + COLS.map(c => ':' + c).join(',') + ') ON CONFLICT(request_id) DO UPDATE SET ' + COLS.filter(c => c !== 'request_id').map(c => c + '=excluded.' + c).join(',')),
     byUrl: db.prepare('SELECT ' + BODY + ' FROM reviews WHERE pr_url = ?'),
     byKey: db.prepare('SELECT ' + BODY + ' FROM reviews WHERE pr_key = ?'),
@@ -181,24 +182,35 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
   }
 
   /**
-   * A damaged row (bad bytes, size, CRC or shape) is copied to quarantine/ first (never lost), then rebuilt: from the
-   * v0.6.0 record or journal this directory may still hold (migrated data), else empty. Relay files of a request whose
-   * record lacks their data are kept by coverage(), so the next migrateRelay() fills the rest in again.
+   * A damaged row (bad bytes, size, CRC or shape) is copied to quarantine/ first (never lost; if that copy fails the
+   * transaction is rolled back and the row stays as it is), then rebuilt from what this directory still holds: the
+   * v0.6.0 record and its journal events (migrated data). The rebuild is 'complete' only when the row was last written by
+   * the migration and the rebuilt record is that same version; otherwise 'partial' (the quarantine file name says
+   * which, the data storage status counts them). Relay files of a request whose record lacks their data are kept by
+   * coverage(), so the next migrateRelay() fills that part in again.
    */
-  const quarantine = (row: any, why: string) => {
+  const quarantine = (row: any, why: string, recovery: 'complete' | 'partial', from: string) => {
+    atomic(p('quarantine', row.request_id + '-' + Date.now() + '-' + recovery + '.json'), { format: 'orca-tfs-pr-browser.quarantine', schemaVersion: 1, reason: why, recovery, recoveredFrom: from, requestId: row.request_id, codec: row.codec, rawSize: row.raw_size, crc32: row.raw_crc32, writtenBy: row.written_by ?? null, updatedAt: row.updated_at ?? null, body: Buffer.from(row.body).toString('base64'), at: new Date().toISOString() })
     corrupt++
-    error('corrupt_record', { code: why })
-    atomic(p('quarantine', row.request_id + '-' + Date.now() + '.json'), { format: 'orca-tfs-pr-browser.quarantine', schemaVersion: 1, reason: why, requestId: row.request_id, codec: row.codec, rawSize: row.raw_size, crc32: row.raw_crc32, body: Buffer.from(row.body).toString('base64'), at: new Date().toISOString() })
+    error('corrupt_record', { code: why + ':' + recovery })
   }
-  const legacyRecovery = (id: string) => {
+  const legacyRecovery = (id: string): { record: any; from: string } | null => {
     const saved = m.read(p('records', id + '.json'))
-    if (m.valid(saved, id)) return saved
     const events = m.names(p('journal', id)).filter((n: string) => n.endsWith('.json')).map((n: string) => m.read(p('journal', id, n))).filter((e: any) => e?.snapshot?.requestId === id)
       .sort((a: any, b: any) => Number.isInteger(a.sequence) && Number.isInteger(b.sequence) ? a.sequence - b.sequence : String(a.createdAt).localeCompare(String(b.createdAt)) || String(a.id).localeCompare(String(b.id)))
-    if (!events.length) return null
-    let r = m.empty(id)
-    for (const e of events) try { r = m.merge(r, e) } catch {}
-    return r
+    const hasRecord = m.valid(saved, id)
+    if (!hasRecord && !events.length) return null
+    // The record plus every journal event it does not include yet (merge is idempotent per event id).
+    let r = hasRecord ? JSON.parse(JSON.stringify(saved)) : m.empty(id), used = 0
+    for (const e of events) if (!r.appliedEvents.includes(e.id)) try { r = m.merge(r, e); used++ } catch {}
+    return { record: r, from: hasRecord ? (used ? 'record+journal' : 'record') : 'journal' }
+  }
+  const recover = (row: any, why: string) => {
+    const rec = legacyRecovery(row.request_id)
+    const rowUpdated = row.updated_at === null || row.updated_at === undefined ? null : Number(row.updated_at)
+    const complete = !!rec && row.written_by === 'migration' && time(rec.record.updatedAt) === rowUpdated
+    quarantine(row, why, complete ? 'complete' : 'partial', rec ? rec.from : 'none')
+    return rec ? rec.record : m.empty(row.request_id)
   }
 
   /** One attempt (throws on a lock). Reads the row, merges the event unless already applied, writes it back. */
@@ -206,9 +218,9 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
     const id = e.snapshot.requestId
     db.exec('BEGIN IMMEDIATE')
     try {
-      const row = q.row.get(id)
+      const row = q.rowFull.get(id)
       let r: any = null
-      if (row) try { r = decodeRow(row) } catch (x: any) { quarantine(row, x.code); r = legacyRecovery(id) ?? m.empty(id) }
+      if (row) try { r = decodeRow(row) } catch (x: any) { r = recover(row, x.code) }
       else r = m.empty(id)
       if (r.appliedEvents.includes(e.id)) { db.exec('COMMIT'); return 'duplicate' }
       m.merge(r, e)
@@ -233,78 +245,108 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
       }
     }
   }
-  const stats = { written: 0, duplicates: 0, retries: 0, spooled: 0, outboxApplied: 0, deferred: 0 }
+  const stats = { written: 0, duplicates: 0, retries: 0, spooled: 0, outboxApplied: 0, unsaved: 0, isolated: 0, isolateFailed: 0 }
 
   // ---- Outbox: a write that could not commit, kept durably until a later writer commits it ----------------------
+  // An event leaves the writer's hands only once it is committed or its outbox file is written (fsync + rename). If
+  // even the outbox cannot be written it is held in memory, retried, counted as unsaved, and ingest() answers false so
+  // the caller keeps its own source (relay files, dispatch ledger).
   const outboxDir = p('outbox')
   const outboxFiles = (): string[] => { try { return fs.readdirSync(outboxDir).filter((n: string) => /^\d{13}-[a-f0-9]{64}\.json$/.test(n)).sort() } catch { return [] } }
-  const spool = (e: any) => { atomic(path.join(outboxDir, Date.now() + '-' + e.id + '.json'), { format: 'orca-tfs-pr-browser.history-outbox', schemaVersion: 1, writer, event: e }); stats.spooled++ }
-  const isolate = (e: any, why: string) => { try { atomic(p('conflicts', e.id + '.json'), { ...e, isolated: why }) } catch (x: any) { error('isolate_conflict', x) } }
-  /** Applies spooled events in order; a file is removed only after its event committed (or was already applied). */
+  let lastSpool = 0
+  const spool = (e: any): boolean => {
+    try {
+      // Names sort in write order (a later event of a request after an earlier one), also within one millisecond.
+      lastSpool = Math.max(Date.now(), lastSpool + 1)
+      atomic(path.join(outboxDir, String(lastSpool).padStart(13, '0') + '-' + e.id + '.json'), { format: 'orca-tfs-pr-browser.history-outbox', schemaVersion: 1, writer, event: e })
+      stats.spooled++
+      return true
+    } catch (x: any) { error('outbox_write', x); return false }
+  }
+  const held = new Map<string, any>()
+  /** Durable in the outbox, or held in memory (reported) when not even that works. */
+  const keep = (e: any): boolean => { if (spool(e)) { held.delete(e.id); return true } if (!held.has(e.id)) stats.unsaved++; held.set(e.id, e); return false }
+  /** An event that can never be applied, saved in conflicts/; true only once that file is written. */
+  const isolate = (e: any, why: string): boolean => { try { atomic(p('conflicts', e.id + '.json'), { ...e, isolated: why }); stats.isolated++; return true } catch (x: any) { error('isolate_conflict', x); stats.isolateFailed++; return false } }
+  /** An outbox file that is not a valid event is moved aside (never deleted) so it does not hold up the others. */
+  const setAside = (f: string, n: string) => { try { fs.mkdirSync(p('quarantine'), { recursive: true }); fs.renameSync(f, p('quarantine', 'outbox-' + n)) } catch (x: any) { error('outbox_set_aside', x) } }
+  /** Applies spooled events in order; a file is removed only after its event committed, was already applied, or was isolated. */
   let draining = false
   const drainOutbox = () => {
-    if (draining) return { applied: 0, left: outboxFiles().length }
+    if (draining) return { applied: 0, left: outboxFiles().length + held.size }
     draining = true
-    let applied = 0
+    let applied = 0, stuck = false
     try {
       for (const n of outboxFiles()) {
         const f = path.join(outboxDir, n), job = m.read(f), e = job?.event
-        if (!e || !m.UUID.test(String(e.snapshot?.requestId)) || m.hash(e.snapshot) !== e.id) { error('outbox_invalid', { code: 'invalid_event' }); continue }
+        if (!e || !m.UUID.test(String(e.snapshot?.requestId)) || m.hash(e.snapshot) !== e.id) { error('outbox_invalid', { code: 'invalid_event' }); setAside(f, n); continue }
         try { locked(() => applyOnce(e)); fs.rmSync(f, { force: true }); applied++; stats.outboxApplied++ }
         catch (x: any) {
-          if (x?.code === 'identity_conflict' || x?.code === 'too_large') { isolate(e, x.code); fs.rmSync(f, { force: true }); error('apply', x); continue }
-          if (isBusy(x)) break // Still locked: the next writer tries again.
-          error('outbox_apply', x); break
+          if (x?.code === 'identity_conflict' || x?.code === 'too_large') { error('apply', x); if (isolate(e, x.code)) fs.rmSync(f, { force: true }); continue }
+          stuck = true
+          if (!isBusy(x)) error('outbox_apply', x)
+          break // Locked or failing: the next attempt starts here again.
+        }
+      }
+      // Held events (the outbox could not be written), after the outbox files: straight into the database, or into
+      // the outbox when it is still locked.
+      if (!stuck) for (const [id, e] of [...held]) {
+        try { const r = locked(() => applyOnce(e)); held.delete(id); applied++; if (r === 'written') stats.written++; else stats.duplicates++ }
+        catch (x: any) {
+          if (x?.code === 'identity_conflict' || x?.code === 'too_large') { error('apply', x); if (isolate(e, x.code)) held.delete(id); continue }
+          if (!isBusy(x)) error('held_apply', x)
+          if (spool(e)) held.delete(id)
+          break
         }
       }
     } finally { draining = false }
-    return { applied, left: outboxFiles().length }
+    return { applied, left: outboxFiles().length + held.size }
   }
 
-  // ---- Worker mode: a locked write waits on timers, never on the event loop ------------------------------------
-  const waiting = new Map<string, { e: any; until: number; attempt: number }>()
-  let timer: any = null
-  const pump = () => {
-    timer = null
-    for (const [id, w] of [...waiting]) {
-      try { const s = locked(() => applyOnce(w.e)); waiting.delete(id); if (s === 'written') stats.written++; else stats.duplicates++ }
-      catch (x: any) {
-        if (isBusy(x) && Date.now() < w.until) { w.attempt++; break }
-        waiting.delete(id)
-        if (x?.code === 'identity_conflict' || x?.code === 'too_large') { isolate(w.e, x.code); error('apply', x); continue }
-        try { spool(w.e) } catch (y: any) { error('outbox_write', y) }
-        if (!isBusy(x)) error('apply', x)
-      }
-    }
-    if (waiting.size && !closed) { const a = Math.max(...[...waiting.values()].map(w => w.attempt)); timer = setTimeout(pump, Math.min(100, 2 ** Math.min(a, 7)) + Math.random() * 5); timer.unref?.() }
+  // ---- Worker mode: a locked write is spooled first, then drained on timers (never blocking the event loop) ---------
+  let timer: any = null, drainUntil = 0, drainAttempt = 0
+  const scheduleDrain = () => {
+    if (closed || timer) return
+    if (!drainAttempt) drainUntil = Date.now() + deadlineMs
+    timer = setTimeout(() => {
+      timer = null
+      let left = 0
+      try { left = drainOutbox().left } catch (x: any) { error('outbox_drain', x); left = 1 }
+      if (!left) { drainAttempt = 0; return }
+      drainAttempt++
+      // Past the deadline the files simply wait for the next write, query or retry().
+      if (Date.now() < drainUntil) scheduleDrain(); else drainAttempt = 0
+    }, Math.min(100, 2 ** Math.min(drainAttempt, 7)) + Math.random() * 5)
+    timer.unref?.()
   }
-  const defer = (e: any) => { if (!waiting.has(e.id)) waiting.set(e.id, { e, until: Date.now() + deadlineMs, attempt: 1 }); stats.deferred++; if (!timer) { timer = setTimeout(pump, 2); timer.unref?.() } }
 
   /**
-   * Records one event. Returns true once the event is committed, waiting on a timer (worker) or durable in the outbox;
-   * false only when it could be kept nowhere (the caller still has its source: relay files, the dispatch ledger).
+   * Records one event. True once the event is committed, or durably in the outbox (a later write, query, retry() or,
+   * in the worker, a timer commits it). False when it could be saved nowhere: it is then held in memory, retried and
+   * reported (stats().unsaved), and the caller keeps its own source (relay files, the dispatch ledger).
    */
   const ingest = (input: any, source = 'dispatch') => {
     let e: any
     try { e = m.eventOf(input, source) } catch (x: any) { error('enqueue', x); return false }
-    if (outboxFiles().length) drainOutbox()
-    // Later events of a request wait behind earlier ones (merge prefers newer updatedAt, but keep the order anyway).
-    if (worker && waiting.size) { defer(e); return true }
+    if (outboxFiles().length || held.size) drainOutbox()
+    // Later events of a request wait behind earlier ones still in the outbox.
+    if (outboxFiles().length || held.size) { const ok = keep(e); if (worker) scheduleDrain(); return ok }
     try { const s = locked(() => applyOnce(e)); if (s === 'written') stats.written++; else stats.duplicates++; return true }
     catch (x: any) {
-      if (x?.code === 'identity_conflict' || x?.code === 'too_large') { error('apply', x); isolate(e, x.code); return true }
-      if (worker && isBusy(x)) { defer(e); return true }
+      if (x?.code === 'identity_conflict' || x?.code === 'too_large') { error('apply', x); return isolate(e, x.code) || keep(e) }
       if (!isBusy(x)) error('apply', x)
-      try { spool(e); return true } catch (y: any) { error('outbox_write', y); return false }
+      const ok = keep(e)
+      if (worker) scheduleDrain()
+      return ok
     }
   }
-  const retry = () => { if (waiting.size) pump(); return !drainOutbox().left && !waiting.size }
+  const retry = () => !drainOutbox().left
 
   // ---- Reading ----------------------------------------------------------------------------------------------------
   const decodeOr = (row: any) => { try { return decodeRow(row) } catch (x: any) { corrupt++; error('query_record', x); return null } }
   const load = (id: string) => { const row = q.row.get(String(id).toLowerCase()); return row ? decodeOr(row) : null }
   const query = (filter: { requestId?: string; prUrl?: string; prKey?: string; botId?: string; sourceSha?: string | null; targetSha?: string | null; reviewedSourceSha?: string | null; reviewedTargetSha?: string | null } = {}) => {
-    if (outboxFiles().length || waiting.size) retry()
+    if (outboxFiles().length || held.size) retry()
     const rows = filter.requestId ? (m.UUID.test(filter.requestId) ? [q.row.get(filter.requestId.toLowerCase())].filter(Boolean) : []) : filter.prUrl ? q.byUrl.all(filter.prUrl) : filter.prKey ? q.byKey.all(filter.prKey) : q.all.all()
     const out: any[] = []
     for (const row of rows) { const r = decodeOr(row); if (r && m.matches(r, filter)) out.push(m.withCounts(r)) }
@@ -313,7 +355,7 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
   /** Change marker of one PR's rows from structured columns only (no body is decoded); null means "query again". */
   const stamp = (filter: { prUrl?: string; prKey?: string }) => {
     try {
-      if (outboxFiles().length || waiting.size) retry()
+      if (outboxFiles().length || held.size) retry()
       if (!filter.prUrl && !filter.prKey) return null
       const rows = filter.prUrl ? q.stampUrl.all(filter.prUrl) : q.stampKey.all(filter.prKey)
       return rows.length ? rows.map((r: any) => r.request_id + ':' + r.raw_size + ':' + r.raw_crc32 + ':' + r.written_at).join(',') : 'none'
@@ -330,10 +372,10 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
     migrations[path.basename(dir)] = { at: new Date().toISOString(), imported, unassociated }
     return { imported, unassociated }
   }
-  /** Events not applied yet (waiting, outbox, isolated) block their request; an unreadable one blocks all. */
+  /** Events not applied yet (held, outbox, isolated) block their request; an unreadable one blocks all. */
   const blockedIds = (): Set<string> | null => {
     const blocked = new Set<string>()
-    for (const w of waiting.values()) blocked.add(w.e.snapshot.requestId)
+    for (const e of held.values()) blocked.add(e.snapshot.requestId)
     for (const n of outboxFiles()) { const id = m.read(path.join(outboxDir, n))?.event?.snapshot?.requestId; if (!m.UUID.test(String(id))) return null; blocked.add(String(id).toLowerCase()) }
     for (const n of m.names(p('conflicts')).filter((n: string) => n.endsWith('.json'))) { const id = m.read(p('conflicts', n))?.snapshot?.requestId; if (!m.UUID.test(String(id))) return null; blocked.add(String(id).toLowerCase()) }
     return blocked
@@ -349,17 +391,29 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
   }, spinMs, retries)
   const listIds = () => q.ids.all().map((r: any) => r.request_id)
   const size = (f: string) => { try { return fs.statSync(f).size } catch { return 0 } }
+  /** From file names only: rebuilt rows (complete / partial; v0.6.1 names count as partial) and set-aside outbox files. */
+  const quarantineCounts = () => {
+    const names = m.names(p('quarantine')).filter((n: string) => n.endsWith('.json'))
+    const outbox = names.filter((n: string) => n.startsWith('outbox-')).length, complete = names.filter((n: string) => n.endsWith('-complete.json')).length
+    return { quarantined: names.length - outbox, recoveredPartial: names.length - outbox - complete, recoveredComplete: complete, outboxSetAside: outbox }
+  }
   /** Counts and sizes from structured columns and file sizes: nothing is decoded. Database bytes include the WAL. */
   const stats_ = () => {
     const t: any = q.totals.get()
     const dbBytes = size(file), walBytes = size(file + '-wal')
-    return { records: Number(t.records), rawBytes: Number(t.raw), bodyBytes: Number(t.stored), gzipRows: Number(t.gzip), plainRows: Number(t.plain), dbBytes, walBytes, storedBytes: dbBytes + walBytes, outbox: outboxFiles().length, waiting: waiting.size, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, quarantined: m.names(p('quarantine')).filter((n: string) => n.endsWith('.json')).length }
+    return { records: Number(t.records), rawBytes: Number(t.raw), bodyBytes: Number(t.stored), gzipRows: Number(t.gzip), plainRows: Number(t.plain), dbBytes, walBytes, storedBytes: dbBytes + walBytes, outbox: outboxFiles().length, waiting: 0, unsaved: held.size, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, ...quarantineCounts() }
   }
   const checkpoint = (mode = 'TRUNCATE') => { const r: any = locked(() => db.prepare('PRAGMA wal_checkpoint(' + (['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'].includes(mode) ? mode : 'PASSIVE') + ')').get(), spinMs, worker ? 0 : retries); return { busy: Number(r?.busy), log: Number(r?.log), checkpointed: Number(r?.checkpointed) } }
   const integrity = (quick = false) => db.prepare(quick ? 'PRAGMA quick_check' : 'PRAGMA integrity_check').all().map((r: any) => String(Object.values(r)[0]))
   let closed = false
-  const close = () => { if (closed) return; closed = true; if (timer) clearTimeout(timer); timer = null; for (const w of waiting.values()) try { spool(w.e) } catch (y: any) { error('outbox_write', y) } waiting.clear(); try { db.close() } catch {} }
-  const diagnostics = () => ({ root, engine: 'sqlite', file, pending: waiting.size + outboxFiles().length, outbox: outboxFiles().length, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, lastError, migrations, stats: { ...stats } })
+  const close = () => {
+    if (closed) return
+    closed = true; if (timer) clearTimeout(timer); timer = null
+    for (const [id, e] of [...held]) if (spool(e)) held.delete(id)
+    if (held.size) error('unsaved_on_close', { code: 'unsaved_' + held.size })
+    try { db.close() } catch {}
+  }
+  const diagnostics = () => ({ root, engine: 'sqlite', file, pending: held.size + outboxFiles().length, unsaved: held.size, outbox: outboxFiles().length, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, lastError, migrations, stats: { ...stats } })
   return { root, file, engine: 'sqlite' as const, db, ingest, retry, drainOutbox, migrateRelay, coverage, query, stamp, load, listIds, importRecords, stats: stats_, checkpoint, integrity, close, diagnostics, get closed() { return closed } }
 }
 

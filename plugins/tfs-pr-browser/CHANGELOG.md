@@ -1,5 +1,17 @@
 # 變更紀錄
 
+## 0.6.2（2026-12-12）
+
+SQLite 審核歷程資料可靠性補強。資料庫 Schema、自適應 Gzip、審核流程、中繼協定與 UI 架構未變更；未新增 Inbox、背景服務或第三方套件。
+
+- 資料庫鎖定時，事件在 `ingest()` 回傳前先寫入 Outbox（fsync＋改名）；Worker 不再把待寫事件只放在記憶體。Worker 在鎖定期間被強制終止，已接受的事件也都在 Outbox，重新啟動後補寫。
+- 事件只有在 SQLite 提交成功，或 Outbox 確實寫入後才算保存。Outbox 也無法寫入時，事件保留在記憶體並持續重試；`ingest()` 回傳 false（呼叫端保留中繼檔案與送出紀錄），並在狀態中計入「尚未保存」。關閉時仍無法保存的筆數會記錄錯誤碼。
+- `isolate()` 回傳實際結果：conflicts 無法寫入時不刪除 Outbox 檔、不視為已隔離，之後重試；無法辨識的 Outbox 檔移到 quarantine（不刪除），不再卡住其他事件。Outbox 檔名保證依寫入順序排列。
+- v0.6.0 JSON 轉換遇到無法讀取的紀錄時不再自動切換：狀態顯示筆數與原因代碼（及請求 ID 前 8 碼），由使用者按「略過無法讀取的紀錄並轉換」確認；原始檔案保留在原處。
+- SQLite 損毀紀錄復原改為合併舊版 Record 與 Journal 中尚未套用的事件；只有該列最後由轉換寫入、且復原結果正是那個版本時才標示完整復原，否則標示部分復原。隔離檔名標示 complete／partial，隔離檔寫不進去時不覆寫原資料列、事件留在 Outbox。
+- 「資料儲存」狀態新增尚未保存、部分／完整復原、移到 quarantine 的 Outbox 檔、conflicts 寫入失敗等提示；Worker 狀態提供最後錯誤（只有時間、操作與錯誤碼）。
+- 新增 `tests/plugin/history-reliability.test.ts`。
+
 ## 0.6.1（2026-12-12）
 
 第二階段 B：PR 審核歷程由 JSON + Index 改為 SQLite + 自適應 Gzip。Relay 協定（v5）、Bot 派送、Home Chat、送審流程與 PR 清單／詳情畫面未變更；未新增外部套件、背景服務或 HTTP Listener。
