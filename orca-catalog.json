@@ -245,6 +245,109 @@
       ]
     },
     {
+      "id": "linkchain-corp.tfs-pr-browser",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/linkchain-corp/manmonths.git",
+        "ref": "main",
+        "path": "plugins/tfs-pr-browser"
+      },
+      "description": "在 Orca 集中瀏覽與搜尋 TFS／Azure DevOps Server 的 PR，掌握待審核、建立者與處理狀態；可選用 AI Bot 協助審核及 Orca 專案關聯。",
+      "categories": [
+        "tools"
+      ],
+      "releases": [
+        {
+          "version": "0.5.6",
+          "commit": "53b3280608f7354810d471a5c2261dc2a501717b",
+          "contentHash": "3d859b98fed6fb555ecd53cd025830287cf07e193f6eb9cd0d57cc48d5ac694e",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.274",
+          "name": "TFS PR 清單",
+          "types": [
+            "panel",
+            "worker"
+          ],
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "TFS PR 清單"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "TFS PR"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "workspace:write"
+          ],
+          "images": {
+            "icon": {
+              "path": "plugins/tfs-pr-browser/assets/icon.png",
+              "alt": "TFS PR 清單",
+              "sha256": "fa6c64ade3d299fdd8871c5c0fd427334f1dec0bbbbf6a46f4892678a229a939",
+              "width": 256,
+              "height": 256
+            },
+            "cover": {
+              "path": "plugins/tfs-pr-browser/assets/cover.webp",
+              "alt": "TFS PR 外掛封面，以藍色及青綠色 PR 與 AI 圖示，搭配實際深色介面的 DEMO 清單，介紹分層瀏覽、搜尋篩選與選用的 AI 審核。",
+              "sha256": "0c83b934ffd746ee4d19eb47da8331ad013924027d33e79c36fda2d9e954502c",
+              "width": 1600,
+              "height": 1000
+            },
+            "screenshots": [
+              {
+                "path": "plugins/tfs-pr-browser/assets/dark.webp",
+                "alt": "深色主題下的 DEMO PR 清單，以藍色 Project 與青綠色 Repository 分層，顯示審核角色及 Bot 派送狀態。",
+                "sha256": "4f231fae837e9b56861e7d3dcafd7b013d65895dd2dd3e534ea0ec381a109866",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "plugins/tfs-pr-browser/assets/light.webp",
+                "alt": "淺色主題下的 DEMO PR 清單，保留專案與存放庫層級、待審核標籤及清楚的操作按鈕。",
+                "sha256": "246e4463f484ff808f83c1a8042b6fa43657af0364e3585a3512c8c368d1539f",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "plugins/tfs-pr-browser/assets/detail.webp",
+                "alt": "DEMO PR 詳情面板與清單並列，顯示分支、Commit、建立者、審核者與說明。",
+                "sha256": "4bb106006298b5c7c27c0447207dc83b8856b36eea051f934695222641d97a0e",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "plugins/tfs-pr-browser/assets/search.webp",
+                "alt": "以發票關鍵字、DEMO 專案、shop-web 存放庫及全部狀態交叉篩選，摘要顯示實際生效條件。",
+                "sha256": "7a8297352d20fcabb57130839bbe6babb2c75d7c4aca021b34cbf5690ee4f9ae",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "plugins/tfs-pr-browser/assets/links.webp",
+                "alt": "Orca 專案關聯管理頁，呈現 DEMO 自動、手動與尚未關聯的專案及管理入口。",
+                "sha256": "e3eb7ff280f7299bcf9d54ef8aba1c1976913b4849dad20937bb5b2fb9a85569",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "plugins/tfs-pr-browser/assets/bot.webp",
+                "alt": "審核 Bot 設定頁顯示已選取的 DEMO Bot、中繼狀態及管理入口。",
+                "sha256": "31736137cfdd906f0531515de2d749b55f0a2853b1c5833beaa3bc27364392de",
+                "width": 1600,
+                "height": 1000
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "linkchain-corp.tfs-work-items",
       "source": {
         "kind": "git",
