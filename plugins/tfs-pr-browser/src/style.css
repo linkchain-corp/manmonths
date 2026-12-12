@@ -1024,3 +1024,38 @@ html.light{--t-blue:#0969da;--t-teal:#0f7b75;--t-violet:#8250df;--t-amber:#9a670
 /* A single-choice picker in a settings card matches its field: no longer clipped by the card, it must not run off a narrow panel either. */
 .card .combo>.picker-options:not(.multi){width:auto;max-width:none}
 .routinglimit{margin:0 0 6px;padding:6px 10px;border:1px solid color-mix(in srgb,var(--warn) 55%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:12px;line-height:1.45}
+
+/* v0.7.2 通訊與派送 card: dispatch mode, Model / Effort, Orca CLI feature check, legacy relay transition. */
+.commmode{border:0;margin:0 0 8px;padding:0;display:grid;gap:6px;min-width:0}
+.commmode legend{font-size:12px;color:var(--sub);margin-bottom:4px;padding:0}
+.commopt{display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border:1px solid var(--line);border-radius:8px;cursor:pointer;min-width:0}
+.commopt:has(input:checked){border-color:var(--tone);background:color-mix(in srgb,var(--tone) 8%,transparent)}
+.commopt input{width:auto;min-height:0;margin:3px 0 0;padding:0;flex:none}
+.commopt>span{display:grid;gap:2px;min-width:0;flex:1}
+.commopt small{color:var(--sub);font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
+.comminfo{margin:6px 0}
+.comminfo dd{overflow-wrap:anywhere}
+.commmodel{display:flex;flex-wrap:wrap;gap:8px 14px;margin:6px 0 2px}
+.commmodel[hidden]{display:none}
+.commmodel label{display:grid;gap:3px;font-size:12px;color:var(--sub);min-width:0;flex:1 1 170px}
+.commmodel select{width:100%;min-width:0;max-width:100%}
+.commcli{margin:8px 0 4px}
+.commcli>summary{cursor:pointer;font-size:12.5px;padding:3px 0}
+.commfeatures{list-style:none;margin:6px 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:2px 12px;font-size:12px}
+.commfeatures li{display:flex;gap:6px;align-items:baseline;min-width:0;overflow-wrap:anywhere}
+.commfeatures .fmark{flex:none;width:1em;text-align:center;font-weight:600}
+.commfeatures li.on .fmark{color:var(--ok)}
+.commfeatures li.off{color:var(--bad)}
+.legacyrelay{border:1px dashed var(--line);border-radius:8px;padding:8px 10px;margin:8px 0}
+.legacyrelay .legacyhead{display:flex;align-items:center;gap:8px;margin:0 0 4px;flex-wrap:wrap}
+/* PR detail: the CLI task's actions and its collapsed diagnostics (IDs and errors). */
+.aitask-acts{margin-top:6px;gap:6px}
+.aitask-diag{margin-top:6px;font-size:12px}
+.aitask-diag>summary{cursor:pointer;color:var(--sub)}
+.aitask-diag dl{margin:6px 0 0}
+.aitask-diag dd{overflow-wrap:anywhere;font-family:var(--mono,ui-monospace,Consolas,monospace);font-size:11.5px}
+/* v0.7.2: the four settings tabs stay on one line in a narrow right-side panel; a long Bot name never pushes the
+   sync status out (the chip tooltip keeps the full name and the dispatch mode). */
+@media (max-width:440px){#settingsNav .tab{padding:6px 6px 5px;gap:4px;font-size:12px}#settingsNav .tab .ic{width:13px;height:13px}}
+@media (max-width:360px){#settingsNav .tab .ic{display:none}}
+@media (max-width:380px){#botChip{max-width:150px}#botRelaySummary{display:none}}

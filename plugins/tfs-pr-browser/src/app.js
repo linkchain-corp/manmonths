@@ -1,4 +1,4 @@
-import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo} from './ui-helpers.js'
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
 // v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
 const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
@@ -440,7 +440,7 @@ $('wzReloadBots').onclick=async()=>{$('wzReloadBots').disabled=true;try{await lo
 async function finishWizard(withBot){
   const id=withBot?$('wzBot').value:''
   if(id&&id!==botId){
-    try{await bridge.request('bot.select',{botId:id});botId=id;$('bot').value=id;routeRevision++;const b=bots.find(x=>x.id===id);$('botSummary').textContent=b?b.name:'設定 Bot';paintBotState();paintSendButtons()}
+    try{await bridge.request('bot.select',{botId:id});botId=id;$('bot').value=id;routeRevision++;const b=bots.find(x=>x.id===id);$('botSummary').textContent=b?b.name:'設定 Bot';paintBotState();paintSendButtons();loadComm()}
     catch(e){$('wzBotStatus').dataset.state='bad';$('wzBotStatus').textContent='未設定 Bot：'+(e.message||'未知錯誤')+'。可再試一次，或按「稍後設定」。';return}
   }
   await completeSetup('wizard');$('search').focus()
@@ -748,7 +748,7 @@ addEventListener('scroll',e=>{if(e.target instanceof Node&&reviewTip.contains(e.
 addEventListener('resize',()=>{if(!reviewTip.hidden)placeReviewTip()})
 // ESC closes the card first (before the panel's own ESC closes the PR detail).
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!reviewTip.hidden){e.preventDefault();e.stopImmediatePropagation();hideReviewTip(true)}},true)
-function chatLabel(entry){return entry.chatMode==='home'?'開啟 Bot Home Chat':entry.chatMode==='review'?'開啟審核 chat':'開啟 Bot chat'}
+function chatLabel(entry){return isCliTask(entry)?'開啟審核 chat':entry.chatMode==='home'?'開啟 Bot Home Chat':entry.chatMode==='review'?'開啟審核 chat':'開啟 Bot chat'}
 /** Only records that already point at a chat link from the list badge; others keep the detail button. */
 function chatName(entry){return entry&&(entry.chatId||entry.chatMode==='home')?chatLabel(entry):''}
 async function openChat(row,el){el.disabled=true;try{const r=await bridge.request('dispatch.openChat',{key:row.key});if(!r.opened)toast(r.message||'未開啟 Bot chat')}catch(e){toast(e.message)}el.disabled=false}
@@ -764,11 +764,17 @@ function sendLook(row,full){
   const record=dispatchInfo.get(row.key),entry=record&&(!record.botId||record.botId===botId)?record:null,note=dispatchNotes.get(row.key),bot=bots.find(b=>b.id===botId)
   const to=bot?'「'+bot.name+'」':'Bot'
   if(!botId)return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:true,title:'請至設定 → 審核 Bot 選擇 Bot'}
-  if(sending.has(row.key)||note&&note.kind==='busy'||entry&&(entry.state==='queued'||entry.state==='sending'))return {label:'送出中…',state:'busy',icon:'',disabled:true,title:'正在重新確認 PR 狀態並送給'+to+'，請稍候，不需要再按'}
+  if(sending.has(row.key)||note&&note.kind==='busy'||entry&&(entry.state==='queued'||entry.state==='sending'))return {label:entry&&isCliTask(entry)&&!sending.has(row.key)?taskLabel(entry).label+'…':'送出中…',state:'busy',icon:'',disabled:true,title:'正在重新確認 PR 狀態並送給'+to+'，請稍候，不需要再按'}
   if(note&&note.kind==='confirm')return {label:'待確認',state:'ask',icon:'send',disabled:true,title:'請在下方確認是否仍要送出'}
   if(note&&note.kind==='error')return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'未送出：'+note.message}
   if(entry){
     const b=botState(entry,row)
+    // v0.7.2 CLI task: the button names the task state; a new press asks first (or sends a re-review for a new commit).
+    if(b&&b.task&&entry.state!=='failed'){
+      if(b.newCommit)return {label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'}
+      const look={ok:'ok',warn:'warn',bad:'bad',sending:'ok'}[b.task.tone]||'warn'
+      return {label:full?b.task.label+' · 再送一次':b.task.label,state:look,icon:b.task.key==='completed'?'check':'send',disabled:false,title:'目前任務：'+b.task.label+'（'+entry.botName+'）'+(entry.taskNote?'\n'+entry.taskNote:'')+'\n再按會先確認是否建立新的審核請求'}
+    }
     if(entry.state==='accepted')return b&&b.newCommit?{label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'}
       :{label:full?'已送達 · 再送一次':'已送達',state:'ok',icon:'check',disabled:false,title:'已送達'+to+'（Orca 已接受）。只代表 Bot 已收到，不代表審核完成；再按會先確認是否重送'}
     if(entry.state==='unknown')return {label:'結果不明',state:'warn',icon:'send',disabled:false,title:'無法確認 Bot 是否收到；請先到 Bot chat 確認，再決定是否重送'}
@@ -1141,6 +1147,7 @@ function fold(cls,open,onToggle,ic,title){
 function taskLine(row,entry){
   if(!entry)return null
   const box=node('div',undefined,'aitask'),head=node('p',undefined,'aitask-head'),bot=botState(entry,row),hint=t=>box.append(node('p',t,'aitask-hint'))
+  if(isCliTask(entry))return cliTaskLine(row,entry,box,head,bot,hint)
   let tone,text
   if(entry.state==='queued'||entry.state==='sending'){tone='reviewing';text='送出中（'+entry.botName+'）'}
   else if(entry.state==='accepted'){tone='delivered';text='已送達「'+entry.botName+'」（Orca 已接受）'}
@@ -1155,6 +1162,53 @@ function taskLine(row,entry){
   }else if(entry.state==='unknown')hint('請先到 Bot chat 確認，再決定是否重送。')
   else if(entry.state!=='queued'&&entry.state!=='sending')hint('可再按「送 Bot 審核」。')
   return box
+}
+const TASK_TONE={queued:'reviewing',dispatching:'reviewing',reviewing:'reviewing',recovering:'reviewing',waiting:'incomplete',attention:'incomplete',completed:'delivered',failed:'incomplete'}
+const TASK_HINT={queued:'等待派送；Worker 會在派送前再次確認 Bot 與設定。',dispatching:'正在建立審核 Chat 並送出審核內容。',reviewing:'Bot 正在審核。關閉面板或切換專案不影響追蹤。',recovering:'Worker 重新啟動後正在接續追蹤同一個審核 Chat，不會重新建立或重送。',waiting:'AI 回合已結束，正在等候並驗證結構化結果；回合結束不代表審核完成。',completed:'結果已驗證並保存到審核歷程。'}
+const modeText=m=>m==='home'?'Home Chat 主控':'直接派送'
+/** v0.7.2 CLI task: state, what it means, the actions it allows, and the IDs and errors in a collapsed diagnostics area. */
+function cliTaskLine(row,entry,box,head,bot,hint){
+  const t=bot.task
+  head.append(node('span','目前任務','aitask-label'),node('span',t.label+'（'+entry.botName+'）','aitask-state rvt-'+TASK_TONE[t.key]),node('span',fullTime(entry.at),'aitask-time'))
+  box.append(head)
+  const snap=entry.snapshot||{}
+  hint(modeText(entry.mode)+' · '+(entry.reviewKind==='initial'?'審核':'複審')+' · Agent '+(snap.agent||'—')+(entry.mode==='home'?'':' · Model '+(snap.model||'Orca 預設')+(snap.effort?' · Effort '+snap.effort:'')))
+  if(entry.taskNote)hint(entry.taskNote)
+  else if(TASK_HINT[t.key])hint(TASK_HINT[t.key])
+  if(t.key==='failed'&&entry.sendState!=='sent')hint('審核內容沒有送出，可再按「送 Bot 審核」。')
+  if(bot.newCommit)hint('送出之後 PR 有新的 Commit，需要時可再送一次複審。')
+  const acts=taskActions(entry)
+  if(acts.resume||acts.cancel||acts.confirmSend){
+    const bar=node('div',undefined,'row aitask-acts')
+    if(acts.confirmSend){
+      const y=btn('已送達，接續追蹤','small','你已在 Bot chat 看到這次的審核內容：改以讀取該 Chat 追蹤結果；不會重送');y.onclick=()=>taskAction(row,'dispatch.confirmSend',y,{decision:'sent'})
+      const n=btn('確認未送出','small','你已確認 Bot chat 沒有這次的審核內容：結束這個任務，之後可重新送審');n.onclick=()=>taskAction(row,'dispatch.confirmSend',n,{decision:'not_sent'})
+      bar.append(y,n)
+    }
+    if(acts.resume){const b=btn('接續追蹤','small','繼續追蹤同一個審核 Chat 與請求；不會重新建立 Chat 或重送');b.onclick=()=>taskAction(row,'dispatch.resume',b);bar.append(b)}
+    if(acts.cancel){const b=btn('取消','small','取消這個尚未送出的請求；之後可再送審（會使用目前設定）');b.onclick=()=>taskAction(row,'dispatch.cancel',b);bar.append(b)}
+    box.append(bar)
+  }
+  const diag=node('details',undefined,'aitask-diag');diag.append(node('summary','診斷資訊'))
+  const dl=node('dl',undefined,'diag'),add=(k,v)=>{if(v===undefined||v===null||v==='')return;dl.append(node('dt',k),node('dd',String(v)))}
+  add('外掛請求 ID',entry.requestId);add('狀態',entry.task+(entry.taskCode?'（'+entry.taskCode+'）':''));add('派送方式',modeText(entry.mode))
+  add('Bot ID',entry.botId);add('Home 工作區',entry.homeWorktreeId);add('建立 Chat 防重編號',entry.operationId);add('審核 Chat',entry.chatId);add('Orca 請求 ID',entry.orcaRequestId)
+  add('Home Chat',entry.homeChatId);add('Home Chat 請求 ID',entry.homeRequestId);add('送出狀態',entry.sendState);add('設定版本',snap.rev)
+  if(entry.lastWait)add('最後等待結果',entry.lastWait.status+(entry.lastWait.outcome?' / '+entry.lastWait.outcome:'')+' · '+fullTime(entry.lastWait.at))
+  if(entry.lastError)add('最後錯誤',entry.lastError.code+'：'+entry.lastError.message+' · '+fullTime(entry.lastError.at))
+  if(entry.attempts)add('重試',`建立 ${entry.attempts.launch} · 送出 ${entry.attempts.send} · 送達檢查 ${entry.attempts.sendChecks||0} · 錯誤 ${entry.attempts.errors} · 讀取 ${entry.attempts.reads}`)
+  if(entry.sends&&entry.sends.length)add('送出紀錄',entry.sends.map(s=>'#'+s.n+' '+s.outcome+(s.code?'（'+s.code+'）':'')).join('、'))
+  if(entry.delegationCheck)add('交辦請求 ID 驗證',entry.delegationCheck==='linked'?'Orca 確認屬於審核 Chat':'Orca 無法確認（改以讀取 Chat 追蹤）')
+  if(entry.shaCheck)add('SHA 驗證',{sent:'送出時版本',current:'TFS 目前版本',source_only:'僅 Source（舊版 TFS 無 Target）',missing:'Bot 未回報完整 SHA（未驗證）'}[entry.shaCheck]||entry.shaCheck)
+  if(entry.duplicates)add('重複結果（已忽略）',entry.duplicates);if(entry.foreign)add('其他請求的結果（已忽略）',entry.foreign)
+  diag.append(dl);box.append(diag)
+  return box
+}
+async function taskAction(row,name,el,extra){
+  el.disabled=true
+  try{const r=await bridge.request(name,{key:row.key,...(extra||{})});if(!r||!r.ok)toast(r?.message||'無法執行');else toast(name==='dispatch.resume'?'已接續追蹤同一個審核 Chat。':name==='dispatch.confirmSend'?(extra&&extra.decision==='sent'?'已改以讀取 Chat 追蹤，不會重送。':'已結束這個任務，可重新送審。'):'已取消，未送出。')}
+  catch(e){toast(e.message)}
+  el.disabled=false;loadDispatch(lastPage?lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key):[row.key],true)
 }
 // ---- Bot raw replies: collapsed by default; every message keeps its own height, dragged at its bottom edge -------------
 // Heights live in the open detail's ui state only (kept while this detail is open, collapsed or not; never stored).
@@ -1376,7 +1430,7 @@ function detailSections(){
     meta.textContent='PR 網址＋請審核'
     const field=node('textarea');field.readOnly=true;field.value=reviewText(row);field.setAttribute('aria-label','審核訊息');field.onfocus=()=>field.select()
     const copy=withIcon(btn('複製','small'),'copy');copy.onclick=()=>copyReview(row,copy)
-    const body=node('div',undefined,'dfold-body');body.append(field,copy,node('p','只含 PR 網址與「請審核」；外掛專用回報規格由中繼在實際派送時另行附加，不會寫入 TFS。','dnote'));box.append(body);el.append(box)
+    const body=node('div',undefined,'dfold-body');body.append(field,copy,node('p','只含 PR 網址與「請審核」；外掛專用的回報規格只在實際派送時附加在審核 Chat，不會寫入 TFS。','dnote'));box.append(body);el.append(box)
   })
   return out
 }
@@ -2055,7 +2109,8 @@ async function loadDiagnostics(){
     add('命中率','即時快取 '+(d.cache.swrHitRate??'—')+'%（'+d.cache.swrHits+'/'+(d.cache.swrHits+d.cache.swrMisses)+'）· 輔助資料 '+(d.cache.auxHitRate??'—')+'%')
     add('開啟中的清單',d.lists.open+' 個 · 持有 '+d.lists.rowsHeld.toLocaleString()+' 筆'+(d.lists.uniqueRows!==undefined&&d.lists.uniqueRows!==d.lists.rowsHeld?'（不重複 '+d.lists.uniqueRows.toLocaleString()+'）':'')+' · 讀取中 '+d.lists.readsInFlight+(d.lists.readRows?'（暫存 '+d.lists.readRows.toLocaleString()+' 筆）':''))
     add('Worker 記憶體','Heap '+d.memory.heapUsedMiB+' MiB · RSS '+d.memory.rssMiB+' MiB（整個 Worker 行程，不等於快取大小）')
-    add('Bot 中繼',d.relay.running?'執行中':d.relay.pendingCreate?'建立結果不明':'未執行')
+    if(d.cliTasks){const t=d.cliTasks,by=t.byState||{};add('審核派送（Orca CLI）',t.tasks+' 筆任務'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':'')+' · CLI 呼叫 '+(t.cli?.calls??0)+' 次，失敗 '+(t.cli?.failures??0)+'、逾時 '+(t.cli?.timeouts??0)+(t.cli?.lastError?'，最後錯誤 '+t.cli.lastError.code+'（'+t.cli.lastError.command+'）':''))}
+    add('舊版中繼',(d.legacyRelay?.pending?'待接收 '+d.legacyRelay.pending+' 筆 · ':'沒有待接收的請求 · ')+(d.relay.running?'執行中':d.relay.pendingCreate?'建立結果不明':'未執行'))
     if(d.relayCleanup)add('中繼清理',d.relayCleanup.error?'失敗：'+d.relayCleanup.error:fullTime(d.relayCleanup.at)+' · 移除結果 '+d.relayCleanup.results+'、回覆 '+d.relayCleanup.replies)
     add('最近錯誤',d.errors.length?d.errors.map(e=>fullTime(e.at)+' '+e.where+'：'+e.message).join('\n'):'無')
     $('diagnosticText').textContent=JSON.stringify(d,null,2)
@@ -2233,16 +2288,96 @@ async function reloadPortable(){
 
 // ---- Send to the review Bot through the plugin's relay terminal ----------------------------------
 let bots=[],botId='',dispatchInfo=new Map(),reviewInfo=new Map(),dispatchNotes=new Map(),sending=new Set(),dispatchTimer=0
-const relayText=r=>!r?'中繼狀態未知':r.running?'中繼執行中':r.idle?'中繼閒置已結束（送出時自動開啟）':r.pendingCreate?'中繼建立結果不明，請檢查後重設':r.terminal?.handle?'中繼沒有有效心跳，請重新檢查':'中繼未啟動（送出時自動開啟）'
+const relayText=r=>!r?'中繼狀態未知':r.running?'中繼執行中':r.idle?'中繼閒置已結束':r.pendingCreate?'中繼建立結果不明，請檢查後重設':r.terminal?.handle?'中繼沒有有效心跳，請重新檢查':'中繼未啟動'
+let relayInfo=null
+/** v0.7.2: the old relay only matters while requests it sent still wait for answers (transition, never a fallback). */
 function showRelay(r){
-  introState.relay=r;renderIntro()
+  relayInfo=r;introState.relay=r;renderIntro()
   const abnormal=!!(r&&(r.pendingCreate||!r.running&&!r.idle&&r.terminal?.handle));$('relayIssue').hidden=!abnormal;$('relayIssueText').textContent=r?.pendingCreate?'中繼建立結果不明，尚無法安全確認是否已建立分頁。':'已記錄的中繼沒有有效心跳，可能已停止或無法連線。'
   $('relayStatus').textContent=relayText(r);$('relayClose').hidden=!(r&&r.terminal&&r.terminal.handle);$('relayReset').hidden=!(r&&r.pendingCreate)
-  $('relayDot').className='relaydot'+(r&&r.running?' on':abnormal?' warn':'');$('botChip').title='全域預設審核 Bot：'+$('botSummary').textContent+' · '+relayText(r)+'\n按一下開啟 Bot 設定（含專案與存放庫的預設 Bot）'
-  $('botRelaySummary').textContent=botReadFailed?'讀取異常':abnormal?'⚠ 中繼異常':r?.running?'中繼執行中':'中繼待機'
-  setCardState('relayState',abnormal?'bad':r?.running?'ok':r?'none':'busy',abnormal?'需要檢查':r?.running?'執行中':r?'待機（送出時自動開啟）':'未知')
-  $('botChip').classList.toggle('attention',abnormal||botReadFailed||!botId||orcaLow)
-  if(r&&r.pendingCreate){$('botChip').classList.add('attention')}
+  setCardState('relayState',abnormal?'bad':r?.running?'ok':r?'none':'busy',abnormal?'需要檢查':r?.running?'執行中':r?'未執行':'未知')
+  paintComm()
+}
+// ---- v0.7.2 dispatch settings and the Orca CLI channel --------------------------------------------------------------
+let dispatchCfg=null,commCaps=null,commLegacy=null,commTasksInfo=null,commModels=null,commError='',commBusy=false
+const FEATURE_LABELS={launch:'建立 Chat（agent launch）',surfaceChat:'Chat 介面（--surface chat）',retryLaunch:'建立 Chat 防重（--retry-launch）',send:'送出訊息（agent send）',retryRequest:'送出防重（--retry-request）',wait:'等待回合（agent wait）',read:'讀取 Chat（agent read）',show:'Chat 狀態（agent show）',models:'Model 清單（agent models）',rename:'Chat 命名（chat rename）',botList:'Bot 清單（bot list）',botChats:'Bot Chat 清單（bot chats）',worktreePs:'工作區清單（worktree ps）'}
+async function loadComm(force=false){
+  try{
+    const [s,c]=await Promise.all([bridge.request('bot.settings'),bridge.request('bot.cli',{force})])
+    dispatchCfg=s&&s.ok?s:null;commError=s&&!s.ok?(s.error?.message||'無法讀取派送設定'):''
+    commCaps=c?.caps||null;commLegacy=c?.legacy||null;commTasksInfo=c?.tasks||null
+  }catch(e){commError='無法讀取派送設定或 Orca CLI 狀態：'+(e.message||'未知錯誤')}
+  paintComm();loadModels()
+}
+async function loadModels(){
+  if(!botId){commModels=null;paintComm();return}
+  try{commModels=await bridge.request('bot.models')}catch(e){commModels={ok:false,models:[],error:{message:e.message}}}
+  paintComm()
+}
+function commChoice(){
+  const mode=document.querySelector('input[name=dispatchMode]:checked')?.value||dispatchCfg?.mode||'direct'
+  const model=mode==='direct'?$('commModel').value:'',effort=model?$('commEffort').value:''
+  return {mode,model,effort}
+}
+function fillModelSelects(){
+  const list=commModels?.ok?commModels.models:[],keepM=$('commModel').dataset.touched?$('commModel').value:dispatchCfg?.model||'',keepE=$('commEffort').dataset.touched?$('commEffort').value:dispatchCfg?.effort||''
+  const opts=[new Option('Orca 預設','')]
+  for(const m of list)opts.push(new Option(m.label+(m.label!==m.id?'（'+m.id+'）':'')+(m.isDefault?'・預設':''),m.id))
+  // A saved Model Orca no longer lists stays visible (marked) so the person sees why it may fail.
+  if(keepM&&!list.some(m=>m.id===keepM))opts.push(new Option(keepM+'（目前清單沒有）',keepM))
+  $('commModel').replaceChildren(...opts);$('commModel').value=keepM
+  const m=list.find(x=>x.id===$('commModel').value),efforts=m?m.efforts:[]
+  const eo=[new Option(m?'Orca 預設'+(m.defaultEffort?'（'+m.defaultEffort+'）':''):'Orca 預設','')]
+  for(const e of efforts)eo.push(new Option(e,e))
+  if(keepE&&m&&!efforts.includes(keepE))eo.push(new Option(keepE+'（不支援）',keepE))
+  $('commEffort').replaceChildren(...eo);$('commEffort').value=m?keepE:'';$('commEffort').disabled=!m||!efforts.length
+}
+function paintComm(){
+  const caps=commCaps,ok=!!caps?.ok,cfg=dispatchCfg
+  if(!commBusy){for(const r of document.querySelectorAll('input[name=dispatchMode]'))r.checked=!!cfg&&r.value===(document.querySelector('input[name=dispatchMode]').dataset.touched?commChoice().mode:cfg.mode)}
+  const mode=commChoice().mode
+  fillModelSelects()
+  $('commModelRow').hidden=mode!=='direct';$('commModelHint').hidden=mode!=='direct'
+  const bot=bots.find(b=>b.id===botId)
+  $('commAgent').textContent=!botId?'尚未選擇全域預設 Bot':commModels?.ok?commModels.agent+'（Bot「'+(bot?.name||'')+'」）':commModels?.error?'無法讀取：'+commModels.error.message:'讀取中…'
+  $('commCurrent').textContent=cfg?modeText(cfg.mode)+(cfg.mode==='direct'?' · Model '+(cfg.model||'Orca 預設')+(cfg.effort?' · Effort '+cfg.effort:''):'')+' · 設定版本 '+cfg.rev+(cfg.origin==='upgrade'?'（升級自舊版，沿用 Home Chat 主控）':''):'—'
+  const changed=!!cfg&&JSON.stringify(commChoice())!==JSON.stringify({mode:cfg.mode,model:cfg.mode==='direct'?cfg.model:'',effort:cfg.mode==='direct'?cfg.effort:''})
+  $('commSave').disabled=commBusy||!cfg||!changed
+  const issue=commError||(!caps?'':!caps.cli?caps.message:!ok?caps.message:caps.belowRecommended?caps.message:'')||(mode==='home'&&commModels?.ok&&commModels.homeChat===false?'找不到這個 Bot 的 Home Chat；Home Chat 主控模式需要 Bot 的 Home Chat 開啟中。':'')
+  $('commIssue').hidden=!issue;$('commIssueText').textContent=issue
+  setCardState('commState',commError?'bad':!caps?'busy':ok?(caps.belowRecommended?'warn':'ok'):'bad',commError?'設定無法讀取':!caps?'檢查中':ok?modeText(cfg?.mode)+(caps.belowRecommended?' · 建議更新 Orca':''):'無法派送')
+  $('commCliSummary').textContent=caps?' · '+(caps.version?'Orca '+caps.version+' · ':'')+(ok?'功能檢查通過':'功能不足或無法使用'):''
+  $('commFeatures').replaceChildren(...Object.entries(FEATURE_LABELS).map(([k,label])=>{const on=!!caps?.features?.[k];const li=node('li',undefined,on?'on':'off');li.append(node('span',on?'✓':'✕','fmark'),node('span',label));return li}),...(caps&&caps.operationIdVerified===false?[node('li','建立 Chat 防重編號未被 Orca 保留，已停用新版派送','off')]:[]))
+  const dl=$('commTasks');dl.replaceChildren()
+  const add=(k,v)=>dl.append(node('dt',k),node('dd',v))
+  if(caps)add('Orca CLI',caps.cli?'已找到'+(caps.checkedAt?' · 檢查於 '+fullTime(caps.checkedAt):''):'找不到')
+  if(commTasksInfo){const by=commTasksInfo.byState||{};add('審核任務',commTasksInfo.tasks+' 筆'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':''));add('CLI 呼叫',(commTasksInfo.cli?.calls??0)+' 次 · 失敗 '+(commTasksInfo.cli?.failures??0)+' · 逾時 '+(commTasksInfo.cli?.timeouts??0)+(commTasksInfo.cli?.lastError?' · 最後錯誤 '+commTasksInfo.cli.lastError.code:''))}
+  // The old relay appears only while its own requests still wait.
+  const legacy=commLegacy&&commLegacy.pending>0
+  $('legacyRelay').hidden=!legacy
+  if(legacy)$('legacyRelayText').textContent='還有 '+commLegacy.pending+' 筆舊版（中繼）送出的請求在等待結果；這些請求照舊由中繼接收與保存，不會轉換或重新派送。新的審核不使用中繼。'
+  // The chip: global Bot · how it is sent.
+  const abnormal=!!(relayInfo&&(relayInfo.pendingCreate||!relayInfo.running&&!relayInfo.idle&&relayInfo.terminal?.handle))
+  $('botRelaySummary').textContent=botReadFailed?'讀取異常':commError?'⚠ 設定異常':!caps?'派送檢查中':!ok?'⚠ 無法派送':modeText(cfg?.mode)+(legacy&&abnormal?' · ⚠ 舊中繼':'')
+  $('relayDot').className='relaydot'+(ok&&!commError?' on':caps||commError?' warn':'')
+  $('botChip').title='全域預設審核 Bot：'+$('botSummary').textContent+'\n派送：'+(cfg?modeText(cfg.mode):'—')+(caps&&!ok?'（無法派送：'+caps.message+'）':'')+'\n按一下開啟 Bot 設定（含專案與存放庫的預設 Bot、派送方式）'
+  $('botChip').classList.toggle('attention',botReadFailed||!botId||orcaLow||!!commError||!!caps&&!ok||legacy&&abnormal)
+}
+for(const r of document.querySelectorAll('input[name=dispatchMode]'))r.onchange=()=>{document.querySelector('input[name=dispatchMode]').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
+$('commModel').onchange=()=>{$('commModel').dataset.touched='1';$('commEffort').dataset.touched='1';$('commEffort').value='';$('commSaveStatus').textContent='';paintComm()}
+$('commEffort').onchange=()=>{$('commEffort').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
+$('commRecheck').onclick=async()=>{$('commRecheck').disabled=true;try{await loadComm(true);checkOrca()}finally{$('commRecheck').disabled=false}}
+$('commSave').onclick=async()=>{
+  if(!dispatchCfg)return
+  commBusy=true;paintComm();$('commSaveStatus').textContent='儲存中…'
+  const c=commChoice()
+  try{
+    const r=await bridge.request('bot.settings.set',{rev:dispatchCfg.rev,...c})
+    if(r&&r.ok){dispatchCfg=r;$('commSaveStatus').textContent='已儲存。之後的送審使用新設定；已送出的審核不受影響。'}
+    else{$('commSaveStatus').textContent='未儲存：'+(r?.error?.message||'未知錯誤');if(r?.error?.code==='settings_stale'&&r.settings)dispatchCfg={...r.settings}}
+  }catch(e){$('commSaveStatus').textContent='未儲存：'+(e.message||'未知錯誤')}
+  for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort')])delete el.dataset.touched
+  commBusy=false;paintComm()
 }
 /** Orca too old for the Bot review flow: say so once, keep TFS browsing usable, and mark the Bot chip. */
 async function checkOrca(){
@@ -2269,16 +2404,15 @@ async function loadBots(){
     $('bot').replaceChildren(frag);$('bot').value=botId
     const bot=bots.find(b=>b.id===botId)
     $('botSummary').textContent=r.error?'無法讀取 Bot':bot?bot.name:'設定 Bot'
-    if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
     $('botChip').classList.toggle('attention',attention||orcaLow)
     $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':(r.issue||'尚未選擇審核 Bot，請從上方選單選擇。')+'不影響 TFS 查詢。'
-    paintSendButtons();showRelay(r.relay);if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
+    paintSendButtons();showRelay(r.relay);loadComm()
     paintBotState();renderIntro()
     if(lastPage)renderPage(lastPage)
-  }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();paintBotState();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('relayStatus').textContent='無法讀取 Bot：'+e.message;$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
+  }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();paintBotState();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
 }
 async function refreshRelay(){try{showRelay(await bridge.request('relay.status'))}catch{$('relayIssue').hidden=false;$('relayIssueText').textContent='無法讀取中繼狀態，請稍後重新檢查；不影響 TFS 查詢。'}}
-$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();routeRevision++;renderRouting();renderIntro();paintBotState();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}}
+$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();routeRevision++;renderRouting();renderIntro();paintBotState();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}loadComm()}
 $('relayClose').onclick=async()=>{try{await bridge.request('relay.close')}catch(e){toast('關閉中繼失敗：'+e.message)}refreshRelay()}
 $('relayReset').onclick=async()=>{try{const r=await bridge.request('relay.reset');if(r&&r.error)toast(r.error.message)}catch(e){toast(e.message)}refreshRelay()}
 $('reloadBots').onclick=()=>loadBots()
@@ -2297,6 +2431,7 @@ function dispatchBox(row,full,noChat=false,notesOnly=false){
   if(!entry)return box
   const chatBtn=()=>{if(noChat)return;const b=btn(chatLabel(entry),'small');b.onclick=()=>openChat(row,b);const bar=node('div',undefined,'row');bar.append(b);box.append(bar)}
   const at=' · '+fullTime(entry.at),bot=botState(entry,row)
+  if(bot&&bot.task){const t=bot.task;if(t.tone==='ok')box.classList.add('ok');else if(t.tone!=='sending')box.classList.add('bad');line(t.label+'（'+entry.botName+'）'+at);line(entry.taskNote||TASK_HINT[t.key]||'',  'hint');if(entry.chatId)chatBtn();return box}
   if(entry.state==='queued'||entry.state==='sending')line('送出中（'+entry.botName+'）'+at)
   else if(entry.state==='accepted'){box.classList.add('ok');line('已送達「'+entry.botName+'」（Orca 已接受）'+at+'。這只代表 Bot 已收到，不代表審核已完成。');if(bot&&bot.newCommit)line('送出之後 PR 有新的 Commit，需要時可再送一次複審。','hint');const replies=entry.replies||[];if(replies.length){const last=replies[replies.length-1];line('Bot 回覆（'+bot.replies+'）：','hint');box.append(node('div',last.body||last.subject,'reply'))}else line('等待 Bot 回覆…','hint');const w=entry.watch;if(w&&w.alerts)line('中繼於 '+fullTime(w.lastAlertAt)+' 提醒 Home Chat 追問審核狀態（共 '+w.alerts+' 次）；不會自動重新派發。','hint');chatBtn()}
   else if(entry.state==='unknown'){box.classList.add('bad');line('結果不明'+at+'：'+(entry.reason||'無法確認 Bot 是否收到')+' 請先到 Bot chat 確認，再決定是否重送。');chatBtn()}
@@ -2345,7 +2480,7 @@ async function sendToBot(row,confirm=false){
   const requestBot=botId
   sending.add(row.key);dispatchNotes.set(row.key,{kind:'busy'});repaint(row.key)
   let r
-  try{r=await bridge.request('dispatch.send',{key:row.key,botId:requestBot,confirm},{timeoutMs:240000})}
+  try{r=await bridge.request('dispatch.send',{key:row.key,botId:requestBot,confirm,...(dispatchCfg?{settingsRev:dispatchCfg.rev}:{})},{timeoutMs:240000})}
   catch(e){r={state:'error',error:{message:'沒有收到結果（'+e.message+'）；可能仍在送出，請稍後重新整理或到 Bot chat 確認，不要立即重送。'}}}
   sending.delete(row.key)
   if(r&&r.entry)dispatchInfo.set(row.key,r.entry)
@@ -2358,7 +2493,8 @@ async function sendToBot(row,confirm=false){
   if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')showOrcaAlert(r.error.message)
   // The worker found the panel's Bot or routing out of date: read both again, so what is shown is what it would send.
   if(r&&r.state==='error'&&r.error&&/^bot_(changed|unset|missing|paused|global_|route_)/.test(r.error.code||'')){loadBots();loadRouting()}
-  if(r&&r.state==='accepted')loadDispatch([row.key],true)
+  if(r&&r.state==='error'&&r.error&&/^(settings_changed|target_unknown|orca_too_old)$/.test(r.error.code||''))loadComm()
+  if(r&&(r.state==='accepted'||r.state==='queued'||r.state==='sending'))loadDispatch([row.key],true)
 }
 /** The guide card stays on the Bot page; it asks for attention only while no usable Bot exists. */
 function showGuide(on){

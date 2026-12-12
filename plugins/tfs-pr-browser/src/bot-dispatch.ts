@@ -3,8 +3,24 @@ import { randomUUID } from 'node:crypto'
 import { getBase, prIdOf, type PR } from './core'
 import { findSameVersionReview, reviewSummary, reviewDigest, reviewTimeline } from './review-history'
 import { createDispatcher, confirmReasons, subjectOf, phaseOf, latestSent, UUID, DEFAULT_BOT, IN_FLIGHT, FINAL_PHASES, CliError, type Dispatcher, type LedgerEntry, type Bot, type Chat, type Watch } from './dispatch'
+import { createOrcaCli, resolveBotTarget, cliWorkDir, type OrcaCli } from './orca-cli'
+import { createTaskEngine, PRE_SEND, TERMINAL, ATTENTION_TEXT, type CliTask, type Snapshot, type TargetNow, type TaskDeps } from './review-tasks'
+import type { ReviewKind } from './review-protocol'
+import { join } from 'node:path'
 
 const LEDGER = 'dispatchLedger', BOT_LEDGER = 'dispatchBotLedger', BOT = 'dispatchBot'
+/** v0.7.2 dispatch settings (data center bots.json): mode, optional Model / Effort, and a revision the panel echoes. */
+export const DISPATCH_SETTINGS = 'dispatchSettings.v1'
+export type DispatchSettings = { mode: 'direct' | 'home'; model: string; effort: string; rev: number; origin?: string; updatedAt?: string }
+/** The stored settings, or null when none are stored. Throws when the stored value is unusable. */
+export function settingsOf(raw: unknown): DispatchSettings | null {
+  if (raw === null || raw === undefined) return null
+  const v: any = raw
+  if (!v || typeof v !== 'object' || !['direct', 'home'].includes(v.mode)) throw new CliError('派送設定格式不正確，請到「設定 → 審核 Bot」重新儲存。', 'settings_corrupt')
+  const model = typeof v.model === 'string' && /^[A-Za-z0-9._:\/-]{1,100}$/.test(v.model) ? v.model : ''
+  const effort = model && typeof v.effort === 'string' && /^[a-z]{1,20}$/i.test(v.effort) ? v.effort : ''
+  return { mode: v.mode, model, effort, rev: Number.isSafeInteger(v.rev) && v.rev > 0 ? v.rev : 1, ...(typeof v.origin === 'string' ? { origin: v.origin } : {}), ...(typeof v.updatedAt === 'string' ? { updatedAt: v.updatedAt } : {}) }
+}
 /** A request the relay has not answered after this long is no longer treated as in flight. */
 const STUCK_MS = 20 * 60000
 /** A failed single-PR refresh after a review is retried on a later status call, no sooner than this. */
@@ -59,8 +75,11 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
    * read itself, or null when the routing setting cannot be read. Dispatch still goes to one Bot (the global default);
    * a PR meant for another Bot is refused.
    */
-  route?: (pr: PR, globalId: string) => Promise<{ botId: string; source: string } | null> } = {}) {
+  route?: (pr: PR, globalId: string) => Promise<{ botId: string; source: string } | null>
+  /** v0.7.2: the Orca CLI channel, its task engine's brief directory and timing (tests). */
+  cli?: OrcaCli; briefDir?: string; taskTiming?: TaskDeps['timing']; log?: (m: string) => void; autoStart?: boolean } = {}) {
   const d = options.dispatcher ?? createDispatcher()
+  const cli = options.cli ?? createOrcaCli()
   const settings = options.settings ?? orca.storage
   const paused = options.paused ?? (() => '')
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
@@ -101,6 +120,8 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       if ((current.replies?.length ?? 0) > (entry.replies?.length ?? 0)) entry.replies = current.replies
       if (current.refreshedFor === entry.requestId && entry.refreshedFor !== entry.requestId) { entry.refreshedFor = current.refreshedFor; delete entry.refreshError; delete entry.refreshTriedAt }
       if (!entry.watch && current.watch) entry.watch = current.watch
+      // v0.7.2 CLI tasks: the engine's newer record (higher seq) wins for every task field.
+      if (entry.comm === 2 && (current.seq ?? 0) > (entry.seq ?? 0)) { const keep = { refreshedFor: entry.refreshedFor, refreshError: entry.refreshError, refreshTriedAt: entry.refreshTriedAt }; Object.assign(entry, current, Object.fromEntries(Object.entries(keep).filter(([, v]) => v !== undefined))) }
     }
     byBot[key] = clean(entry)
     const botKeep = Object.entries(byBot).sort((a, b) => Date.parse(b[1].updatedAt) - Date.parse(a[1].updatedAt)).slice(0, 500)
@@ -111,10 +132,70 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     return entry
   })
 
+  // ---- v0.7.2 Orca CLI channel: dispatch settings, the authoritative target, the task engine ------------------------
+  /** Settings as the worker uses them. Nothing stored: an install with earlier sends or a saved Bot keeps Home Chat mode; a new one sends directly. */
+  async function dispatchSettings(): Promise<DispatchSettings & { explicit: boolean }> {
+    const stored = settingsOf(await settings.get(DISPATCH_SETTINGS))
+    if (stored) return { ...stored, explicit: true }
+    let existing = false
+    try { existing = !!(await settings.get(BOT)) || Object.keys(await ledger()).length > 0 } catch {}
+    const value: DispatchSettings = { mode: existing ? 'home' : 'direct', model: '', effort: '', rev: 1, origin: existing ? 'upgrade' : 'new', updatedAt: new Date(now()).toISOString() }
+    // Written once, so the choice never changes behind the person's back later (e.g. after the first send).
+    try { await settings.set(DISPATCH_SETTINGS, value) } catch {}
+    return { ...value, explicit: false }
+  }
+  /**
+   * The Bot and settings a PR goes to right now, read by the worker itself: the saved global default, the PR's routing
+   * resolved with it, the Bot as Orca lists it, and the dispatch settings. A read failure is reported as such (never a
+   * placeholder Bot name). Multi-Bot dispatch is not open yet: a PR meant for another Bot is refused.
+   */
+  async function targetNow(pr: { projectId?: string; repoId?: string }): Promise<TargetNow & { bot?: Bot; settings?: DispatchSettings }> {
+    let saved: unknown, s: DispatchSettings
+    try { saved = await settings.get(BOT) } catch (e) { return { ok: false, code: 'bot_global_unknown', message: '無法讀取全域預設 Bot 設定（' + errorOf(e).message + '），未送出。' } }
+    try { s = await dispatchSettings() } catch (e) { return { ok: false, code: 'target_unknown', message: '無法讀取派送設定（' + errorOf(e).message + '），未送出。' } }
+    let listed: Bot[]
+    try { listed = await cli.bots() } catch (e) { return { ok: false, code: errorOf(e).code === 'no_cli' ? 'no_cli' : 'bot_list_failed', message: '無法讀取 Orca 的 Bot 清單（' + errorOf(e).message + '），未送出。' } }
+    const g = globalBotOf(saved, listed)
+    if (!g.bot) return { ok: false, code: g.code, message: g.issue + '未送出。' }
+    const globalId = g.bot.id.toLowerCase()
+    const r = options.route ? await options.route({ projectId: pr.projectId, repoId: pr.repoId } as PR, globalId).catch(() => null) : { botId: globalId, source: 'global' }
+    if (!r) return { ok: false, bot: g.bot, code: 'bot_route_unknown', message: '無法讀取 Bot 關聯設定，無法確認這個 PR 應由哪個 Bot 審核，未送出。' }
+    if (String(r.botId).toLowerCase() !== globalId) return { ok: false, bot: g.bot, code: 'bot_route_unsupported', message: '這個 PR 的' + (r.source === 'repo' ? '存放庫' : r.source === 'project' ? '專案' : '') + '指定由另一個 Bot 審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。未送出。' }
+    const home = s.mode === 'home'
+    const snapshot: Snapshot = { botId: globalId, botName: g.bot.name, agent: g.bot.agent || '', model: home ? '' : s.model, effort: home ? '' : s.effort, mode: s.mode, rev: s.rev, routeSource: r.source }
+    return { ok: true, snapshot, bot: g.bot, settings: s }
+  }
+  const UNREADABLE = ['target_unknown', 'bot_global_unknown', 'bot_list_failed', 'no_cli', 'bot_route_unknown']
+  const engine = createTaskEngine({
+    cli, storage: orca.storage, history: () => d.history, log: options.log ?? (m => { try { orca.log?.(m) } catch {} }), now, timing: options.taskTiming,
+    briefDir: options.briefDir ?? join(cliWorkDir(), 'briefs'), paused,
+    mirror: async t => { await historyReady; return save(t as unknown as LedgerEntry) },
+    // A setting or list that cannot be read right now is "unknown" (a person checks); anything else means the target moved.
+    targetOf: async t => { const r = await targetNow({ projectId: t.projectId, repoId: t.repositoryId }); return r.ok ? { ok: true, snapshot: r.snapshot } : { ok: false, code: UNREADABLE.includes(r.code) ? 'target_unknown' : 'target_changed', message: r.message } },
+    prVersion: async t => { const row = deps.findRow(t.prKey); if (!row) return null; const pr = await deps.fetchFresh(row); return pr.web === t.prUrl ? { sourceSha: pr.sourceCommit || '', targetSha: pr.targetCommit || '' } : null },
+  })
+  // Unfinished tasks continue as soon as the worker starts (a statusBarItems plugin's worker runs while enabled).
+  if (options.autoStart !== false) void historyReady.then(() => engine.resume()).then(n => { if (n) try { orca.log?.('[TFSPR] 接續追蹤 ' + n + ' 個審核任務') } catch {} }).catch(() => {})
+  /** A Bot's open chats and opening one, through the one CLI module (the old dispatcher's own CLI caller serves only the legacy relay start). */
+  const chatsOf = async (bot: { id: string; name?: string; paused?: boolean }): Promise<{ id: string; title: string; home?: boolean; at?: number }[]> => (await cli.botChats(bot.id)).chats.filter(c => !c.closed).map(c => ({ id: c.id, title: c.title, home: c.home, at: c.at }))
+  const openChatOf = async (bot: { id: string }, chatId: string) => { if (!UUID.test(chatId)) throw new CliError('Chat ID 不正確。', 'bad_chat'); return cli.openChat(bot.id, chatId) }
+  /** The engine's record of a CLI task is the live one; the ledger keeps a mirror of it. */
+  async function liveTask(entry: LedgerEntry): Promise<LedgerEntry> {
+    const live = await engine.get(entry.requestId).catch(() => undefined)
+    return live && (live.seq ?? 0) > (entry.seq ?? 0) ? { ...entry, ...(live as unknown as LedgerEntry), refreshedFor: entry.refreshedFor, ...(entry.refreshError ? { refreshError: entry.refreshError, refreshTriedAt: entry.refreshTriedAt } : {}) } : entry
+  }
+
   /** Pull the relay's result and the Bot's replies into the ledger entry. */
   async function refresh(entry: LedgerEntry): Promise<LedgerEntry> {
     let changed = false
     const stamp = () => { entry.updatedAt = new Date(now()).toISOString(); changed = true }
+    if (entry.comm === 2) {
+      // CLI task: the engine tracks it; only the one-PR re-read after a final result happens here.
+      const live = await liveTask(entry)
+      if (live !== entry) { entry = live; changed = true }
+      if (TERMINAL.includes(entry.task as any) && entry.savedAt) await refreshPr(entry, stamp)
+      return changed ? save(entry) : entry
+    }
     if (IN_FLIGHT.includes(entry.state)) {
       const r = d.result(entry.requestId)
       if (r && r.state && r.state !== entry.state) { entry.state = r.state; for (const k of ['messageId', 'reason', 'code'] as const) { if (r[k]) entry[k] = String(r[k]); else delete entry[k] }; stamp() }
@@ -175,7 +256,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     const before = new Set(entry.chatsBefore ?? [])
     for (let i = 0; i < attempts; i++) {
       try {
-        const chat = latest((await d.chats({ id: entry.botId, name: entry.botName, paused: false })).filter(c => entry.chatMode === 'home' ? c.home === true : entry.chatMode === 'review' ? c.title.includes(entry.requestId) : !before.has(c.id) && c.title.includes(subjectOf(entry.prId))))
+        const chat = latest((await chatsOf({ id: entry.botId, name: entry.botName, paused: false })).filter(c => entry.chatMode === 'home' ? c.home === true : entry.chatMode === 'review' ? c.title.includes(entry.requestId) : !before.has(c.id) && c.title.includes(subjectOf(entry.prId))))
         if (chat) { entry.chatId = chat.id; entry.chatTitle = chat.title; delete entry.chatsBefore; entry.updatedAt = new Date(now()).toISOString(); return save(entry) }
       } catch {}
       if (i < attempts - 1) await sleep(1500)
@@ -253,23 +334,88 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     if (!rec || rec.prUrl !== row.web) return missing
     if (!UUID.test(String(rec.chatId)) || !UUID.test(String(rec.botId))) return { opened: false, message: '這次審核沒有可靠的審核 chat 紀錄。' }
     let listed: Chat[]
-    try { listed = await d.chats({ id: rec.botId, name: rec.botName || '', paused: false }) } catch { return { opened: false, message: '無法讀取 Bot 的 chat 清單，請稍後再試。' } }
+    try { listed = await chatsOf({ id: rec.botId, name: rec.botName || '', paused: false }) } catch { return { opened: false, message: '無法讀取 Bot 的 chat 清單，請稍後再試。' } }
     if (!listed.some(c => c.id === rec.chatId)) return { opened: false, message: '這次審核的 chat 已不存在或已關閉；歷程內容仍可閱讀。' }
-    try { await d.openChat({ id: rec.botId }, rec.chatId); return { opened: true } } catch (e) { return { opened: false, message: errorOf(e).message } }
+    try { await openChatOf({ id: rec.botId }, rec.chatId); return { opened: true } } catch (e) { return { opened: false, message: errorOf(e).message } }
   })
   handle('reviewHistory.retry', async () => { await historyReady; await migrateStorageHistory(); d.history?.retry(); return d.history?.diagnostics() ?? null })
   handle('bot.list', async () => {
-    try {
-      // The saved choice is optional: an unreadable data center falls back to the default Bot name.
-      const bots = await d.bots(), saved = await settings.get(BOT).catch(() => '')
-      const g = globalBotOf(saved, bots)
-      return { ok: true, bots, selected: g.bot?.id ?? '', issue: g.issue, relay: d.relayStatus() }
-    } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
+    let bots: Bot[]
+    try { bots = await cli.bots() } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
+    // v0.7.2: a settings file that cannot be read is reported as such, never covered by the default Bot name.
+    let saved: unknown
+    try { saved = await settings.get(BOT) } catch (e) { return { ok: true, bots, selected: '', settingsError: true, issue: '無法讀取全域預設 Bot 設定（' + errorOf(e).message + '）；修正資料儲存後再送審。', relay: d.relayStatus() } }
+    const g = globalBotOf(saved, bots)
+    return { ok: true, bots, selected: g.bot?.id ?? '', issue: g.issue, relay: d.relayStatus() }
   })
-  handle('bot.orca', async () => d.orcaSupport())
+  // ---- v0.7.2 dispatch settings, CLI channel status, task actions -------------------------------------------------
+  handle('bot.settings', async () => {
+    try { const s = await dispatchSettings(); return { ok: true, ...s } }
+    catch (e) { return { ok: false, error: errorOf(e) } }
+  })
+  /** `rev`: the revision the panel showed; a different stored one means another change came first (面板設定過期). */
+  handle('bot.settings.set', async (input: any) => {
+    let current: DispatchSettings
+    try { current = await dispatchSettings() } catch (e) { return { ok: false, error: errorOf(e) } }
+    if (Number(input?.rev) !== current.rev) return { ok: false, error: { code: 'settings_stale', message: '派送設定已在其他地方變更，請重新讀取後再儲存。' }, settings: current }
+    const mode = input?.mode === 'home' ? 'home' : input?.mode === 'direct' ? 'direct' : ''
+    if (!mode) return { ok: false, error: { code: 'invalid_params', message: '派送方式不正確。' } }
+    const model = mode === 'direct' && typeof input?.model === 'string' ? input.model.trim() : '', effort = model && typeof input?.effort === 'string' ? input.effort.trim() : ''
+    if (model && !/^[A-Za-z0-9._:\/-]{1,100}$/.test(model) || effort && !/^[a-z]{1,20}$/i.test(effort)) return { ok: false, error: { code: 'invalid_params', message: 'Model 或 Effort 格式不正確。' } }
+    if (model) {
+      // Checked against the models Orca lists for the global Bot's agent, in its Home workspace.
+      const t = await targetNow({})
+      if (!t.ok || !t.bot) return { ok: false, error: { code: t.ok ? 'bot_unset' : t.code, message: t.ok ? '請先選擇全域預設 Bot。' : t.message.replace(/未送出。$/, '未儲存。') } }
+      try {
+        const target = await resolveBotTarget(cli, t.bot.id), list = await cli.models(target.bot.agent!, target.homeWorktreeId), m = list.find(x => x.id === model)
+        if (!m) return { ok: false, error: { code: 'model_unavailable', message: 'Agent「' + target.bot.agent + '」目前沒有 Model「' + model + '」，未儲存。' } }
+        if (effort && !m.efforts.includes(effort)) return { ok: false, error: { code: 'effort_unavailable', message: 'Model「' + model + '」不支援 Effort「' + effort + '」，未儲存。' } }
+      } catch (e) { return { ok: false, error: { code: 'model_check_failed', message: '無法確認 Model 是否可用（' + errorOf(e).message + '），未儲存。' } } }
+    }
+    const next: DispatchSettings = { mode, model, effort, rev: current.rev + 1, origin: 'user', updatedAt: new Date(now()).toISOString() }
+    await settings.set(DISPATCH_SETTINGS, next)
+    return { ok: true, ...next, explicit: true }
+  })
+  /** Models of the global Bot's agent (for the settings list). Read only. */
+  handle('bot.models', async () => {
+    const t = await targetNow({})
+    if (!t.ok || !t.bot) return { ok: false, models: [], error: t.ok ? { code: 'bot_unset', message: '請先選擇全域預設 Bot。' } : { code: t.code, message: t.message.replace(/未送出。$/, '') } }
+    try { const target = await resolveBotTarget(cli, t.bot.id); return { ok: true, agent: target.bot.agent, botId: target.bot.id, homeChat: !!target.homeChatId, models: await cli.models(target.bot.agent!, target.homeWorktreeId) } }
+    catch (e) { return { ok: false, models: [], error: errorOf(e) } }
+  })
+  /** CLI availability and feature detection (`force` probes again), the task engine and the old relay's transition. */
+  handle('bot.cli', async (input: any) => {
+    let caps: any = null
+    try { caps = await cli.capabilities(input?.force === true) } catch (e) { caps = { ok: false, message: errorOf(e).message } }
+    return { caps, path: cli.path() ? 'found' : '', tasks: await engine.diagnostics(), legacy: await legacyStatus() }
+  })
+  /** Old relay requests still waiting for their answers (only those keep the relay in use). */
+  async function legacyStatus() {
+    const none = {} as Record<string, LedgerEntry>
+    const byId = new Map<string, LedgerEntry>()
+    for (const e of [...Object.values(await ledger().catch(() => none)), ...Object.values(await botLedger().catch(() => none))]) if (e?.requestId) byId.set(e.requestId, e)
+    const list = [...byId.values()]
+    const pending = list.filter(e => e.comm !== 2 && e.state === 'accepted' && (e.chatMode === 'review' || e.chatMode === 'home') && !FINAL_PHASES.includes(phaseOf(e)) && now() - Date.parse(e.at) < 24 * 3600000)
+    const r = d.relayStatus()
+    return { pending: pending.length, keys: pending.slice(0, 20).map(e => e.prKey), relayRunning: !!r.running, relayPending: Number(r.heartbeat?.pendingReviews) || 0, legacyRunning: !!r.legacy?.running }
+  }
+  const taskOf = async (input: any) => {
+    const id = String(input?.requestId ?? '').toLowerCase()
+    if (UUID.test(id)) return id
+    const e = (await ledger())[String(input?.key ?? '')]
+    return e?.comm === 2 ? e.requestId : ''
+  }
+  /** 「接續追蹤」: the same chat and request, nothing launched or sent again. */
+  handle('dispatch.resume', async (input: any) => { const id = await taskOf(input); return id ? engine.resumeTask(id) : { ok: false, message: '找不到可接續的審核任務。' } })
+  handle('dispatch.cancel', async (input: any) => { const id = await taskOf(input); return id ? engine.cancel(id) : { ok: false, message: '找不到可取消的審核任務。' } })
+  handle('dispatch.confirmSend', async (input: any) => { const id = await taskOf(input); if (!id) return { ok: false, message: '找不到需要確認的審核任務。' }; const d = input?.decision; return d === 'sent' || d === 'not_sent' ? engine.confirmSend(id, d) : { ok: false, message: '確認選項不正確。' } })
+  // v0.7.2: the CLI channel's feature check (the old relay's check is used only to start it for old requests).
+  handle('bot.orca', async () => { try { const c = await cli.capabilities(); return { version: c.version, ok: c.ok, tested: !c.belowRecommended, min: c.recommended, missing: c.missing, message: c.message } } catch (e) { return { version: '', ok: false, tested: false, min: '', missing: [], message: errorOf(e).message } } })
   handle('bot.select', async (input: any) => {
     const id = String(input?.botId ?? '')
     if (!UUID.test(id)) throw new Error('Bot ID 格式不正確')
+    // Settings are fixed before the first Bot choice is saved: a new install starts with direct dispatch.
+    try { await dispatchSettings() } catch {}
     await settings.set(BOT, id); return { ok: true }
   })
 
@@ -279,8 +425,10 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     if (paused()) return { state: 'error', error: { code: 'data_center', message: paused() } }
     const row = deps.findRow(key)
     if (!row) return { state: 'error', error: { code: 'stale', message: '清單已過期，請重新整理後再送。' } }
-    const support = await d.orcaSupport()
-    if (!support.ok) return { state: 'error', error: { code: 'orca_too_old', message: support.message } }
+    // v0.7.2: the Orca CLI channel only. A failed feature check never falls back to the old relay.
+    let caps
+    try { caps = await cli.capabilities() } catch (e) { return { state: 'error', error: { code: 'orca_unsupported', message: '無法偵測 Orca CLI 功能（' + errorOf(e).message + '），未送出。' } } }
+    if (!caps.ok) return { state: 'error', error: { code: 'orca_too_old', message: caps.message } }
     sendingKeys.add(key)
     try {
       // Always the PR as TFS has it now: status and source commit decide what the Bot reviews.
@@ -288,42 +436,40 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       try { pr = await deps.fetchFresh(row) } catch (e) { return { state: 'error', error: { code: 'refresh_failed', message: '無法重新取得 PR 最新狀態，未送出：' + errorOf(e).message } } }
       if (prIdOf(pr.web) !== String(pr.id)) return { state: 'error', error: { code: 'bad_url', message: '此 PR 的網址不在目前設定的 TFS Collection 底下，未送出。' } }
       if (pr.status !== 'active') return { state: 'error', error: { code: 'not_active', message: 'PR 目前為「' + ({ completed: '已完成', abandoned: '已放棄' } as any)[pr.status] + '」，只能送進行中的 PR。' }, status: pr.status }
-      // v0.7.1: the worker decides the Bot itself. The panel's Bot ID is only checked against it: the saved global
-      // default (read now), the PR's routing resolved with that global Bot, and the Bot as Orca lists it must all name
-      // the same Bot. Anything else is refused with its reason; nothing is sent to another Bot.
       const refuse = (code: string, message: string) => ({ state: 'error', error: { code, message } })
-      let saved: unknown
-      try { saved = await settings.get(BOT) } catch (e) { return refuse('bot_global_unknown', '無法讀取全域預設 Bot 設定（' + errorOf(e).message + '），未送出。') }
-      let listed: Bot[]
-      try { listed = await d.bots() } catch (e) { return { state: 'error', error: errorOf(e) } }
-      const g = globalBotOf(saved, listed)
-      if (!g.bot) return refuse(g.code, g.issue + '未送出。')
-      const globalId = g.bot.id.toLowerCase(), asked = String(input?.botId ?? '').toLowerCase()
+      // The worker decides the Bot and settings itself. What the panel showed is only checked against them: a different
+      // Bot or settings revision means the panel is out of date; nothing is sent to another Bot.
+      const target = await targetNow({ projectId: pr.projectId, repoId: pr.repoId })
+      const asked = String(input?.botId ?? '').toLowerCase(), globalBot = target.bot
+      // The panel's Bot is compared with the global default first (v0.7.1 order), then the PR's routing decides.
+      if (globalBot && UUID.test(asked) && asked !== globalBot.id.toLowerCase()) return refuse('bot_changed', '全域預設 Bot 已變更為「' + globalBot.name + '」，面板上的 Bot 設定已過期；請重新整理後確認再送。未送出。')
+      if (!target.ok) return refuse(target.code, target.message)
+      const snap = target.snapshot
       if (!UUID.test(asked)) return refuse('bot_unset', '沒有指定要送給哪個 Bot；請重新整理 Bot 清單後再送。未送出。')
-      if (asked !== globalId) return refuse('bot_changed', '全域預設 Bot 已變更為「' + g.bot.name + '」，面板上的 Bot 設定已過期；請重新整理後確認再送。未送出。')
-      const r = options.route ? await options.route(pr, globalId).catch(() => null) : { botId: globalId, source: 'global' }
-      if (!r) return refuse('bot_route_unknown', '無法讀取 Bot 關聯設定，無法確認這個 PR 應由哪個 Bot 審核，未送出。')
-      if (String(r.botId).toLowerCase() !== globalId)
-        return refuse('bot_route_unsupported', '這個 PR 的' + (r.source === 'repo' ? '存放庫' : r.source === 'project' ? '專案' : '') + '指定由另一個 Bot 審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。未送出。')
+      if (input?.settingsRev !== undefined && input?.settingsRev !== null && Number(input.settingsRev) !== snap.rev) return refuse('settings_changed', '審核 Bot 的派送設定已變更，面板上的設定已過期；請重新整理後確認再送。未送出。')
       let bot: Bot
-      try { bot = await d.resolveBot(g.bot.id) } catch (e) { return { state: 'error', error: errorOf(e) } }
+      try { bot = (await resolveBotTarget(cli, snap.botId)).bot } catch (e) { return { state: 'error', error: errorOf(e) } }
+      if (!d.history) return refuse('data_center', '資料中心目前無法使用或正在搬移，無法保存審核結果。請到「設定 → 資料儲存」確認後再送審。未送出。')
       const all = await ledger()
       const history = await botLedger()
       let ownPrevious = history[botKey(pr.key, bot.id)] ?? (all[pr.key]?.botId === bot.id ? all[pr.key] : undefined)
       // No record in plugin storage (e.g. after a reinstall): restore this Bot's last send from the relay's files.
       if (!ownPrevious) { const sent = d.lastSent?.(pr.web, bot.id); if (sent) ownPrevious = await restore(sent, pr.key) }
       const previous = ownPrevious ? await refresh(ownPrevious) : undefined
-      if (previous && IN_FLIGHT.includes(previous.state)) return { state: 'busy', entry: previous }
+      if (previous && (IN_FLIGHT.includes(previous.state) || previous.comm === 2 && PRE_SEND.includes(previous.task as any))) return { state: 'busy', entry: previous }
       let chats: { id: string; title: string; home?: boolean }[] = [], chatWarning = ''
-      try { chats = await d.chats(bot) } catch { chatWarning = '無法讀取 Bot 的 chat 清單，不能確認是否已有人送過。' }
+      try { chats = await chatsOf(bot) } catch { chatWarning = '無法讀取 Bot 的 chat 清單，不能確認是否已有人送過。' }
       const reasons = confirmReasons(previous, chats, pr.id, pr.sourceCommit, pr.targetCommit)
+      if (previous?.comm === 2 && previous.task === 'needs_attention' && previous.sendState !== 'sent' && previous.sendState) reasons.push('上一次審核請求（' + previous.requestId + '）無法確認是否已送出；建立新的審核請求前，請先到 Bot chat 確認。')
       // Whether this Bot already finished this exact version comes from the local review history (actual reviewed
       // Source/Target SHA of a completed structured result), not from a send or from markers in TFS comments.
-      let reviewCheck: 'none' | 'unavailable' = 'unavailable'
+      let reviewCheck: 'none' | 'unavailable' = 'unavailable', reviewedBefore = false
       try {
         await historyReady
         if (d.history) {
-          const done = findSameVersionReview(d.history.query({ prUrl: pr.web, botId: bot.id }), { botId: bot.id, prUrl: pr.web, prId: pr.id, collectionId: UUID.test(pr.collection) ? pr.collection : undefined, projectId: pr.projectId, repositoryId: pr.repoId, sourceSha: pr.sourceCommit, targetSha: pr.targetCommit })
+          const records = d.history.query({ prUrl: pr.web, botId: bot.id })
+          reviewedBefore = records.some((r: any) => r.botState === 'completed')
+          const done = findSameVersionReview(records, { botId: bot.id, prUrl: pr.web, prId: pr.id, collectionId: UUID.test(pr.collection) ? pr.collection : undefined, projectId: pr.projectId, repositoryId: pr.repoId, sourceSha: pr.sourceCommit, targetSha: pr.targetCommit })
           reviewCheck = 'none'
           if (done) reasons.push('Bot「' + bot.name + '」（' + bot.id + '）已於 ' + new Date(done.completedAt || done.resultReceivedAt).toLocaleString('zh-TW', { hour12: false }) + ' 完成此 PR 相同版本（Source／Target SHA 皆相同）的審核，結論：' + (done.verdict === 'passed' ? '審核通過' : '需要修正') + '。是否重新審核？')
         }
@@ -331,23 +477,25 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       const repeatRequested = reasons.length > 0
       if (pr.draft) reasons.push('此 PR 目前是草稿；Bot 依審核規則會停止並回報，不會進行審核。')
       if (chatWarning) reasons.push(chatWarning)
-      if (reasons.length && input?.confirm !== true) return { state: 'confirm', reasons, entry: previous ?? null, sha: pr.sourceCommit }
-      const entry = await relayLock(async () => {
-        if (paused()) throw new CliError(paused(), 'data_center')
-        await d.ensureRelay(bot)
-        const at = new Date(now())
-        // The reviewed version is Source + Target SHA as TFS has them now; targetSha is left out when TFS did not give one.
-        const target = pr.targetCommit ? { targetSha: pr.targetCommit } : {}
-        const e: LedgerEntry = { collection: getBase(), collectionId: UUID.test(pr.collection) ? pr.collection : undefined, projectId: pr.projectId, repositoryId: pr.repoId, requestId: randomUUID(), prKey: pr.key, prId: pr.id, prUrl: pr.web, sha: pr.sourceCommit, ...target, botId: bot.id, botName: bot.name, state: 'queued', at: at.toISOString(), updatedAt: at.toISOString(), chatMode: 'review' }
-        await save(e)
-        try { d.enqueue({ requestId: e.requestId, at: e.at, prKey: e.prKey, collection: e.collection, collectionId: e.collectionId, projectId: e.projectId, repositoryId: e.repositoryId, botId: bot.id, botName: bot.name, allowRepeat: input?.confirm === true && repeatRequested, reviewCheck, prId: pr.id, prUrl: pr.web, sha: pr.sourceCommit, ...target, expiresAt: new Date(at.getTime() + 10 * 60000).toISOString() }) }
-        catch (error) { d.history?.ingest({ ...e, state: 'failed', code: 'enqueue_failed', updatedAt: new Date(now()).toISOString() }, 'dispatch-queue'); throw error }
-        return e
-      }).catch(e => { throw Object.assign(new Error(errorOf(e).message), { dispatchError: errorOf(e) }) })
-      for (let waited = 0; waited < resultWaitMs && IN_FLIGHT.includes(entry.state); waited += 500) { await sleep(500); await refresh(entry) }
-      if (entry.state === 'queued' && d.withdraw(entry.requestId)) { Object.assign(entry, { state: 'expired', reason: '中繼沒有在時限內取件，已撤回，未送出。', updatedAt: new Date(now()).toISOString() }); await save(entry) }
-      // The review chat does not exist yet: Home Chat opens it and reports its ID (or the relay finds it by title).
-      return { state: entry.state, entry, sha: pr.sourceCommit }
+      if (reasons.length && input?.confirm !== true) return { state: 'confirm', reasons, entry: previous ?? null, sha: pr.sourceCommit, mode: snap.mode }
+      if (paused()) return refuse('data_center', paused())
+      const newCommit = !!(previous?.sha && pr.sourceCommit && previous.sha !== pr.sourceCommit)
+      const reviewKind: ReviewKind = newCommit ? 'rereview' : input?.confirm === true && repeatRequested ? 'repeat' : reviewedBefore ? 'rereview' : 'initial'
+      const at = new Date(now()).toISOString()
+      // The reviewed version is Source + Target SHA as TFS has them now; targetSha is left out when TFS did not give one.
+      const task: CliTask = { comm: 2, requestId: randomUUID(), prKey: pr.key, prId: pr.id, prUrl: pr.web, sha: pr.sourceCommit, ...(pr.targetCommit ? { targetSha: pr.targetCommit } : {}),
+        collection: getBase(), ...(UUID.test(pr.collection) ? { collectionId: pr.collection } : {}), projectId: pr.projectId, repositoryId: pr.repoId,
+        botId: bot.id, botName: bot.name, mode: snap.mode, snapshot: { ...snap, botName: bot.name }, reviewKind, reviewCheck,
+        state: 'queued', task: 'queued', seq: 0, at, updatedAt: at, chatMode: 'review', attempts: { launch: 0, send: 0, errors: 0, reads: 0, sendChecks: 0 } }
+      let entry: any = await engine.enqueue(task)
+      // The panel waits for the dispatch itself (queued → chat → brief sent); tracking the review goes on in the worker.
+      for (let waited = 0; waited < resultWaitMs; waited += 500) {
+        const live = await engine.get(task.requestId)
+        if (live) entry = live
+        if (!entry || !PRE_SEND.includes(entry.task)) break
+        await sleep(500)
+      }
+      return { state: entry.state, entry: (await ledger())[pr.key]?.requestId === entry.requestId ? (await ledger())[pr.key] : entry, sha: pr.sourceCommit }
     } catch (e: any) {
       return { state: 'error', error: e?.dispatchError ?? errorOf(e) }
     } finally { sendingKeys.delete(key) }
@@ -381,19 +529,20 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     if (entry.chatMode === 'review') {
       // Open the chat that actually runs the review; it must still be one of the Bot's open chats.
       // The reported chat or any open chat titled with this request ID: the latest one is opened.
-      const listed = await d.chats({ id: entry.botId, name: entry.botName, paused: false }).catch(() => null)
+      const listed = await chatsOf({ id: entry.botId, name: entry.botName, paused: false }).catch(() => null)
       const pick = listed ? latest(listed.filter(c => c.id === entry.chatId || c.title.includes(entry.requestId))) : undefined
       if (pick) { if (pick.id !== entry.chatId) { entry.chatId = pick.id; entry.chatTitle = pick.title; entry.updatedAt = new Date(now()).toISOString(); await save(entry) } }
       else if (listed) found = { ...entry, chatId: undefined }
       if (!found.chatId) return { opened: false, message: entry.chatId ? '審核 chat 已關閉或找不到，請到 Bot 的 chat 清單查看。' : 'Home Chat 還沒建立審核 chat，請稍後再試，或到 Bot 的 Home Chat 查看。' }
     } else if (entry.chatMode === 'home' || !entry.chatId && entry.chatsBefore) found = await findChat(entry, 1)
     if (!found.chatId) return { opened: false, message: '還找不到這個 PR 的 Bot chat，請稍後再試，或直接到 Bot 的 chat 清單查看。' }
-    try { await d.openChat({ id: found.botId }, found.chatId); return { opened: true } } catch (e) { return { opened: false, message: errorOf(e).message } }
+    try { await openChatOf({ id: found.botId }, found.chatId); return { opened: true } } catch (e) { return { opened: false, message: errorOf(e).message } }
   })
   handle('relay.status', async () => d.relayStatus())
-  handle('relay.start', async (input: any) => relayLock(async () => { try { const support = await d.orcaSupport(); if (!support.ok) return { started: false, error: { code: 'orca_too_old', message: support.message } }; const bot = await d.resolveBot(String(input?.botId ?? '')); return { started: true, handle: await d.ensureRelay(bot), relay: d.relayStatus() } } catch (e) { return { started: false, error: errorOf(e), relay: d.relayStatus() } } }))
+  // The old relay is started only for requests it sent that still wait for answers (transition); never for new reviews.
+  handle('relay.start', async (input: any) => relayLock(async () => { if (!(await legacyStatus()).pending) return { started: false, error: { code: 'relay_not_needed', message: '沒有等待結果的舊版中繼請求；新版審核不使用中繼。' }, relay: d.relayStatus() }; try { const support = await d.orcaSupport(); if (!support.ok) return { started: false, error: { code: 'orca_too_old', message: support.message } }; const bot = await d.resolveBot(String(input?.botId ?? '')); return { started: true, handle: await d.ensureRelay(bot), relay: d.relayStatus() } } catch (e) { return { started: false, error: errorOf(e), relay: d.relayStatus() } } }))
   handle('relay.close', async () => relayLock(() => d.closeRelay()))
   handle('relay.reset', async () => relayLock(async () => { try { return d.resetRelay() } catch (e) { return { reset: false, error: errorOf(e) } } }))
   // v0.6.0 `sending`: sends being prepared right now (none may be while the data center switches).
-  return Object.assign(d, { sending: () => sendingKeys.size })
+  return Object.assign(d, { sending: () => sendingKeys.size, engine, cli, legacyStatus, dispatchSettings })
 }

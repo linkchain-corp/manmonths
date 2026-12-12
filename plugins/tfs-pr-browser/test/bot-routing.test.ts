@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { BotRoutingStore, resolveRoute as workerRoute, routingOf, ROUTING_KEY, ROUTING_LIMITS } from '../src/bot-routing'
 import { resolveRoute as panelRoute, routeInfo } from '../src/ui-helpers.js'
 import { registerBotDispatch } from '../src/bot-dispatch'
+import { createReviewHistory } from '../src/review-history'
+import { fakeOrca } from './fake-orca'
 import { DataCenter } from '../src/data-center'
 import { setBase } from '../src/core'
 
@@ -116,19 +118,22 @@ function dispatchRig() {
   const web = BASE + '/' + P1 + '/_git/' + R11 + '/pullrequest/42'
   const row: any = { key: 'c|' + P1 + '|' + R11 + '|42', collection: 'c', id: 42, projectId: P1, repoId: R11, status: 'active', draft: false, web, sourceCommit: 'a'.repeat(40) }
   const queued: any[] = [], st = { bots: [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }] as any[], settingsFail: false, routingFail: false }
-  const dispatcher: any = {
-    bots: async () => st.bots,
-    orcaSupport: async () => ({ ok: true, tested: true }),
-    resolveBot: async (id: string) => { const b = st.bots.find(x => x.id === id); if (!b) throw Object.assign(new Error('找不到所選 Bot'), { code: 'bot_missing' }); if (b.paused) throw Object.assign(new Error('已暫停'), { code: 'bot_paused' }); return b },
-    chats: async () => [], ensureRelay: async () => 'term_x',
-    enqueue: (r: any) => { queued.push(r) }, result: () => ({ state: 'accepted', messageId: 'm' }), replies: () => [], tracking: () => null, withdraw: () => false, relayStatus: () => ({ running: true }),
-  }
+  // v0.7.2: Bots, their Homes and chats come from the (fake) Orca CLI; st.bots is what `bot list` shows right now.
+  const fo = fakeOrca(), root = mkdtempSync(join(tmpdir(), 'tfspr-rig-'))
+  fo.homes.length = 0
+  fo.homes.push({ worktreeId: 'folder:home-global', bot: 'PR 審核', botHome: true, hostId: 'local', isArchived: false }, { worktreeId: 'folder:home-sec', bot: '資安審核', botHome: true, hostId: 'local', isArchived: false })
+  const cli: any = Object.assign(Object.create(null), fo.cli, { bots: async () => { fo.bots.length = 0; fo.bots.push(...st.bots.map(b => ({ agent: 'claude', ...b }))); return fo.cli.bots() } })
+  const dispatcher: any = { history: createReviewHistory(join(root, 'history')), result: () => null, replies: () => [], tracking: () => null, withdraw: () => false, relayStatus: () => ({ running: false }) }
   const routingStorage = { get: async (k: string) => { if (st.routingFail) throw new Error('EIO'); return settings.get(k) }, set: settings.set }
   const routing = new BotRoutingStore(routingStorage)
   const dcSettings = { get: async (k: string) => { if (st.settingsFail) throw new Error('EIO'); return settings.get(k) }, set: settings.set }
-  registerBotDispatch(orca, { findRow: k => k === row.key ? row : undefined, fetchFresh: async () => ({ ...row }) }, {
-    dispatcher, settings: dcSettings, sleep: async () => {}, resultWaitMs: 100,
+  void settings.set('dispatchSettings.v1', { mode: 'direct', model: '', effort: '', rev: 1 })
+  const api: any = registerBotDispatch(orca, { findRow: k => k === row.key ? row : undefined, fetchFresh: async () => ({ ...row }) }, {
+    dispatcher, cli, settings: dcSettings, sleep: async () => { await new Promise(r => setTimeout(r, 5)) }, resultWaitMs: 500000, autoStart: false, briefDir: join(root, 'briefs'),
+    taskTiming: { waitSeconds: 1, pollMs: 1, readFirstMs: 1, readMaxMs: 5, errorBaseMs: 1, errorMaxMs: 5, sendCheckMs: 1, verifyMs: 1, watchMs: 2 },
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(BASE, pr.projectId, pr.repoId, globalId) : null } })
+  const enqueue = api.engine.enqueue
+  api.engine.enqueue = async (t: any) => { queued.push(t); return enqueue(t) }
   const send = (botId: string) => handlers.get('dispatch.send')!({ key: row.key, botId, confirm: true })
   return { handlers, settings, routing, row, queued, st, send, select: (id: string) => handlers.get('bot.select')!({ botId: id }) }
 }
@@ -188,7 +193,7 @@ test('v0.7.1 dispatch: the worker reads the global Bot itself; stale panel, wron
   // Back to normal: the same send and a confirmed re-review both go to the global Bot.
   w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
   assert.equal((await w.send(SEC)).state, 'accepted'); assert.equal((await w.send(SEC)).state, 'accepted')
-  assert.deepEqual(w.queued.map(q => q.botId), [GLOBAL, SEC, SEC]); assert.equal(w.queued[2].allowRepeat, true)
+  assert.deepEqual(w.queued.map(q => q.botId), [GLOBAL, SEC, SEC]); assert.equal(w.queued[2].reviewKind, 'repeat')
 })
 
 test('v0.7.1 routing limits: a new collection or entry beyond a limit is refused with a reason; nothing is truncated or lost, also after a restart', async () => {

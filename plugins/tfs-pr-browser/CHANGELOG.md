@@ -1,5 +1,41 @@
 # 變更紀錄
 
+## 0.7.2（2026-12-12）
+
+送審通訊改為 Worker → Orca CLI → Bot Chat → 結果追蹤與驗證 → SQLite，新任務不再使用 Relay terminal。資料中心（Manifest v2）、SQLite／WAL／交易、自適應 Gzip、Queue／Ledger／Outbox、搬移／備份／還原均沿用。詳細設計見 `docs/v0.7.2-通訊架構.md`。
+
+新增與變更：
+- 唯一 CLI 模組 `orca-cli.ts`：`execFile`（不經 shell）、移除 `ORCA_TERMINAL_HANDLE` 等環境變數、BOM／exit code 2、輸出上限、逾時、併發限制與錯誤碼正規化；功能以 `--help` 實際偵測（13 項），`--retry-launch` 另以實際回傳確認外掛的 operationId 是否被保留。
+- 任務引擎 `review-tasks.ts`：每個送審是一筆持久任務（`cliTasks`），Worker 負責派送、追蹤、驗證與保存，面板只操作與顯示；關閉面板或切換專案不中斷。同時最多 2 個任務在派送階段（前置檢查、建立 Chat、送出都算，送達後才釋出名額）。
+- 兩種派送方式：**直接派送**（新安裝預設；外掛建立審核 Chat、確認屬於 Bot 後送出，可選 Model／Effort，「Orca 預設」＝不指定）與 **Home Chat 主控**（升級安裝沿用；Home Chat 建立審核 Chat 並回報 `[TFSPR-DELEGATED]`，外掛驗證後直接追蹤）。設定 `dispatchSettings.v1` 帶版本號，面板以 `settingsRev` 送出，過期時拒絕。
+- Bot 身分：每次派送前 Worker 重新解析全域／專案／存放庫的預設 Bot 與派送設定並保存快照；排隊期間目標或設定改變時改為「需要確認」，不送給其他 Bot。
+- 防重：建立 Chat 前寫入 operationId，重試只用同一個（`--retry-launch`）；送出後保存 Orca 請求 ID，只以 `--retry-request` 確認。只有 Orca 明確表示未接受（`effectsApplied: false`）才在上限內重送；回應遺失時先讀 Chat（最多 100 則）找任務標記，找到就不再送；讀不到、Chat 未執行或空清單都不視為「未送出」，而是「需要確認」由使用者判斷（「已送達，接續追蹤」／「確認未送出」），不盲目重送，也不退回 Relay。
+- 協定 `schemaVersion: 2`（`review-protocol.ts`）：brief 自帶回報格式，不需要 Skill、不修改 SOUL.md。結果只採用 Bot 回覆第一行的 `[TFSPR-STATUS]`，請求 ID、PR、SHA（送出時或 PR 目前版本）相符才保存；AI 回合結束不等於審核完成。
+- Ledger 與審核歷程新增通訊欄位（`comm: 2`、operationId、Chat／Orca 請求 ID、Home 關聯、Agent／Model／Effort、設定版本、sendState、lastWait、最後錯誤與重試次數）；舊紀錄照常可讀。
+- Worker 重啟後依原 Bot、Chat、Orca 請求 ID 接續追蹤，不重新建立 Chat、不重送；「接續追蹤」與「重新送審」分開。
+- 清單與詳情顯示八種狀態：排隊中、派送中、審核中、等待結果、恢復追蹤中、需要確認、審核完成、執行失敗；Chat ID、請求 ID、錯誤與重試次數收在詳情的「診斷資訊」。詳情可「接續追蹤」或「取消」（排隊中）。
+- 設定「審核 Bot → 通訊與派送」：派送方式、Agent、Model／Effort、Orca CLI 功能檢查與任務統計；「舊版中繼（過渡）」只在仍有舊請求等待結果時顯示。診斷資訊加入「審核派送（Orca CLI）」與「舊版中繼」。
+- 修正（v0.7.1 遺留）：窄面板（≤440px）設定頁籤不再換行；長 Bot 名稱在極窄面板（≤380px）不再把同步狀態擠出畫面（Bot 按鈕滑過顯示完整名稱與派送方式）。首次設定步驟三檢查後無需修改（v0.7.1 截圖停在步驟二是模擬資料的問題，已修正模擬）。
+- 修正（實機驗證發現）：Orca 1.4.305 對剛建立的 Chat 回傳空的 `places`，原本的歸屬驗證會拒絕所有新 Chat；改為以 Bot 的 Chat 清單為準，places 有值時仍須在 Home 工作區。
+- 修正：送出時 TFS 沒有 Target、之後也沒有時，回報缺少 Target SHA 不再被拒。
+
+驗收補修（同一版號 0.7.2）：
+- 送出防重：每次送出前先把嘗試紀錄（`sends[]`、`attempts.send`）寫入任務，Worker 在送出前後被中斷、重啟都不會歸零；送出結果分為已接受、Orca 拒絕、回應遺失、錯誤。送達檢查失敗時任務進入「需要確認（送達不明）」並持續低頻讀取 Chat，24 小時內出現任務標記即自動接續。
+- SHA 驗證：Source 與 Target 視為一組版本，只接受送出時的一組或 TFS 確認的目前一組，混用拒絕；區分缺少、無法驗證（TFS 讀取失敗）與不符。缺少 SHA 可存為「未驗證版本」，不會標示為目前版本已驗證；舊版 TFS 沒有 Target SHA 仍相容，既有歷程不改寫。
+- 協定：`[TFSPR-DELEGATED]` 必須帶 `schemaVersion`、請求 ID、子 Chat ID、子 Orca 請求 ID；外掛確認子 Chat 屬於 Bot、內含本任務的完整 brief，並以 Orca 驗證子請求與子 Chat 的關聯（資訊不足時標示「無法驗證」，不當作成功）。結果須符合 round 與協定版本（含 needs_confirmation 等非最終狀態）；引用文字、其他任務的結果、格式錯誤一律拒絕；讀取視需要擴大到 100 則。舊 Relay 相容保留。
+- 併發與限制：派送名額涵蓋前置檢查、launch 與 send；launch、send、交辦、wait、read 的重試與時間上限統一列於架構文件；錯誤分為暫時、永久、需人工確認與長期追蹤；CLI 持續失敗時改為「需要確認（CLI 無法使用）」並持續觀察，不會卡在「派送中」。
+- 修正：前置檢查期間取消，仍可能接著送出的競態（任務狀態以 compare-and-set 寫入，取消優先）。
+
+保留（舊版 Relay 只為過渡）：
+- 升級前由中繼送出、尚未完成的請求，仍由舊中繼接收並保存結果；不轉成新任務、不自動重送。`relay.start` 只在仍有這類請求時啟動。
+- `relay.ts`、`dispatch.ts` 的中繼啟動／關閉／重設、結果與回覆讀取、送出紀錄找回、7 天清理與歷程遷移。
+- 不自動刪除使用者的 terminal、Chat、Bot、SOUL.md 或 Skills。
+
+移除：
+- 新請求建立／確認 `TFSPR-Bot-Relay` terminal 與寫入中繼佇列的路徑；面板的中繼主卡片與中繼狀態摘要。
+
+測試：完整回歸 405 項全部通過，0 失敗、0 略過（補修前 388 項，v0.7.1 為 347 項）；新增 `cli-tasks.test.ts`、`cli-acceptance.test.ts`（17）、`orca-cli.test.ts`（9），改寫 `dispatch.test.ts`、`bot-routing.test.ts` 並擴充 `panel-dom.test.ts`。真實 Orca 1.4.305 的唯讀檢查與通訊測試（launch／send 回應遺失、Worker 重啟、`--retry-request`／`--retry-launch` 重播、錯誤 PR 結果）見 `evidence/v072/live/`；驗收補修另以實機測試送出前／後 Worker 中斷、Home Chat 交辦（New bot），以及已安裝 Worker 在面板關閉、切換專案下完成一次真實審核。Orca 完整重啟由使用者實測兩次：交辦途中重啟時任務如實失敗、不重複送出；審核中重啟後自動接續並完成。只能用假 Orca 測的故障等未驗證事項列於架構文件第 7 節。
+
 ## 0.7.1（2026-12-12）
 
 Bot 功能清理、Soul 參考範本、首次設定與設定介面美化。資料中心（Manifest v2）、SQLite／WAL／交易、自適應 Gzip、Ledger／Queue／Outbox、搬移／備份／還原／損毀復原、Request ID 唯一索引、中繼協定 v5、Home Chat 主控與送審流程皆未變更；審核歷程位置一律由 Manifest 解析。

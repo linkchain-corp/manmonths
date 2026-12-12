@@ -7,6 +7,8 @@ import { createReviewHistory } from './review-history'
 import { createSqliteHistory } from './review-store'
 import type { HistoryTarget } from './data-center'
 import { getBase } from './core'
+import { CliError, resolveCli, versionBelow } from './orca-cli'
+export { CliError, resolveCli, versionBelow }
 
 export const RELAY_TITLE = 'TFSPR-Bot-Relay'
 export const DEFAULT_BOT = 'PR 審核'
@@ -26,7 +28,11 @@ export type Watch = { state?: string; lastCheckAt?: string | null; alerts: numbe
  * chat per request; chatId is that chat). No chatMode = v0.4.2 per-PR chat.
  */
 /** `sha` is the Source SHA at send time; `targetSha` (0.4.5+) the Target SHA. Older records have no targetSha. */
-export type LedgerEntry = { collection?: string; collectionId?: string; projectId?: string; repositoryId?: string; requestId: string; prKey: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; state: DispatchState; at: string; updatedAt: string; messageId?: string; chatMode?: 'home' | 'review'; chatId?: string; chatTitle?: string; chatsBefore?: string[]; reason?: string; code?: string; replies?: Reply[]; watch?: Watch; refreshedFor?: string; refreshError?: string; refreshTriedAt?: string }
+/**
+ * v0.7.2 (`comm: 2`): a task of the Orca CLI channel, mirrored from the task engine (review-tasks.ts); `task` is its
+ * detailed state, `seq` its revision. Entries without `comm` are relay tasks (v0.4.x–v0.7.1), kept readable.
+ */
+export type LedgerEntry = { comm?: 2; seq?: number; task?: string; taskCode?: string; taskNote?: string; mode?: 'direct' | 'home'; sendState?: string; launchState?: string; orcaRequestId?: string; operationId?: string; homeChatId?: string; homeRequestId?: string; homeWorktreeId?: string; snapshot?: any; reviewKind?: string; savedAt?: string; lastWait?: any; lastError?: any; recovering?: boolean; deliveredAt?: string; collection?: string; collectionId?: string; projectId?: string; repositoryId?: string; requestId: string; prKey: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; state: DispatchState; at: string; updatedAt: string; messageId?: string; chatMode?: 'home' | 'review'; chatId?: string; chatTitle?: string; chatsBefore?: string[]; reason?: string; code?: string; replies?: Reply[]; watch?: Watch; refreshedFor?: string; refreshError?: string; refreshTriedAt?: string }
 export const IN_FLIGHT: DispatchState[] = ['queued', 'sending']
 /** Relay outcomes that will not change any more. */
 export const SETTLED = ['accepted', 'failed', 'rejected', 'expired', 'unknown']
@@ -139,11 +145,6 @@ export function orcaExecutables(env: NodeJS.ProcessEnv = process.env, execPath =
 /** Probes one runtime: runs a one-line check as Node and reads its Node version and whether node:sqlite opens. */
 export const PROBE = "let s=false;try{new (require('node:sqlite').DatabaseSync)(':memory:').close();s=true}catch{}process.stdout.write(JSON.stringify({node:process.versions.node,electron:process.versions.electron||null,sqlite:s}))"
 
-/** The plugin worker does not get ORCA_CLI_COMMAND; find this Orca's own CLI next to its executable first. */
-export function resolveCli(env: NodeJS.ProcessEnv = process.env, exists: (p: string) => boolean = existsSync, execPath = process.execPath): string | null {
-  const candidates = [env.ORCA_CLI_COMMAND, join(dirname(execPath), 'resources', 'bin', 'orca.exe'), env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : '']
-  return candidates.find(c => !!c && exists(c)) ?? null
-}
 
 /** Reasons the person must confirm before another send for the same PR; in-flight requests are refused elsewhere. */
 export function confirmReasons(entry: LedgerEntry | undefined, chats: Chat[], prId: number, sha: string, targetSha = ''): string[] {
@@ -172,16 +173,10 @@ type Exec = (file: string, args: string[], timeoutMs: number) => Promise<{ code:
 /** The Orca version v0.4.4's Bot review flow was verified on; older ones are checked feature by feature. */
 export const ORCA_TESTED = '1.4.293'
 export type OrcaSupport = { version: string; ok: boolean; tested: boolean; min: string; missing: string[]; message: string }
-export function versionBelow(a: string, b: string): boolean {
-  const x = a.split('.').map(n => parseInt(n, 10) || 0), y = b.split('.').map(n => parseInt(n, 10) || 0)
-  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) < (y[i] ?? 0)
-  return false
-}
 const exec: Exec = (file, args, timeoutMs) => new Promise(resolve => {
   execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error: any, stdout, stderr) => resolve({ code: error ? (error.killed ? 'timeout' : (error.code ?? 'error')) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') }))
 })
 
-export class CliError extends Error { constructor(message: string, readonly code: string) { super(message) } }
 
 /** Two paths name the same folder (case-insensitive on Windows). */
 const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase().replace(/[\\/]+$/, '') === b.toLowerCase().replace(/[\\/]+$/, '') : a.replace(/\/+$/, '') === b.replace(/\/+$/, '')

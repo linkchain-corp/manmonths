@@ -7,6 +7,7 @@ import { createReviewHistory } from '../src/review-history'
 import { relayScript } from '../src/relay'
 import { confirmReasons, createDispatcher, resolveCli, versionBelow, psQuote, subjectOf, cleanupRelay, phaseOf, type LedgerEntry } from '../src/dispatch'
 import { registerBotDispatch } from '../src/bot-dispatch'
+import { fakeOrca, finalLine } from './fake-orca'
 import { setBase, parseBase, prIdOf, isReviewText, normalize } from '../src/core'
 
 const BOT = 'fb43349b-d3ca-41ac-b7fb-3eb498845769'
@@ -356,102 +357,133 @@ test('CLI resolution prefers the environment, then Orca next to its executable',
 function dispatchHarness(over: any = {}) {
   const handlers = new Map<string, (input: any) => Promise<any>>(), store = new Map<string, unknown>()
   const orca: any = { panels: { handle: (name: string, fn: any) => handlers.set(name, fn) }, storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => { await new Promise(r => setTimeout(r, 1)); store.set(k, JSON.parse(JSON.stringify(v))) } } }
-  const row: any = { key: 'c|p|r|42', collection: 'c', id: 42, status: 'active', draft: false, web: URL42, sourceCommit: 'a'.repeat(40) }
+  const row: any = { key: 'c|p|r|42', collection: 'c', id: 42, status: 'active', draft: false, web: URL42, sourceCommit: 'a'.repeat(40), projectId: 'p', repoId: 'r' }
+  const rows = new Map<string, any>([[row.key, row]])
+  for (const n of over.rows ?? []) rows.set('c|p|r|' + n, { ...row, key: 'c|p|r|' + n, id: n, web: BASE_URL + '/p1/_git/r1/pullrequest/' + n })
   const fresh: any = { ...row }
-  const state = { chatList: [{ id: 'home1', title: 'Home', home: true }, { id: 'auto1', title: "your owner's agent: PR 42 Code Review" }] as any[], results: new Map<string, any>(), queued: [] as any[], relays: 0, fetches: 0, autoAccept: true, failFetch: false }
+  // v0.7.2: new sends go through the (fake) Orca CLI; `chatList` adds open chats of BOT the way `bot chats` lists them.
+  const fo = fakeOrca()
+  const historyRoot = over.history === undefined ? mkdtempSync(join(tmpdir(), 'tfspr-dh-')) : ''
+  const history = over.history === undefined ? createReviewHistory(join(historyRoot, 'history')) : over.history
+  const state = { chatList: [{ id: 'home1', title: 'Home', home: true }, { id: 'a0000000-0000-4000-8000-0000000000a1', title: "your owner's agent: PR 42 Code Review" }] as any[], queued: [] as any[], relays: 0, fetches: 0, failFetch: false, hold: null as null | Promise<void>, opened: [] as string[] }
+  const extra = over.chats ?? (async () => state.chatList)
+  const cli: any = Object.assign(Object.create(null), fo.cli, {
+    botChats: async (id: string) => { const r = await fo.cli.botChats(id); if (id !== BOT) return r; const more = (await extra()).map((c: any) => ({ id: c.id, title: c.title, home: c.home === true, closed: false, at: c.at ?? 0 })); return { bot: r.bot, chats: [...r.chats.filter(c => !c.home), ...more] } },
+    launch: async (o: any) => { if (state.hold) await state.hold; return fo.cli.launch(o) },
+    openChat: async (botId: string, chatId: string) => { if (over.openChat) return over.openChat({ id: botId }, chatId); state.opened.push(chatId); return {} },
+  })
   const dispatcher: any = {
-    bots: async () => [{ id: BOT, name: 'PR 審核', paused: false }],
-    orcaSupport: async () => ({ version: '1.4.293', ok: true, tested: true, min: '1.4.293', missing: [], message: '' }),
-    resolveBot: async (id: string) => { if (id !== BOT) throw new Error('missing'); return { id: BOT, name: 'PR 審核', paused: false } },
-    chats: async () => state.chatList,
+    history,
     ensureRelay: async () => { state.relays++; return 'term_x' },
-    enqueue: (r: any) => { state.queued.push(r); if (state.autoAccept) { state.results.set(r.requestId, { state: 'accepted', messageId: 'msg_a' + r.prId }); if (!state.chatList.some(c => c.home)) state.chatList = [...state.chatList, { id: 'home1', title: 'Home', home: true }] } },
-    result: (id: string) => state.results.get(id) ?? null,
-    replies: () => [],
-    tracking: () => null,
-    withdraw: () => false,
-    relayStatus: () => ({ running: true }),
-    ...over,
+    orcaSupport: async () => ({ version: '1.4.305', ok: true, tested: true, min: '1.4.293', missing: [], message: '' }),
+    resolveBot: async (id: string) => ({ id, name: 'PR 審核', paused: false }),
+    result: () => null, replies: () => [], tracking: () => null, withdraw: () => false, relayStatus: () => ({ running: false }),
+    ...over, chats: undefined, openChat: undefined, rows: undefined,
   }
+  if (over.history !== undefined) dispatcher.history = over.history
+  // Existing tests send directly; dispatch-mode defaults have their own tests.
+  store.set('dispatchSettings.v1', { mode: 'direct', model: '', effort: '', rev: 1 })
   let now = Date.parse('2026-12-04T10:00:00Z')
-  registerBotDispatch(orca, { findRow: key => key === row.key ? row : undefined, fetchFresh: async () => { state.fetches++; if (state.failFetch) throw new Error('TFS HTTP 503'); return { ...fresh } } }, { dispatcher, sleep: async () => { await new Promise(r => setTimeout(r, 1)) }, resultWaitMs: 5000, now: () => now })
+  const api: any = registerBotDispatch(orca, { findRow: key => rows.get(key), fetchFresh: async (r: any) => { state.fetches++; if (state.failFetch) throw new Error('TFS HTTP 503'); return r.key === row.key ? { ...fresh } : { ...r } } }, { dispatcher, cli, sleep: async () => { await new Promise(r => setTimeout(r, 5)) }, resultWaitMs: 500000, now: () => now, autoStart: false, briefDir: join(historyRoot || tmpdir(), 'briefs-' + Date.now() + Math.random()), taskTiming: { waitSeconds: 1, pollMs: 1, readFirstMs: 1, readMaxMs: 5, errorBaseMs: 1, errorMaxMs: 5, sendCheckMs: 1, verifyMs: 1, watchMs: 2 } })
+  const enqueue = api.engine.enqueue
+  api.engine.enqueue = async (t: any) => { state.queued.push(t); return enqueue(t) }
   // v0.7.1: the worker sends only to the saved global default Bot; `as` saves that choice first, as the panel does.
   const send = async (input: any, as?: string) => { if (as) await handlers.get('bot.select')!({ botId: as }); return handlers.get('dispatch.send')!(input) }
-  return { handlers, store, row, fresh, state, dispatcher, send, tick: (ms: number) => { now += ms } }
+  /** The task as the engine has it now. */
+  const task = (id: string) => api.engine.get(id)
+  const until = async (id: string, pred: (t: any) => boolean) => { for (let i = 0; i < 2000; i++) { const t = await task(id); if (t && pred(t)) return t; await new Promise(r => setTimeout(r, 2)) } throw new Error('task did not get there: ' + JSON.stringify(await task(id))) }
+  /** The review chat a task's brief went to. */
+  const chatOf = (id: string) => [...fo.chats.values()].find(c => !c.home && c.entries.some(e => e.role === 'user' && e.text.includes('[TFSPR-REQ:' + id + ']')))
+  return { handlers, store, row, rows, fresh, state, dispatcher, send, api, fo, task, until, chatOf, tick: (ms: number) => { now += ms }, done: () => { api.engine.stop(); if (historyRoot) rmSync(historyRoot, { recursive: true, force: true }) } }
 }
 
 test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats, in-flight is busy', async () => {
   const h = dispatchHarness()
-  assert.equal((await h.send({ key: 'other', botId: BOT })).error.code, 'stale')
-  const first = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(first.state, 'confirm') // the Bot already has a chat for PR 42
-  assert.equal(h.state.fetches, 1)
-  assert.equal(h.state.queued.length, 0)
-  const sent = await h.send({ key: h.row.key, botId: BOT, confirm: true })
-  assert.equal(sent.state, 'accepted')
-  assert.equal(sent.entry.chatId, undefined) // Home Chat opens the review chat later and reports its ID
-  assert.equal(sent.entry.chatMode, 'review')
-  assert.equal(sent.entry.sha, 'a'.repeat(40))
-  // Everything crossing the host boundary must be plain JSON (an undefined field made Orca answer "Invalid input").
-  const stored = JSON.stringify(h.store.get('dispatchLedger'))
-  assert.equal(JSON.stringify(JSON.parse(stored)), stored)
-  assert.equal(Object.values(sent.entry).includes(undefined), false)
-  assert.equal('reason' in sent.entry, false)
-  assert.equal(h.state.queued[0].prUrl, URL42)
-  assert.equal(h.state.queued[0].botId, BOT)
-  assert.equal(h.state.queued[0].botName, 'PR 審核')
-  assert.equal(h.state.queued[0].allowRepeat, true)
-  assert.equal(h.state.queued[0].sha, 'a'.repeat(40))
-  // New commit since the last send (SHA read just now): sent right away as a re-review, without asking again,
-  // even though the Bot still has an older chat for this PR.
-  h.fresh.sourceCommit = 'b'.repeat(40)
-  const again = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(again.state, 'accepted')
-  assert.equal(again.sha, 'b'.repeat(40))
-  assert.equal(h.state.queued[1].sha, 'b'.repeat(40))
-  assert.equal(h.state.queued[1].allowRepeat, false)
-  // The same version again still asks first.
-  const same = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(same.state, 'confirm')
-  assert.equal(same.reasons[0].includes('commit 未變更'), true)
-  // A request still in flight is refused without asking.
-  h.state.autoAccept = false
-  const pending = await h.send({ key: h.row.key, botId: BOT, confirm: true })
-  assert.equal(pending.state, 'queued')
-  assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true })).state, 'busy')
-  // ...until 20 minutes pass without any relay result.
-  h.tick(21 * 60000)
-  const stuck = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(stuck[h.row.key].state, 'unknown')
-  // TFS says the PR is no longer active: nothing is sent.
-  h.fresh.status = 'completed'
-  const closed = await h.send({ key: h.row.key, botId: BOT, confirm: true })
-  assert.equal(closed.error.code, 'not_active')
-  assert.equal(h.state.queued.length, 3)
+  try {
+    assert.equal((await h.send({ key: 'other', botId: BOT })).error.code, 'stale')
+    const first = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(first.state, 'confirm') // the Bot already has a chat for PR 42
+    assert.equal(h.state.fetches, 1)
+    assert.equal(h.state.queued.length, 0); assert.equal(h.fo.count('launch'), 0)
+    const sent = await h.send({ key: h.row.key, botId: BOT, confirm: true })
+    assert.equal(sent.state, 'accepted')
+    // v0.7.2 direct mode: the worker created the review chat itself and knows it right away.
+    const chat = h.chatOf(sent.entry.requestId)!
+    assert.equal(sent.entry.chatId, chat.id)
+    assert.equal(sent.entry.comm, 2); assert.equal(sent.entry.mode, 'direct')
+    assert.equal(sent.entry.chatMode, 'review')
+    assert.equal(sent.entry.sha, 'a'.repeat(40))
+    // Everything crossing the host boundary must be plain JSON (an undefined field made Orca answer "Invalid input").
+    const stored = JSON.stringify(h.store.get('dispatchLedger'))
+    assert.equal(JSON.stringify(JSON.parse(stored)), stored)
+    assert.equal(Object.values(sent.entry).includes(undefined), false)
+    assert.equal('reason' in sent.entry, false)
+    assert.equal(h.state.queued[0].prUrl, URL42)
+    assert.equal(h.state.queued[0].botId, BOT)
+    assert.equal(h.state.queued[0].botName, 'PR 審核')
+    assert.equal(h.state.queued[0].reviewKind, 'repeat')
+    assert.equal(h.state.queued[0].sha, 'a'.repeat(40))
+    assert.equal(chat.entries[0].text.includes(URL42), true)
+    // New commit since the last send (SHA read just now): sent right away as a re-review, without asking again,
+    // even though the Bot still has an older chat for this PR.
+    h.fresh.sourceCommit = 'b'.repeat(40)
+    h.tick(1000)
+    const again = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(again.state, 'accepted')
+    assert.equal(again.sha, 'b'.repeat(40))
+    assert.equal(h.state.queued[1].sha, 'b'.repeat(40))
+    assert.equal(h.state.queued[1].reviewKind, 'rereview')
+    // The same version again still asks first.
+    const same = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(same.state, 'confirm')
+    assert.equal(same.reasons[0].includes('commit 未變更'), true)
+    // A request still being dispatched (no chat yet) is refused without asking.
+    let release!: () => void
+    h.state.hold = new Promise<void>(r => { release = r })
+    h.tick(1000)
+    const pending = h.send({ key: h.row.key, botId: BOT, confirm: true })
+    const id = await (async () => { for (let i = 0; i < 500; i++) { if (h.state.queued[2]) return h.state.queued[2].requestId; await new Promise(r => setTimeout(r, 2)) } })()
+    await h.until(id, t => t.task === 'launching')
+    assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true })).error.code, 'busy') // same key still being sent
+    release(); h.state.hold = null
+    assert.equal((await pending).state, 'accepted')
+    // TFS says the PR is no longer active: nothing is sent.
+    h.fresh.status = 'completed'
+    const closed = await h.send({ key: h.row.key, botId: BOT, confirm: true })
+    assert.equal(closed.error.code, 'not_active')
+    assert.equal(h.state.queued.length, 3)
+    assert.equal(h.fo.count('launch'), 3); assert.equal(h.fo.count('send'), 3)
+  } finally { h.done() }
 })
 
 test('different Bots review independently and switching back retains each Bot confirmation history', async () => {
-  const other = '11111111-1111-4111-8111-111111111111'
-  const h = dispatchHarness({
-    bots: async () => [{ id: BOT, name: '原 Bot', paused: false }, { id: other, name: '同事 Bot', paused: false }],
-    resolveBot: async (id: string) => ({ id, name: id === BOT ? '原 Bot' : '同事 Bot', paused: false }),
-    chats: async () => [],
-  })
-  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'accepted')
-  assert.equal(h.state.queued[0].allowRepeat, false)
-  assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
-  assert.equal(h.state.queued[1].allowRepeat, false)
-  const original = await h.send({ key: h.row.key, botId: BOT }, BOT)
-  assert.equal(original.state, 'confirm')
-  assert.equal(original.reasons[0].includes('原 Bot'), true)
-  assert.equal(original.reasons[0].includes(BOT), true)
-  assert.equal(h.state.queued.length, 2)
-  const colleague = await h.send({ key: h.row.key, botId: other }, other)
-  assert.equal(colleague.state, 'confirm')
-  assert.equal(colleague.reasons[0].includes('同事 Bot'), true)
-  assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true }, BOT)).state, 'accepted')
-  assert.equal(h.state.queued[2].allowRepeat, true)
-  assert.equal(h.state.queued[2].botId, BOT)
+  const other = '2d5a1c33-8389-4795-8428-20ca32bbaab7'
+  const h = dispatchHarness({ chats: async () => [] })
+  try {
+    h.fo.bots[0].name = '原 Bot'; h.fo.homes[0].bot = '原 Bot'
+    h.fo.bots[1].name = '同事 Bot'; h.fo.homes[1].bot = '同事 Bot'
+    assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'accepted')
+    assert.equal(h.state.queued[0].reviewKind, 'initial')
+    h.tick(1000)
+    assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
+    assert.equal(h.state.queued[1].reviewKind, 'initial')
+    assert.equal(h.state.queued[1].snapshot.agent, 'codex') // the Bot's own agent
+    const original = await h.send({ key: h.row.key, botId: BOT }, BOT)
+    assert.equal(original.state, 'confirm')
+    assert.equal(original.reasons[0].includes('原 Bot'), true)
+    assert.equal(original.reasons[0].includes(BOT), true)
+    assert.equal(h.state.queued.length, 2)
+    const colleague = await h.send({ key: h.row.key, botId: other }, other)
+    assert.equal(colleague.state, 'confirm')
+    assert.equal(colleague.reasons[0].includes('同事 Bot'), true)
+    h.tick(1000)
+    assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true }, BOT)).state, 'accepted')
+    assert.equal(h.state.queued[2].reviewKind, 'repeat')
+    assert.equal(h.state.queued[2].botId, BOT)
+    // Each chat sits in its own Bot's Home workspace.
+    assert.equal(h.chatOf(h.state.queued[1].requestId)!.worktreeId, h.fo.homes[1].worktreeId)
+    assert.equal(h.chatOf(h.state.queued[2].requestId)!.worktreeId, h.fo.homes[0].worktreeId)
+  } finally { h.done() }
 })
 
 test('v0.4.3 Home Chat records still open the active Home and refresh a reply window of unchanged length', async () => {
@@ -464,134 +496,161 @@ test('v0.4.3 Home Chat records still open the active Home and refresh a reply wi
   replies = [{ id: 'final', requestId, phase: 'completed', body: '完成' }]
   const result = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
   assert.equal(result[h.row.key].replies[0].body, '完成')
-  h.state.chatList = [{ id: 'home2', title: 'Home', home: true }]
+  const home2 = 'e0000000-0000-4000-8000-0000000000e2'
+  h.state.chatList = [{ id: home2, title: 'Home', home: true }]
   assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
-  assert.equal(opened, 'home2')
+  assert.equal(opened, home2)
 })
 
-test('review chat ID comes from the status line or the relay lookup, and opens only while the chat is still open', async () => {
+test('legacy relay request: review chat ID comes from the status line or the relay lookup, and opens only while the chat is still open', async () => {
   const chatA = 'aaaaaaaa-0000-4000-8000-000000000001', chatB = 'bbbbbbbb-0000-4000-8000-000000000002'
   let replies: any[] = [], track: any = null, opened = ''
   const h = dispatchHarness({ replies: () => replies, tracking: () => track, openChat: async (_bot: any, id: string) => { opened = id } })
-  h.state.chatList = []
-  const sent = await h.send({ key: h.row.key, botId: BOT })
-  const id = sent.entry.requestId
-  // Before Home Chat reports anything there is no review chat to open, and no Home fallback pretends otherwise.
-  const none = await h.handlers.get('dispatch.openChat')!({ key: h.row.key })
-  assert.equal(none.opened, false); assert.equal(none.message.includes('還沒建立審核 chat'), true)
-  // The relay found it by the request ID in its title (Home Chat lost its context).
-  track = { chatId: chatA.toUpperCase(), state: 'working', alerts: [] }
-  let status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(status[h.row.key].chatId, chatA)
-  // Home Chat's status line wins; the ledger keeps it across worker restarts (storage).
-  replies = [{ id: 'r', requestId: id, phase: 'reviewing', chatId: chatB }, { id: 'old', requestId: 'another-request', phase: 'reviewing', chatId: chatA }]
-  track = { chatId: chatA, state: 'ended', alerts: [{ at: '2026-12-04T10:30:00Z', kind: 'ended' }], timedOutAt: null }
-  status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(status[h.row.key].chatId, chatB)
-  assert.equal(status[h.row.key].watch.alerts, 1)
-  assert.equal((h.store.get('dispatchLedger') as any)[h.row.key].chatId, chatB)
-  h.state.chatList = [{ id: chatB, title: "your owner's agent: PR 42 Code Review · " + id }]
-  assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
-  assert.equal(opened, chatB)
-  // Several open chats for this request (Home Chat opened another one): the latest is opened and remembered.
-  const chatC = 'cccccccc-0000-4000-8000-000000000003'
-  h.state.chatList = [{ id: chatC, title: "your owner's agent: PR 42 Code Review · " + id, at: 2000 }, { id: chatB, title: "your owner's agent: PR 42 Code Review · " + id, at: 1000 }, { id: chatA, title: 'PR 42 Code Review · another-request', at: 3000 }]
-  assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
-  assert.equal(opened, chatC)
-  assert.equal((h.store.get('dispatchLedger') as any)[h.row.key].chatId, chatC)
-  // Closed chat: not opened blindly.
-  h.state.chatList = []; opened = ''
-  const closed = await h.handlers.get('dispatch.openChat')!({ key: h.row.key })
-  assert.equal(closed.opened, false); assert.equal(opened, '')
+  try {
+    h.state.chatList = []
+    // A request the v0.7.1 relay sent (no comm version): still tracked and opened the old way.
+    const id = '77777777-7777-4777-8777-777777777777', at = '2026-12-04T09:50:00.000Z'
+    h.store.set('dispatchLedger', { [h.row.key]: { requestId: id, prKey: h.row.key, prId: 42, prUrl: URL42, sha: h.row.sourceCommit, botId: BOT, botName: 'PR 審核', state: 'accepted', at, updatedAt: at, messageId: 'msg_a42', chatMode: 'review' } })
+    // Before Home Chat reports anything there is no review chat to open, and no Home fallback pretends otherwise.
+    const none = await h.handlers.get('dispatch.openChat')!({ key: h.row.key })
+    assert.equal(none.opened, false); assert.equal(none.message.includes('還沒建立審核 chat'), true)
+    // The relay found it by the request ID in its title (Home Chat lost its context).
+    track = { chatId: chatA.toUpperCase(), state: 'working', alerts: [] }
+    let status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(status[h.row.key].chatId, chatA)
+    // Home Chat's status line wins; the ledger keeps it across worker restarts (storage).
+    replies = [{ id: 'r', requestId: id, phase: 'reviewing', chatId: chatB }, { id: 'old', requestId: 'another-request', phase: 'reviewing', chatId: chatA }]
+    track = { chatId: chatA, state: 'ended', alerts: [{ at: '2026-12-04T10:30:00Z', kind: 'ended' }], timedOutAt: null }
+    status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(status[h.row.key].chatId, chatB)
+    assert.equal(status[h.row.key].watch.alerts, 1)
+    assert.equal((h.store.get('dispatchLedger') as any)[h.row.key].chatId, chatB)
+    h.state.chatList = [{ id: chatB, title: "your owner's agent: PR 42 Code Review · " + id }]
+    assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
+    assert.equal(opened, chatB)
+    // Several open chats for this request (Home Chat opened another one): the latest is opened and remembered.
+    const chatC = 'cccccccc-0000-4000-8000-000000000003'
+    h.state.chatList = [{ id: chatC, title: "your owner's agent: PR 42 Code Review · " + id, at: 2000 }, { id: chatB, title: "your owner's agent: PR 42 Code Review · " + id, at: 1000 }, { id: chatA, title: 'PR 42 Code Review · another-request', at: 3000 }]
+    assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
+    assert.equal(opened, chatC)
+    assert.equal((h.store.get('dispatchLedger') as any)[h.row.key].chatId, chatC)
+    // Closed chat: not opened blindly.
+    h.state.chatList = []; opened = ''
+    const closed = await h.handlers.get('dispatch.openChat')!({ key: h.row.key })
+    assert.equal(closed.opened, false); assert.equal(opened, '')
+    // v0.7.2 tasks open the chat the worker created (or verified from Home Chat's report).
+    h.fresh.sourceCommit = 'c'.repeat(40)
+    const sent = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(sent.state, 'accepted')
+    assert.equal((await h.handlers.get('dispatch.openChat')!({ key: h.row.key })).opened, true)
+    assert.equal(opened, h.chatOf(sent.entry.requestId)!.id)
+  } finally { h.done() }
 })
 
 test('after a completed review the one PR is re-read once; a failed re-read is retried later and never changes the review state', async () => {
-  let replies: any[] = []
-  const h = dispatchHarness({ replies: () => replies })
-  h.state.chatList = []
-  const sent = await h.send({ key: h.row.key, botId: BOT })
-  const id = sent.entry.requestId, sendFetches = h.state.fetches
-  replies = [{ id: 'r', requestId: id, phase: 'reviewing' }]
-  await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(h.state.fetches, sendFetches) // nothing to refresh while reviewing
-  // A system timeout is not a finished review: no TFS read.
-  replies = [...replies, { id: 'system-timeout-' + id, requestId: id, phase: 'failed', system: 'timeout' }]
-  await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(h.state.fetches, sendFetches)
-  // The late real result: TFS read fails first.
-  replies = [...replies, { id: 'done', requestId: id, phase: 'completed', body: '完成' }]
-  h.state.failFetch = true
-  let s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
-  assert.equal(h.state.fetches, sendFetches + 1)
-  assert.equal(s.refreshedFor, undefined); assert.equal(!!s.refreshError, true)
-  assert.equal(phaseOf(s), 'completed')
-  await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(h.state.fetches, sendFetches + 1) // backoff
-  h.state.failFetch = false; h.tick(61000)
-  s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
-  assert.equal(h.state.fetches, sendFetches + 2)
-  assert.equal(s.refreshedFor, id); assert.equal(s.refreshError, undefined)
-  h.tick(600000)
-  await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(h.state.fetches, sendFetches + 2) // exactly one successful re-read per request
+  const h = dispatchHarness()
+  try {
+    h.state.chatList = []
+    let req: any
+    h.fo.onBrief = (_c, r) => { req = r }
+    h.fresh.targetCommit = 'b'.repeat(40) // the reported SHAs are the sent ones: no TFS read to check them
+    const sent = await h.send({ key: h.row.key, botId: BOT })
+    const id = sent.entry.requestId, sendFetches = h.state.fetches
+    await h.until(id, t => t.task === 'reviewing')
+    await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(h.state.fetches, sendFetches) // nothing to refresh while reviewing
+    // The AI turn ended without a final result: not a finished review, no TFS read.
+    h.fo.answer(req, '還在看，稍後回報。')
+    await h.until(id, t => t.task === 'awaiting_result')
+    await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(h.state.fetches, sendFetches)
+    // The late real result: TFS read fails first.
+    h.chatOf(id)!.entries.push({ kind: 'message', role: 'assistant', text: finalLine(id, 42) })
+    await h.api.engine.run(id)
+    await h.until(id, t => t.task === 'completed')
+    h.state.failFetch = true
+    let s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
+    assert.equal(h.state.fetches, sendFetches + 1)
+    assert.equal(s.refreshedFor, undefined); assert.equal(!!s.refreshError, true)
+    assert.equal(phaseOf(s), 'completed'); assert.equal(s.task, 'completed')
+    await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(h.state.fetches, sendFetches + 1) // backoff
+    h.state.failFetch = false; h.tick(61000)
+    s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
+    assert.equal(h.state.fetches, sendFetches + 2)
+    assert.equal(s.refreshedFor, id); assert.equal(s.refreshError, undefined)
+    h.tick(600000)
+    await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(h.state.fetches, sendFetches + 2) // exactly one successful re-read per request
+  } finally { h.done() }
 })
 
 test('same PR reviewed again: the newer request owns the PR state; a late result of the older one changes nothing', async () => {
-  const byMsg = new Map<string, any[]>()
-  const h = dispatchHarness({ replies: (m: string) => byMsg.get(m) ?? [] })
-  h.state.chatList = []
-  const first = await h.send({ key: h.row.key, botId: BOT })
-  h.fresh.sourceCommit = 'b'.repeat(40)
-  const second = await h.send({ key: h.row.key, botId: BOT, confirm: true })
-  assert.equal(second.state, 'accepted')
-  assert.notEqual(first.entry.requestId, second.entry.requestId)
-  byMsg.set('msg_a42', [{ id: 'late', requestId: first.entry.requestId, phase: 'completed' }, { id: 'r2', requestId: second.entry.requestId, phase: 'reviewing' }])
-  const s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
-  assert.equal(s.requestId, second.entry.requestId)
-  assert.equal(phaseOf(s), 'reviewing')
-  assert.equal(s.sha, 'b'.repeat(40))
+  const h = dispatchHarness()
+  try {
+    h.state.chatList = []
+    const first = await h.send({ key: h.row.key, botId: BOT })
+    h.fresh.sourceCommit = 'b'.repeat(40)
+    h.tick(1000)
+    const second = await h.send({ key: h.row.key, botId: BOT, confirm: true })
+    assert.equal(second.state, 'accepted')
+    assert.notEqual(first.entry.requestId, second.entry.requestId)
+    assert.notEqual(first.entry.chatId, second.entry.chatId)
+    // The older request finishes late, in its own chat.
+    h.fo.answer([...h.fo.reqs.values()].find(r => r.sessionId === first.entry.chatId)!, finalLine(first.entry.requestId, 42))
+    await h.until(first.entry.requestId, t => t.task === 'completed')
+    const s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
+    assert.equal(s.requestId, second.entry.requestId)
+    assert.notEqual(s.task, 'completed')
+    assert.equal(s.sha, 'b'.repeat(40))
+    // Its result is kept in the history under its own request.
+    assert.equal(h.dispatcher.history.query({ requestId: first.entry.requestId })[0].botState, 'completed')
+  } finally { h.done() }
 })
 
 test('legacy dispatch records only warn for their own Bot', async () => {
-  const other = '11111111-1111-4111-8111-111111111111'
-  const h = dispatchHarness({ chats: async () => [], bots: async () => [{ id: BOT, name: 'Bot', paused: false }, { id: other, name: 'Bot 2', paused: false }], resolveBot: async (id: string) => ({ id, name: 'Bot', paused: false }) })
-  const old = { prKey: h.row.key, botId: BOT, botName: '舊 Bot', state: 'accepted', at: '2026-12-04T09:00:00Z', updatedAt: '2026-12-04T09:00:00Z', sha: h.row.sourceCommit, requestId: 'old' }
-  h.store.set('dispatchLedger', { [h.row.key]: old })
-  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
-  assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
-  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
+  const other = '2d5a1c33-8389-4795-8428-20ca32bbaab7'
+  const h = dispatchHarness({ chats: async () => [] })
+  try {
+    const old = { prKey: h.row.key, botId: BOT, botName: '舊 Bot', state: 'accepted', at: '2026-12-04T09:00:00Z', updatedAt: '2026-12-04T09:00:00Z', sha: h.row.sourceCommit, requestId: 'old' }
+    h.store.set('dispatchLedger', { [h.row.key]: old })
+    assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
+    assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
+    assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
+  } finally { h.done() }
 })
 
 test('worker dispatch: drafts ask first; a failed re-read sends nothing', async () => {
   const h = dispatchHarness()
-  h.state.chatList = []; h.fresh.draft = true
-  const r = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(r.state, 'confirm'); assert.equal(r.reasons.some((x: string) => x.includes('草稿')), true)
-  const broken = dispatchHarness()
-  ;(broken as any).fresh.status = 'active'
-  const reg = new Map<string, any>(), orca: any = { panels: { handle: (n: string, f: any) => reg.set(n, f) }, storage: { get: async () => null, set: async () => {} } }
-  registerBotDispatch(orca, { findRow: () => broken.row, fetchFresh: async () => { throw new Error('TFS HTTP 500') } }, { dispatcher: broken.dispatcher, sleep: async () => {} })
-  const failed = await reg.get('dispatch.send')({ key: broken.row.key, botId: BOT, confirm: true })
-  assert.equal(failed.error.code, 'refresh_failed'); assert.equal(broken.state.queued.length, 0)
+  try {
+    h.state.chatList = []; h.fresh.draft = true
+    const r = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(r.state, 'confirm'); assert.equal(r.reasons.some((x: string) => x.includes('草稿')), true)
+    h.state.failFetch = true
+    const failed = await h.send({ key: h.row.key, botId: BOT, confirm: true })
+    assert.equal(failed.error.code, 'refresh_failed'); assert.equal(h.state.queued.length, 0); assert.equal(h.fo.count('launch'), 0)
+  } finally { h.done() }
 })
 
 test('worker dispatch: concurrent sends and status refreshes keep every ledger entry and chat link', async () => {
-  const h = dispatchHarness({ replies: (m: string) => { const pr = m.slice(5); const e = [...h.state.queued].find(q => String(q.prId) === pr); return e ? [{ id: 'r' + pr, requestId: e.requestId, phase: 'reviewing', chatId: 'cccccccc-0000-4000-8000-0000000000' + pr }] : [] } })
-  h.state.chatList = []
-  const rows = new Map<string, any>()
-  for (const id of [42, 43, 44]) rows.set('c|p|r|' + id, { ...h.row, key: 'c|p|r|' + id, id, web: BASE_URL + '/p1/_git/r1/pullrequest/' + id })
-  const reg = new Map<string, any>(), store = new Map<string, unknown>()
-  const orca: any = { panels: { handle: (n: string, f: any) => reg.set(n, f) }, storage: { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => { await new Promise(r => setTimeout(r, 2)); store.set(k, JSON.parse(JSON.stringify(v))) } } }
-  registerBotDispatch(orca, { findRow: k => rows.get(k), fetchFresh: async r => ({ ...r }) }, { dispatcher: h.dispatcher, sleep: async () => { await new Promise(r => setTimeout(r, 1)) }, resultWaitMs: 5000 })
-  const keys = [...rows.keys()]
-  const results = await Promise.all([...keys.map(key => reg.get('dispatch.send')({ key, botId: BOT })), reg.get('dispatch.status')({ keys }), reg.get('dispatch.status')({ keys })])
-  assert.deepEqual(results.slice(0, 3).map((r: any) => r.state), ['accepted', 'accepted', 'accepted'])
-  await Promise.all([reg.get('dispatch.status')({ keys }), reg.get('dispatch.status')({ keys })])
-  const ledger: any = store.get('dispatchLedger')
-  for (const key of keys) assert.equal(ledger[key].chatId, 'cccccccc-0000-4000-8000-0000000000' + key.split('|')[3], 'own chat for ' + key)
-  assert.deepEqual(Object.keys(ledger).sort(), keys.sort())
-  for (const key of keys) assert.equal(!!ledger[key].chatId, true, 'chat link kept for ' + key)
-  assert.equal(h.state.queued.length, 3)
+  const h = dispatchHarness({ rows: [43, 44] })
+  try {
+    h.state.chatList = []
+    const keys = ['c|p|r|42', 'c|p|r|43', 'c|p|r|44']
+    const status = (k: string[]) => h.handlers.get('dispatch.status')!({ keys: k })
+    const results = await Promise.all([...keys.map(key => h.handlers.get('dispatch.send')!({ key, botId: BOT })), status(keys), status(keys)])
+    assert.deepEqual(results.slice(0, 3).map((r: any) => r.state), ['accepted', 'accepted', 'accepted'])
+    await Promise.all([status(keys), status(keys)])
+    const ledger: any = h.store.get('dispatchLedger')
+    assert.deepEqual(Object.keys(ledger).sort(), keys.sort())
+    for (const key of keys) {
+      const e = ledger[key], chat = h.chatOf(e.requestId)!
+      assert.equal(e.chatId, chat.id, 'own chat for ' + key)
+      assert.equal(e.prId, Number(key.split('|')[3]))
+      assert.equal(chat.title.startsWith('PR ' + e.prId + ' 審核'), true)
+    }
+    assert.equal(h.state.queued.length, 3); assert.equal(h.fo.count('launch'), 3); assert.equal(h.fo.count('send'), 3)
+  } finally { h.done() }
 })
 
 test('relay cleanup removes only settled files older than 7 days', () => {
@@ -655,14 +714,18 @@ test('Orca support: features decide, only a definite "unsupported" blocks, and t
 })
 
 test('an Orca without the review features refuses to send or start the relay, with the version message', async () => {
-  const message = 'Orca 版本過低（目前 1.4.250），不支援審核 chat 狀態查詢（agent read），無法送 Bot 審核。請更新 Orca（建議 1.4.293 以上）；TFS 查詢不受影響。'
-  const h = dispatchHarness({ orcaSupport: async () => ({ version: '1.4.250', ok: false, tested: false, min: '1.4.293', missing: ['x'], message }) })
-  const r = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(r.state, 'error'); assert.equal(r.error.code, 'orca_too_old'); assert.equal(r.error.message, message)
-  assert.equal(h.state.queued.length, 0); assert.equal(h.state.relays, 0); assert.equal(h.state.fetches, 0)
-  const relay = await h.handlers.get('relay.start')!({ botId: BOT })
-  assert.equal(relay.started, false); assert.equal(relay.error.code, 'orca_too_old'); assert.equal(h.state.relays, 0)
-  assert.equal((await h.handlers.get('bot.orca')!({})).ok, false)
+  const message = 'Orca CLI 缺少新版審核派送需要的功能：建立 Chat 防重編號（--retry-launch）。請更新 Orca（建議 1.4.305 以上）；TFS 查詢不受影響。'
+  const h = dispatchHarness()
+  try {
+    h.fo.faults.capabilities = { ok: false, version: '1.4.274', missing: ['建立 Chat 防重編號（--retry-launch）'], message }
+    const r = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(r.state, 'error'); assert.equal(r.error.code, 'orca_too_old'); assert.equal(r.error.message, message)
+    assert.equal(h.state.queued.length, 0); assert.equal(h.state.relays, 0); assert.equal(h.state.fetches, 0)
+    // Never a fallback to the old relay: it starts only for its own pending requests, and there are none.
+    const relay = await h.handlers.get('relay.start')!({ botId: BOT })
+    assert.equal(relay.started, false); assert.equal(relay.error.code, 'relay_not_needed'); assert.equal(h.state.relays, 0)
+    assert.equal((await h.handlers.get('bot.orca')!({})).ok, false)
+  } finally { h.done() }
 })
 
 // v0.4.5 regression: a reminder Orca refused is not recorded as sent, does not start the 60-minute reminder timer,
@@ -730,17 +793,19 @@ test('reminder send failure: not recorded as sent, no 60-minute timer, retried n
 test('worker shows only reminders that were really sent; legacy records without a send state still count', async () => {
   let track: any = null
   const h = dispatchHarness({ tracking: () => track })
-  h.state.chatList = []
-  const sent = await h.send({ key: h.row.key, botId: BOT })
-  assert.equal(sent.state, 'accepted')
-  track = { chatId: '', state: 'ended', alerts: [{ key: 'ended:x', kind: 'ended', at: '2026-12-04T10:30:00Z', state: 'failed' }], timedOutAt: null }
-  let status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(status[h.row.key].watch.alerts, 0)
-  assert.equal('lastAlertAt' in status[h.row.key].watch, false)
-  track = { ...track, alerts: [{ at: '2026-12-04T10:20:00Z', kind: 'stalled' }, { key: 'ended:x', kind: 'ended', at: '2026-12-04T10:30:00Z', state: 'unknown' }, { key: 'error:y', kind: 'error', at: '2026-12-04T10:40:00Z', state: 'sent' }] }
-  status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
-  assert.equal(status[h.row.key].watch.alerts, 2)
-  assert.equal(status[h.row.key].watch.lastAlertAt, '2026-12-04T10:40:00Z')
+  try {
+    h.state.chatList = []
+    const at = '2026-12-04T09:50:00.000Z'
+    h.store.set('dispatchLedger', { [h.row.key]: { requestId: '77777777-7777-4777-8777-777777777777', prKey: h.row.key, prId: 42, prUrl: URL42, sha: h.row.sourceCommit, botId: BOT, botName: 'PR 審核', state: 'accepted', at, updatedAt: at, messageId: 'msg_a42', chatMode: 'review' } })
+    track = { chatId: '', state: 'ended', alerts: [{ key: 'ended:x', kind: 'ended', at: '2026-12-04T10:30:00Z', state: 'failed' }], timedOutAt: null }
+    let status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(status[h.row.key].watch.alerts, 0)
+    assert.equal('lastAlertAt' in status[h.row.key].watch, false)
+    track = { ...track, alerts: [{ at: '2026-12-04T10:20:00Z', kind: 'stalled' }, { key: 'ended:x', kind: 'ended', at: '2026-12-04T10:30:00Z', state: 'unknown' }, { key: 'error:y', kind: 'error', at: '2026-12-04T10:40:00Z', state: 'sent' }] }
+    status = await h.handlers.get('dispatch.status')!({ keys: [h.row.key] })
+    assert.equal(status[h.row.key].watch.alerts, 2)
+    assert.equal(status[h.row.key].watch.lastAlertAt, '2026-12-04T10:40:00Z')
+  } finally { h.done() }
 })
 
 // v0.4.5 regression: the local review version is Source + Target SHA; records written before 0.4.5 have only Source.
@@ -951,7 +1016,7 @@ test('worker: a completed review of this exact version by this Bot asks first; s
     const h = dispatchHarness({ history, chats: async () => [] })
     h.fresh.targetCommit = TGT
     const first = await h.send({ key: h.row.key, botId: BOT })
-    assert.equal(first.state, 'accepted'); assert.equal(h.state.queued[0].reviewCheck, 'none'); assert.equal(h.state.queued[0].allowRepeat, false)
+    assert.equal(first.state, 'accepted'); assert.equal(h.state.queued[0].reviewCheck, 'none'); assert.equal(h.state.queued[0].reviewKind, 'initial')
     // This Bot completed the same Source/Target: asks, naming the result; confirming allows the re-review.
     done(ID(3), BOT, v2review({ conclusion: 'passed', issues: [] }), 'completed', '2026-12-04T08:30:00.000Z')
     const k = dispatchHarness({ history, chats: async () => [] })
@@ -959,15 +1024,15 @@ test('worker: a completed review of this exact version by this Bot asks first; s
     const ask = await k.send({ key: k.row.key, botId: BOT })
     assert.equal(ask.state, 'confirm'); assert.equal(ask.reasons.some((r: string) => r.includes('相同版本') && r.includes('審核通過')), true)
     const yes = await k.send({ key: k.row.key, botId: BOT, confirm: true })
-    assert.equal(yes.state, 'accepted'); assert.equal(k.state.queued[0].allowRepeat, true)
+    assert.equal(yes.state, 'accepted'); assert.equal(k.state.queued[0].reviewKind, 'repeat')
     // Target moved: a new version, sent without asking.
     const m = dispatchHarness({ history, chats: async () => [] })
     m.fresh.targetCommit = 'c'.repeat(40)
     assert.equal((await m.send({ key: m.row.key, botId: BOT })).state, 'accepted')
-    // No history available: the Bot is told the check could not be made, the send goes on.
-    const n = dispatchHarness({ chats: async () => [] })
-    await n.send({ key: n.row.key, botId: BOT })
-    assert.equal(n.state.queued[0].reviewCheck, 'unavailable')
+    // v0.7.2: no history available means the result could not be saved: nothing is sent (the worker saves results now).
+    const n = dispatchHarness({ history: null, chats: async () => [] })
+    const none = await n.send({ key: n.row.key, botId: BOT })
+    assert.equal(none.error.code, 'data_center'); assert.equal(n.fo.count('launch'), 0)
     // The shared query handler answers from the history only.
     const s = await k.handlers.get('reviewHistory.summary')!({ prUrl: URL42, botId: BOT, sourceSha: SRC, targetSha: TGT })
     assert.equal(s.latest.requestId, ID(3)); assert.equal(s.latest.versionState, 'current'); assert.deepEqual(s.latest.counts, { critical: 0, high: 0, medium: 0, low: 0 })
@@ -1084,4 +1149,140 @@ test('stage 4 worker: the detail history lists every task newest first, numbered
     assert.equal((await open({ key: h.row.key, requestId: ID(2) })).opened, false, 'another PR never opens this PR chat')
     assert.deepEqual(opened, [CHAT(2)]); assert.equal(h.state.fetches, 0); assert.equal(h.state.queued.length, 0)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// ---- v0.7.2: dispatch settings, CLI status, legacy relay transition, task actions ----
+
+test('v0.7.2 dispatch settings: new installs send directly, upgrades keep Home Chat; decided once and never changed behind the person', async () => {
+  const fresh = dispatchHarness()
+  try {
+    fresh.store.delete('dispatchSettings.v1')
+    const s = await fresh.handlers.get('bot.settings')!({})
+    assert.equal(s.mode, 'direct'); assert.equal(s.origin, 'new'); assert.equal(s.rev, 1); assert.equal(s.model, '')
+    // Written once: a later first send does not turn it into an "upgrade".
+    await fresh.send({ key: fresh.row.key, botId: BOT }, BOT)
+    assert.equal((await fresh.handlers.get('bot.settings')!({})).mode, 'direct')
+  } finally { fresh.done() }
+  const old = dispatchHarness()
+  try {
+    old.store.delete('dispatchSettings.v1')
+    old.store.set('dispatchBot', BOT) // v0.7.1 saved a global Bot
+    const s = await old.handlers.get('bot.settings')!({})
+    assert.equal(s.mode, 'home'); assert.equal(s.origin, 'upgrade')
+  } finally { old.done() }
+  // An unreadable or malformed settings value is reported, never replaced by a default.
+  const bad = dispatchHarness()
+  try {
+    bad.store.set('dispatchSettings.v1', { mode: 'relay' })
+    const s = await bad.handlers.get('bot.settings')!({})
+    assert.equal(s.ok, false); assert.equal(s.error.code, 'settings_corrupt')
+    const r = await bad.send({ key: bad.row.key, botId: BOT })
+    assert.equal(r.error.code, 'target_unknown'); assert.equal(bad.fo.count('launch'), 0)
+  } finally { bad.done() }
+})
+
+test('v0.7.2 settings changes: revision checked, Model and Effort checked against Orca, Home Chat mode carries no Model; stale panels send nothing', async () => {
+  const h = dispatchHarness()
+  try {
+    const set = (v: any) => h.handlers.get('bot.settings.set')!(v)
+    assert.equal((await set({ rev: 9, mode: 'direct' })).error.code, 'settings_stale')
+    assert.equal((await set({ rev: 1, mode: 'direct', model: 'no-such-model' })).error.code, 'model_unavailable')
+    assert.equal((await set({ rev: 1, mode: 'direct', model: 'claude-sonnet-5-5', effort: 'high' })).error.code, 'effort_unavailable')
+    assert.equal((await set({ rev: 1, mode: 'relay' })).error.code, 'invalid_params')
+    const ok = await set({ rev: 1, mode: 'direct', model: 'claude-sonnet-5-5', effort: 'low' })
+    assert.equal(ok.ok, true); assert.equal(ok.rev, 2); assert.equal(ok.model, 'claude-sonnet-5-5')
+    const models = await h.handlers.get('bot.models')!({})
+    assert.equal(models.agent, 'claude'); assert.equal(models.models.some((m: any) => m.id === 'claude-opus-5-5' && m.isDefault), true)
+    // The panel still showed revision 1: refused before anything is created.
+    h.state.chatList = []
+    const stale = await h.send({ key: h.row.key, botId: BOT, settingsRev: 1 })
+    assert.equal(stale.error.code, 'settings_changed'); assert.equal(h.fo.count('launch'), 0)
+    const sent = await h.send({ key: h.row.key, botId: BOT, settingsRev: 2 })
+    assert.equal(sent.state, 'accepted')
+    const chat = h.chatOf(sent.entry.requestId)!
+    assert.equal(chat.model, 'claude-sonnet-5-5'); assert.equal(chat.effort, 'low')
+    assert.equal(sent.entry.snapshot.model, 'claude-sonnet-5-5'); assert.equal(sent.entry.snapshot.rev, 2)
+    // Home Chat mode: Model / Effort are not used (Home Chat launches the review chat itself).
+    const home = await set({ rev: 2, mode: 'home', model: 'claude-sonnet-5-5', effort: 'low' })
+    assert.equal(home.mode, 'home'); assert.equal(home.model, ''); assert.equal(home.effort, '')
+  } finally { h.done() }
+})
+
+test('v0.7.2 Home Chat mode through the worker: the Home Chat gets the delegation brief, the worker follows the child chat it reports', async () => {
+  const h = dispatchHarness()
+  try {
+    h.store.set('dispatchSettings.v1', { mode: 'home', model: '', effort: '', rev: 3 })
+    h.state.chatList = [{ id: h.fo.homeA.id, title: 'Home', home: true }]
+    let child: any
+    h.fo.onBrief = (chat, req) => { if (chat.home) setTimeout(async () => { child = await h.fo.delegate(req) }, 5) }
+    const sent = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(sent.state, 'accepted'); assert.equal(sent.entry.mode, 'home')
+    assert.equal(h.fo.count('launch'), 0)
+    const id = sent.entry.requestId
+    const t = await h.until(id, x => x.task === 'delegated' || x.task === 'reviewing')
+    assert.equal(t.chatId, child.child.id); assert.equal(t.homeChatId, h.fo.homeA.id)
+    h.fo.answer(child.childReq, finalLine(id, 42))
+    await h.until(id, x => x.task === 'completed')
+    const s = (await h.handlers.get('dispatch.status')!({ keys: [h.row.key] }))[h.row.key]
+    assert.equal(s.task, 'completed'); assert.equal(s.chatId, child.child.id); assert.equal(phaseOf(s), 'completed')
+    const rec = h.dispatcher.history.query({ requestId: id })[0]
+    assert.equal(rec.dispatchMode, 'home'); assert.equal(rec.homeChatId, h.fo.homeA.id)
+  } finally { h.done() }
+})
+
+test('v0.7.2 task actions and status: cancel only before sending, 接續追蹤 only after, CLI status and the legacy relay transition', async () => {
+  const h = dispatchHarness()
+  try {
+    h.state.chatList = []
+    // CLI status: features, task counts, no old requests (the relay card stays hidden).
+    const st = await h.handlers.get('bot.cli')!({})
+    assert.equal(st.caps.ok, true); assert.equal(st.legacy.pending, 0); assert.equal(typeof st.tasks.tasks, 'number')
+    // A send that needs a person before anything happened can be cancelled; nothing is created afterwards.
+    h.fo.bots[0].paused = true
+    const paused = await h.send({ key: h.row.key, botId: BOT }, BOT)
+    assert.equal(paused.error.code, 'bot_paused')
+    h.fo.bots[0].paused = false
+    let release!: () => void
+    h.state.hold = new Promise<void>(r => { release = r })
+    const pending = h.send({ key: h.row.key, botId: BOT })
+    await new Promise(r => setTimeout(r, 30))
+    const id = h.state.queued[0].requestId
+    // While the launch runs the task is not cancelled from under it (a chat may already exist).
+    await h.until(id, t => t.task === 'launching')
+    assert.equal((await h.handlers.get('dispatch.cancel')!({ requestId: id })).ok, false)
+    release(); h.state.hold = null
+    await pending
+    const t = await h.until(id, x => x.task === 'reviewing')
+    assert.equal((await h.handlers.get('dispatch.cancel')!({ key: h.row.key })).ok, false) // already sent: only the chat can stop it
+    // 接續追蹤 of a task that is still tracked keeps the same chat and request.
+    h.tick(25 * 3600000)
+    await h.api.engine.run(id)
+    await h.until(id, x => x.task === 'needs_attention' && x.taskCode === 'tracking_expired')
+    const resumed = await h.handlers.get('dispatch.resume')!({ key: h.row.key })
+    assert.equal(resumed.ok, true)
+    h.fo.answer([...h.fo.reqs.values()].find(r => r.sessionId === t.chatId)!, finalLine(id, 42))
+    await h.until(id, x => x.task === 'completed')
+    assert.equal(h.fo.count('launch'), 1); assert.equal(h.fo.count('send'), 1)
+    assert.equal((await h.handlers.get('dispatch.resume')!({ requestId: 'not-an-id' })).ok, false)
+    // An old relay request still waiting: the relay may be started for it (only then), and only for its answers.
+    const at = new Date(Date.parse('2026-12-04T10:00:00Z') + 25 * 3600000 - 3600000).toISOString()
+    h.store.set('dispatchBotLedger', { [JSON.stringify(['c|p|r|43', BOT])]: { requestId: '77777777-7777-4777-8777-777777777777', prKey: 'c|p|r|43', prId: 43, prUrl: URL42.replace('/42', '/43'), sha: 'a'.repeat(40), botId: BOT, botName: 'PR 審核', state: 'accepted', at, updatedAt: at, messageId: 'msg_x', chatMode: 'review' } })
+    assert.equal((await h.handlers.get('bot.cli')!({})).legacy.pending, 1)
+    const started = await h.handlers.get('relay.start')!({ botId: BOT })
+    assert.equal(started.started, true); assert.equal(h.state.relays, 1)
+  } finally { h.done() }
+})
+
+test('v0.7.2 bot list: an unreadable global Bot setting is reported, never covered by a Bot name', async () => {
+  const h = dispatchHarness()
+  try {
+    const orcaApi: any = { panels: { handle: (n: string, f: any) => reg.set(n, f) }, storage: { get: async (k: string) => h.store.get(k) ?? null, set: async (k: string, v: unknown) => { h.store.set(k, v) } } }
+    const reg = new Map<string, any>()
+    const api: any = registerBotDispatch(orcaApi, { findRow: () => h.row, fetchFresh: async () => ({ ...h.row }) }, { dispatcher: h.dispatcher, cli: h.fo.cli, autoStart: false, settings: { get: async () => { throw new Error('EIO: bots.json') }, set: async () => {} } })
+    const list = await reg.get('bot.list')({})
+    assert.equal(list.ok, true); assert.equal(list.selected, ''); assert.equal(list.settingsError, true); assert.match(list.issue, /無法讀取全域預設 Bot 設定/)
+    const sent = await reg.get('dispatch.send')({ key: h.row.key, botId: BOT })
+    assert.equal(sent.error.code, 'bot_global_unknown'); assert.equal(h.fo.count('launch'), 0)
+    api.engine.stop()
+  } finally { h.done() }
 })

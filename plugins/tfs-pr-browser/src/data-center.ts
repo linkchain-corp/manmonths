@@ -48,6 +48,8 @@ export const SETTING_FILES = {
   dispatchBot: { file: 'bots.json', field: 'dispatchBot' },
   /** v0.7.1 project / repository default Bots (the global default stays `dispatchBot`). */
   'botRouting.v1': { file: 'bots.json', field: 'routing' },
+  /** v0.7.2 dispatch mode (Home Chat / direct), optional Model and Effort, and its revision. */
+  'dispatchSettings.v1': { file: 'bots.json', field: 'dispatch' },
 } as const
 export type SettingKey = keyof typeof SETTING_FILES
 /** Keys the panel itself reads and writes through the worker. */

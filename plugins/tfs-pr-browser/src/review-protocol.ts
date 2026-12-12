@@ -1,0 +1,173 @@
+import { parseStatusReply } from './relay'
+
+/**
+ * v0.7.2 review protocol for the Orca CLI channel (both dispatch modes).
+ *
+ * - The brief is sent with `agent send` as the first and only user message of a new review chat. Its first line is the
+ *   task mark `[TFSPR-REQ:<plugin request ID>]`, which lets the worker tell whether a send whose answer was lost
+ *   already arrived (PoC phase 2 §5), and lets it check that a chat Home Chat reports really holds this task.
+ * - The final result is the first line of an assistant message: `[TFSPR-STATUS] <JSON>`, schemaVersion 2 (unchanged
+ *   from v0.6.x, parsed by parseStatusReply), plus `prId` (required for CLI tasks) and `round`. The rest of the message
+ *   is the full text for the person.
+ * - Home Chat mode adds one report from Home Chat:
+ *   `[TFSPR-DELEGATED] {"schemaVersion":2,"requestId","childSessionId","childRequestId"}` (or `"error"`), after which the
+ *   worker verifies the child chat itself (Bot, Home workspace, the exact brief, the request ↔ chat link) and tracks it.
+ * - v0.7.2 acceptance: every status of a CLI task, final or not, must carry schemaVersion 2, this request ID, this PR and
+ *   this round; only assistant messages after this task's own brief count; quoted text and other tasks never do.
+ *
+ * Only facts the worker knows itself (Bot ID, dispatch mode, Agent, Model, review round) are recorded from the task;
+ * what the Bot says about them is checked, never trusted.
+ */
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const taskMark = (requestId: string) => '[TFSPR-REQ:' + requestId + ']'
+export const DELEGATED = '[TFSPR-DELEGATED]'
+/** initial = first review of this PR by this Bot here; rereview = a new version (送複審); repeat = same version again, confirmed. */
+export type ReviewKind = 'initial' | 'rereview' | 'repeat'
+export const roundOf = (kind: ReviewKind) => kind === 'initial' ? 'review' : 'rereview'
+export const ROUND_TEXT: Record<string, string> = { review: '審核', rereview: '複審' }
+export const chatTitle = (prId: number, kind: ReviewKind, requestId: string) => 'PR ' + prId + ' ' + ROUND_TEXT[roundOf(kind)] + ' · ' + requestId
+/** A brief has to fit one Windows command line argument (32 767 characters) with room to spare. */
+export const BRIEF_MAX = 12000
+
+export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable' }
+const hex40 = (v: unknown) => /^[0-9a-f]{40}$/i.test(String(v)) ? String(v).toLowerCase() : ''
+const statusLine = (t: BriefTask, phase: string, extra?: any) => '[TFSPR-STATUS] ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, prId: t.prId, round: roundOf(t.reviewKind), phase, ...(extra || {}) })
+
+/** The review brief (same text in both modes). Task data, the reply protocol and safety limits only: review rules stay in SOUL.md. */
+export function reviewBrief(t: BriefTask): string {
+  const round = roundOf(t.reviewKind)
+  const kind = t.reviewKind === 'repeat' ? '重新審核（同一版本；使用者已在外掛確認，允許本 Bot 對同一版本重新完整審核）'
+    : t.reviewKind === 'rereview' ? '複審（PR 有新版本；仍完整審核整個 PR 的最終變更，並確認先前問題是否已修正）'
+    : '審核' + (t.reviewCheck === 'none' ? '（外掛本機歷程沒有本 Bot 完成此版本的紀錄）' : t.reviewCheck === 'unavailable' ? '（外掛無法確認本機審核歷程）' : '')
+  const workDir = '%TEMP%\\TFSPR-' + t.requestId
+  const text = taskMark(t.requestId) + ' TFS PR ' + t.prId + ' ' + ROUND_TEXT[round] + '請求（由「TFS PR 清單」外掛經 Orca CLI 送出）\n'
+    + '請依你的 SOUL.md 完整審核這個 TFS PR，範圍是整個 PR 的最終變更，不限新增 Commit；本 chat 直接審核，不另交辦、不另開 chat。\n'
+    + 'PR：' + t.prUrl + '\n'
+    + '外掛請求 ID：' + t.requestId + '；PR 編號：' + t.prId + '；Bot：' + JSON.stringify(String(t.botName || '未提供')) + '（' + t.botId + '）\n'
+    + '送出時 Source：' + (hex40(t.sha) || '未提供') + '、Target：' + (hex40(t.targetSha) || '未提供') + '（審核以 TFS 當下版本為準）\n'
+    + '類型：' + kind + '\n'
+    + '工作目錄：clone、建置與暫存檔一律放在 ' + workDir + '（本次專用）；SOUL.md 指定其他位置時，改在該位置下建立 TFSPR-' + t.requestId + '。結束時刪除。\n'
+    + '限制：不得修改原始碼、Commit、Push、投票或合併 PR；同一請求只發布一次結論。TFS 留言依 SOUL.md 原有格式發布；外掛協定標記、JSON、請求 ID 只寫在本 chat 的最終回覆，嚴禁寫入 TFS 留言或 PushNotification。\n'
+    + '執行：不要用背景指令、排程或「稍後再回覆」等待；所有工作（含建置、測試）在本回合完成後，才輸出最終結果。\n'
+    + '回報：本 chat 最後一則回覆的第一行必須是單行 [TFSPR-STATUS] JSON，第二行起是給使用者看的繁體中文完整結果。只用下列其中一種：\n'
+    + '- 已審核並發布（未通過也算）：' + statusLine(t, 'completed', { review: { conclusion: 'passed|changes_required', sourceSha: '<實際審核的完整 Source SHA>', targetSha: '<實際審核的完整 Target SHA>', reviewedAt: '<ISO 8601>', issues: [{ severity: 'critical|high|medium|low', category: '<問題分類>', title: '<一句繁中問題摘要>' }], limitations: [] } }) + '\n'
+    + '- 無法完成（PR 無效、草稿、缺少工具或權限）：' + statusLine(t, 'failed', { failureReason: '<原因>', review: null }) + '\n'
+    + '- 需使用者確認後才能繼續：' + statusLine(t, 'needs_confirmation') + '\n'
+    + '規則：requestId 與 prId 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。issues 為本次全部有效問題，每項一次、與 TFS 留言一致；severity 依 SOUL.md 判定（critical＝嚴重、high＝高、medium＝中、low＝低），category 為簡短分類（例如 安全性、邏輯、效能）。確定零問題才填 []，無法完整列出填 null。limitations 列未驗證事項，無則 []。\n'
+  return text
+}
+
+/**
+ * Instructions for Home Chat (mode A). Home Chat decides Agent / Model / Effort by its SOUL.md, opens one review chat
+ * under this same Bot in its Home workspace, sends the brief file unchanged, reports both IDs once and stops. It never
+ * reviews, never waits for the result and never sends the final result on: the worker tracks the review chat directly.
+ */
+export function homeBrief(t: BriefTask, o: { briefFile: string; homeWorktreeId: string; agent: string }): string {
+  return '[TFSPR-HOME:' + t.requestId + '] PR ' + t.prId + ' ' + ROUND_TEXT[roundOf(t.reviewKind)] + '交辦（由「TFS PR 清單」外掛經 Orca CLI 送出）\n'
+    + 'PR：' + t.prUrl + '\n外掛請求 ID：' + t.requestId + '；Bot：' + JSON.stringify(String(t.botName || '未提供')) + '（' + t.botId + '）\n'
+    + '你只負責交辦，不自己審核、不改寫交辦檔、不等待或轉送審核結果（外掛會直接追蹤審核 chat）。依序執行：\n'
+    + '1. 依你的 SOUL.md 決定審核 chat 的 agent、model、effort；SOUL.md 沒有規定時用 --agent ' + o.agent + '，不加 --model／--effort（--effort 必須搭配 --model）。\n'
+    + '2. 在本 Bot 的 Home 工作區建立獨立審核 chat（不帶 --prompt）：orca agent launch --agent <agent> --worktree ' + o.homeWorktreeId + ' --surface chat [--model <model> [--effort <effort>]] --json，記下 result.outcome.sessionId。\n'
+    + '3. 把交辦檔「' + o.briefFile + '」的完整內容（UTF-8，一字不改）當成訊息送出：orca agent send orca_session_id:<sessionId> <檔案內容> --json，記下 result.receipt.requestId。\n'
+    + '4. 立刻只回覆一行（不要等審核完成）：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, childSessionId: '<sessionId>', childRequestId: '<requestId>' }) + '\n'
+    + '任一步失敗時只回覆一行：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, error: '<錯誤代碼與原因>' }) + '，不要重試建立第二個 chat，也不要改用其他方式審核。\n'
+    + '外掛協定 JSON 與請求 ID 只用於這一行回覆，不得寫入 TFS 或 PushNotification。'
+}
+
+export type Entry = { kind: string; role: string; text: string }
+const firstLineBody = (text: string) => text.replace(/^﻿/, '').trimStart()
+const isUser = (e: Entry) => e.kind === 'message' && e.role === 'user'
+const isAssistant = (e: Entry) => e.kind === 'message' && e.role === 'assistant'
+/** Index of the first user message carrying `mark`, or -1 (not in the entries read). */
+export const anchorOf = (entries: Entry[], mark: string) => entries.findIndex(e => isUser(e) && e.text.includes(mark))
+export const homeMark = (requestId: string) => '[TFSPR-HOME:' + requestId + ']'
+
+export type Delegation = { childSessionId: string; childRequestId: string }
+export type DelegationFind = { found: Delegation | null; error: string; invalid: string; foreign: number }
+/**
+ * This request's delegation report in Home Chat: the first line of an assistant message after this task's Home brief
+ * (when the brief is among the entries read), `[TFSPR-DELEGATED]` + one JSON object with schemaVersion 2, this request
+ * ID and either both child IDs (UUIDs) or an error. Reports of other requests are counted as foreign; quoted text, the
+ * user's brief (which shows the format) and malformed reports never count. Two different reports for this request are
+ * a conflict (`invalid`), never a choice.
+ */
+export function findDelegation(entries: Entry[], requestId: string): DelegationFind {
+  const id = requestId.toLowerCase(), anchor = anchorOf(entries, homeMark(requestId))
+  const seen = new Map<string, { report?: Delegation; error?: string }>()
+  let invalid = '', foreign = 0
+  for (let i = anchor + 1; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isAssistant(e)) continue
+    const text = firstLineBody(e.text)
+    if (!text.startsWith(DELEGATED)) continue
+    const line = text.slice(DELEGATED.length).split(/\r?\n/)[0].trim()
+    let v: any
+    try { v = JSON.parse(line) } catch { if (line.toLowerCase().includes(id)) invalid = invalid || 'delegation_invalid_json'; continue }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) { invalid = invalid || 'delegation_invalid_json'; continue }
+    if (String(v.requestId || '').toLowerCase() !== id) { if (UUID_RE.test(String(v.requestId || ''))) foreign++; else if (line.toLowerCase().includes(id)) invalid = invalid || 'delegation_request_invalid'; continue }
+    if (v.schemaVersion !== 2) { invalid = invalid || (v.schemaVersion === undefined ? 'delegation_schema_missing' : 'delegation_schema_unsupported'); continue }
+    if (typeof v.error === 'string' && v.error.trim()) { const error = v.error.trim().slice(0, 300); seen.set('e:' + error, { error }); continue }
+    const child = String(v.childSessionId || '').replace(/^orca_session_id:/i, '').toLowerCase(), req = String(v.childRequestId || '').toLowerCase()
+    if (!UUID_RE.test(child)) { invalid = invalid || 'delegation_child_chat_invalid'; continue }
+    if (!UUID_RE.test(req)) { invalid = invalid || 'delegation_child_request_invalid'; continue }
+    if (child === req) { invalid = invalid || 'delegation_ids_identical'; continue }
+    seen.set('r:' + child + '|' + req, { report: { childSessionId: child, childRequestId: req } })
+  }
+  const all = [...seen.values()]
+  if (all.length > 1) return { found: null, error: '', invalid: 'delegation_conflict', foreign }
+  if (all.length === 1) return all[0].error ? { found: null, error: all[0].error, invalid: '', foreign } : { found: all[0].report!, error: '', invalid: '', foreign }
+  return { found: null, error: '', invalid, foreign }
+}
+/** Whether a user message of this chat carries this task's brief (the task mark and the full request ID). */
+export const holdsBrief = (entries: Entry[], requestId: string) => entries.some(e => isUser(e) && e.text.includes(taskMark(requestId)))
+/** Line endings, a BOM and trailing spaces never count as a change of the brief; anything else does. */
+const normal = (s: string) => s.replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n').map(l => l.replace(/[ \t]+$/, '')).join('\n').trim()
+/** 'exact': a user message is this task's formal brief, unchanged; 'altered': it carries the mark but differs; 'missing'. */
+export function briefState(entries: Entry[], requestId: string, brief: string): 'exact' | 'altered' | 'missing' {
+  const want = normal(brief), own = entries.filter(e => isUser(e) && e.text.includes(taskMark(requestId)))
+  return !own.length ? 'missing' : own.some(e => normal(e.text) === want) ? 'exact' : 'altered'
+}
+
+export type FinalResult = { status: any; text: string; replyId: string }
+/**
+ * Why a status of this request breaks the CLI protocol (any phase, final or not), or ''. schemaVersion must be 2, the
+ * PR must be this task's, and the round must be this task's (審核 review / 複審 rereview).
+ */
+export function protocolError(s: any, task: { prId: number; round?: string }) {
+  if (s.schemaVersion !== 2) return s.reportError === 'unsupported_schema' ? 'unsupported_schema' : 'schema_missing'
+  if (!Number.isSafeInteger(s.prId)) return 'pr_missing'
+  if (s.prId !== task.prId) return 'pr_mismatch'
+  if (task.round) { if (!s.round) return 'round_missing'; if (s.round !== task.round) return 'round_mismatch' }
+  return ''
+}
+/**
+ * Looks for this task's result in a review chat's entries. Only assistant messages after this task's brief (when the
+ * brief is among the entries read) whose first line is a status line count: the user's brief (which shows the format),
+ * tool output and quoted text never do. Statuses of another request ID are counted as foreign and ignored. Every status
+ * of this request, needs_confirmation included, must follow the protocol (protocolError). The first valid final status
+ * wins; later ones (duplicates) are counted. `invalid`: why a status of this request was rejected (kept out of the
+ * history) when no valid final was found.
+ */
+export function findResult(entries: Entry[], task: { requestId: string; prId: number; round?: string }, hash: (s: string) => string) {
+  const id = task.requestId.toLowerCase(), anchor = anchorOf(entries, taskMark(task.requestId))
+  let final: FinalResult | null = null, confirm = false, foreign = 0, duplicates = 0, invalid = ''
+  for (let i = anchor + 1; i < entries.length; i++) {
+    const e = entries[i]
+    if (!isAssistant(e)) continue
+    const body = firstLineBody(e.text)
+    if (!body.startsWith('[TFSPR-STATUS]')) continue
+    const parsed = parseStatusReply(body)
+    if (parsed.error || !parsed.status) { if (body.toLowerCase().includes(id)) invalid = invalid || parsed.error || 'status_invalid'; continue }
+    const s = parsed.status
+    if (s.requestId !== id) { foreign++; continue }
+    const why = protocolError(s, task)
+    if (why) { invalid = invalid || why; continue }
+    if (s.phase === 'needs_confirmation') { if (!final) confirm = true; continue }
+    if (s.phase !== 'completed' && s.phase !== 'failed') continue
+    if (s.reportError || (s.phase === 'completed' && !s.review) || (s.phase === 'failed' && !s.failureReason)) { invalid = invalid || s.reportError || 'result_incomplete'; continue }
+    if (final) { duplicates++; continue }
+    final = { status: s, text: parsed.text, replyId: 'cli-' + hash(id + '\n' + body).slice(0, 32) }
+    confirm = false
+  }
+  return { final, confirm, foreign, duplicates, invalid: final ? '' : invalid }
+}

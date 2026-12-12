@@ -12,6 +12,7 @@ import { createReviewCounter } from './review-count'
 import { Associations } from './associations'
 import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
+import { createOrcaCli } from './orca-cli'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
 import { listFolders } from './folders'
@@ -20,12 +21,13 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.7.1'
+export const VERSION = '0.7.2'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
 const timers: ReturnType<typeof setInterval>[] = []
 let stopReviewCounter: (() => void) | undefined
+let stopTasks: (() => void) | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
   let baseError = ''
@@ -249,11 +251,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('soul.templates', async () => { try { return { ok: true, templates: loadSoulTemplates() } } catch (e) { return { ok: false, templates: [], error: '無法讀取 Soul 範本檔案（' + String((e as any)?.code || 'read_failed') + '）' } } })
   orca.panels.handle('clipboard.writeSoulTemplate', async (input: any) => writeSoulTemplate(String(input?.id ?? '').slice(0, 40)))
   const botDispatcher = createDispatcher({ historyTarget: () => dataCenter.historyTarget() })
+  // v0.7.2: one Orca CLI module for every Bot call (dispatch, tracking, settings checks).
+  const orcaCli = createOrcaCli()
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
-    dispatcher: botDispatcher, settings: store,
+    dispatcher: botDispatcher, settings: store, cli: orcaCli, log: m => orca.log(m),
     // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
+  stopTasks = () => dispatcher.engine.stop()
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.
   // Files of a request are removed only when the review history already holds all of its data (checked per request,
@@ -269,11 +274,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Daily: write the WAL back and cut it to its size limit (skipped when another process holds the database).
       let checkpoint: any = null
       if (history.engine === 'sqlite') try { checkpoint = (history as any).checkpoint('TRUNCATE') } catch (e: any) { checkpoint = { error: String(e?.code || 'busy') } }
-      lastCleanup = { at: new Date().toISOString(), ...total, checkpoint }
+      const briefs = dispatcher.engine.cleanup()
+      lastCleanup = { at: new Date().toISOString(), ...total, briefs, checkpoint }
     } catch (e) { lastCleanup = { at: new Date().toISOString(), error: (e as Error).message } }
   }
   orca.panels.handle('cache.clear', async () => { engine.clearCaches(); engine.metrics.reset(); return { cleared: true } })
-  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, reviewHistory: dispatcher.history?.diagnostics() ?? null, dataCenter: dataCenter.status() }))
+  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, cliTasks: await dispatcher.engine.diagnostics().catch(() => null), legacyRelay: await dispatcher.legacyStatus().catch(() => null), reviewHistory: dispatcher.history?.diagnostics() ?? null, dataCenter: dataCenter.status() }))
   // ---- v0.6.0 data center: the panel's own settings, status, checks and switching ----------------------------
   const panelKey = (input: any) => { const key = String(input?.key ?? ''); if (!PANEL_KEYS.includes(key)) throw Object.assign(new Error('不支援的設定項目'), { code: 'invalid_params' }); return key }
   orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
@@ -384,4 +390,4 @@ export default function activate(orca: OrcaWorkerApi): void {
   const first = setTimeout(cleanup, 30000)
   for (const t of [...timers, first]) (t as any).unref?.()
 }
-export function deactivate() { stopReviewCounter?.(); stopReviewCounter = undefined; for (const t of timers.splice(0)) clearInterval(t) }
+export function deactivate() { stopReviewCounter?.(); stopReviewCounter = undefined; stopTasks?.(); stopTasks = undefined; for (const t of timers.splice(0)) clearInterval(t) }

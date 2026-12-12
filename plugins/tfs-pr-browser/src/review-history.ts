@@ -46,7 +46,7 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     if (!v || typeof v !== 'object' || !['passed', 'changes_required'].includes(v.conclusion)) return null
     const optionalSha = (x: any) => x === null || x === undefined ? null : sha(x) || undefined
     const sourceSha = optionalSha(v.sourceSha), targetSha = optionalSha(v.targetSha), reviewedAt = v.reviewedAt === null || v.reviewedAt === undefined ? null : date(v.reviewedAt) || undefined
-    const issues = v.issues === null || v.issues === undefined ? null : Array.isArray(v.issues) && v.issues.length <= 200 && v.issues.every((i: any) => severities.includes(i?.severity) && typeof i.title === 'string' && i.title.trim() && i.title.length <= 300) ? v.issues.map((i: any) => ({ severity: i.severity, title: i.title.trim() })) : undefined
+    const issues = v.issues === null || v.issues === undefined ? null : Array.isArray(v.issues) && v.issues.length <= 200 && v.issues.every((i: any) => severities.includes(i?.severity) && typeof i.title === 'string' && i.title.trim() && i.title.length <= 300) ? v.issues.map((i: any) => typeof i.category === 'string' && i.category.trim() && i.category.length <= 40 ? { severity: i.severity, title: i.title.trim(), category: i.category.trim() } : { severity: i.severity, title: i.title.trim() }) : undefined
     const limitations = v.limitations === null || v.limitations === undefined ? null : Array.isArray(v.limitations) && v.limitations.length <= 50 && v.limitations.every((l: any) => typeof l === 'string' && l.trim() && l.length <= 500) ? v.limitations.map((l: string) => l.trim()) : undefined
     if ([sourceSha, targetSha, reviewedAt, issues, limitations].includes(undefined) || v.conclusion === 'changes_required' && issues && !issues.length) return null
     return { conclusion: v.conclusion, sourceSha, targetSha, reviewedAt, issues, limitations }
@@ -87,8 +87,28 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
       // Failure descriptions are categorical; free text may contain code/credentials.
       failureCode: input.reason || input.code ? (states.includes(input.state) ? 'dispatch_' + input.state : 'execution_incomplete') : null,
       timedOutAt: date(input.watch?.timedOutAt || input.timedOutAt), agentState: ['working', 'ended', 'error', 'missing', 'waiting_user'].includes(input.watch?.state || input.agentState) ? (input.watch?.state || input.agentState) : null,
-      replies, source: /^[a-z0-9:_.-]+$/i.test(source) ? source : 'legacy'
+      replies, source: /^[a-z0-9:_.-]+$/i.test(source) ? source : 'legacy',
+      // v0.7.2 Orca CLI channel: what the worker itself knows of the task (never taken from the Bot's own words).
+      ...cliFields(input)
     }
+  }
+  const TASKS = ['queued', 'launching', 'launched', 'sending', 'sent', 'delegating', 'delegated', 'reviewing', 'awaiting_result', 'needs_confirmation', 'validating', 'saving', 'completed', 'failed', 'needs_attention']
+  const cliFields = (input: any) => input?.comm !== 2 ? {} : {
+    comm: 2, dispatchMode: ['direct', 'home'].includes(input.mode) ? input.mode : null, taskState: TASKS.includes(input.task) ? input.task : null,
+    operationId: /^\d{13}-[0-9a-f]{32}$/.test(String(input.operationId)) ? input.operationId : null,
+    orcaRequestId: UUID.test(String(input.orcaRequestId)) ? String(input.orcaRequestId).toLowerCase() : null,
+    homeChatId: UUID.test(String(input.homeChatId)) ? String(input.homeChatId).toLowerCase() : null,
+    homeRequestId: UUID.test(String(input.homeRequestId)) ? String(input.homeRequestId).toLowerCase() : null,
+    homeWorktreeId: typeof input.homeWorktreeId === 'string' && /^[a-z]+:[^\s]{1,200}$/i.test(input.homeWorktreeId) ? input.homeWorktreeId : null,
+    agent: /^[a-z0-9._-]{1,40}$/i.test(String(input.snapshot?.agent)) ? input.snapshot.agent : null,
+    model: /^[A-Za-z0-9._:\/-]{1,100}$/.test(String(input.snapshot?.model)) ? input.snapshot.model : null,
+    effort: /^[a-z]{1,20}$/i.test(String(input.snapshot?.effort)) ? input.snapshot.effort : null,
+    reviewKind: ['initial', 'rereview', 'repeat'].includes(input.reviewKind) ? input.reviewKind : null,
+    settingsRev: Number.isSafeInteger(input.snapshot?.rev) ? input.snapshot.rev : null,
+    failureCode: input.code && code(String(input.code)) ? 'cli_' + input.code : null,
+    // v0.7.2 acceptance: how the reported SHA pair and the Home Chat delegation were verified (never inferred).
+    shaCheck: ['sent', 'current', 'source_only', 'missing'].includes(input.shaCheck) ? input.shaCheck : null,
+    delegationCheck: ['linked', 'request_unlinked'].includes(input.delegationCheck) ? input.delegationCheck : null,
   }
   const empty = (id: string) => ({ schemaVersion: 1, requestId: id, serverUrl: null, collectionId: null, collection: null, projectId: null, repositoryId: null, prId: null, prKey: null, prUrl: null, botId: null, botName: null,
     sentAt: null, updatedAt: null, dispatchState: null, botState: 'unknown', agentState: null, chatId: null, messageId: null,
@@ -113,6 +133,12 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     // The relay's review chat of this same request (reported or found by title) may move to a newer chat.
     if (newer && s.chatId) r.chatId = s.chatId
     if (s.timedOutAt && !r.timedOutAt) r.timedOutAt = s.timedOutAt
+    // v0.7.2 CLI task facts: identifiers are kept once known; the task state follows the newest event.
+    if (s.comm === 2) {
+      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
+      if (s.taskState && (newer || !r.taskState)) r.taskState = s.taskState
+      if (s.shaCheck) r.shaCheck = s.shaCheck
+    }
     for (const reply of s.replies) {
       const known = r.legacyReplies.find((x: any) => x.id === reply.id)
       if (!known) { r.legacyReplies.push(reply); continue }

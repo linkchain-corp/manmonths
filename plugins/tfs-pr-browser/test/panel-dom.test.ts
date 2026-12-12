@@ -13,7 +13,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any}
+type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -35,6 +35,11 @@ async function setup(opts:Opts={}){
   if(opts.setup!==undefined)storage.set('setup.v1',opts.setup)
   for(const [k,v] of Object.entries(opts.legacyStorage||{}))storage.set(k,v)
   if(opts.storedRepoColors!==undefined)storage.set('repoColors.v3',opts.storedRepoColors)
+  // v0.7.2 dispatch settings and the Orca CLI channel, as the worker answers them.
+  const FEATURES=['launch','surfaceChat','retryLaunch','send','retryRequest','wait','read','show','models','rename','botList','botChats','worktreePs']
+  let comm:any={settings:{ok:true,mode:'direct',model:'',effort:'',rev:1,origin:'new',explicit:true},
+    cli:{caps:{ok:true,cli:true,version:'1.4.305',recommended:'1.4.305',belowRecommended:false,features:Object.fromEntries(FEATURES.map(k=>[k,true])),missing:[],message:'',checkedAt:'2026-12-12T10:00:00Z',operationIdVerified:true},tasks:{tasks:0,byState:{},cli:{calls:0,failures:0,timeouts:0,lastError:null}},legacy:{pending:0,keys:[]}},
+    models:{ok:true,agent:'claude',botId:G(500),homeChat:true,models:[{id:'claude-opus-5-5',label:'Opus',isDefault:true,efforts:['low','medium','high'],defaultEffort:'medium'},{id:'claude-sonnet-5-5',label:'Sonnet',isDefault:false,efforts:['low','medium'],defaultEffort:'medium'}]},action:{ok:true},...(opts.comm||{})}
   let extras:any={},historyReply:any=null,extraHook:null|((input:any)=>any)=null,detailHook:null|((input:any)=>any)=null
   let listeners=new Map<string,(p:any)=>void>(),botList=opts.bots??{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:false}},clipboard={copied:true,reason:''},sendReplies:any[]=[],dispatch:any={},reviews:any={},detail:any=null,statusHook:null|((input:any)=>any)=null
   // Same shape as the worker's buildPage: project → repository → PR (tree), projects only, or a mixed list.
@@ -105,6 +110,11 @@ async function setup(opts:Opts={}){
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
       if(name==='reviewHistory.digests')return reviews
       if(name==='dispatch.openChat')return {opened:true}
+      if(name==='bot.settings')return comm.settings
+      if(name==='bot.settings.set'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'派送設定已在其他地方變更，請重新讀取後再儲存。'},settings:comm.settings};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,rev:comm.settings.rev+1,origin:'user',explicit:true};return comm.settings}
+      if(name==='bot.cli')return comm.cli
+      if(name==='bot.models')return comm.models
+      if(name==='dispatch.resume'||name==='dispatch.cancel'||name==='dispatch.confirmSend')return comm.action
       if(name==='bot.orca')return opts.orca??{version:'1.4.293',ok:true,tested:true,min:'1.4.293',missing:[],message:''}
       if(name==='pr.extra'){if(extraHook)return await extraHook(input);return extras[input.part]??{part:input.part,state:'complete',error:'',data:{changes:{files:3,kinds:{add:1,edit:2},iterations:2},commits:{count:4},workItems:{total:0,items:[]},threads:{total:2,open:1,resolved:1,other:0,system:3,deleted:0},policies:{items:[]}}[input.part as string]}}
       if(name==='reviewHistory.detail')return historyReply??{prUrl:'',total:0,completed:0,running:0,incomplete:0,offset:0,limit:10,items:[],trends:[]}
@@ -123,7 +133,7 @@ async function setup(opts:Opts={}){
   const buttons=(root:any,text:string)=>[...root.querySelectorAll('button')].filter((b:any)=>b.textContent===text) as any[]
   // Requests that reach TFS, Orca or the worker's TFS state; v0.6.0 local settings saves (store.*) are not counted.
   const remoteCalls=()=>calls.filter(c=>!c.name.startsWith('store.')).length
-  return {win,dom,tick,emit,state,row,calls,remoteCalls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},sendReplies,setDispatch:(v:any)=>{dispatch=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
+  return {win,dom,tick,emit,state,row,calls,remoteCalls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},setComm:(v:any)=>{comm={...comm,...v}},getComm:()=>comm,sendReplies,setDispatch:(v:any)=>{dispatch=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
 }
 
 test('DOM desktop Panel never opens a browser on startup or management navigation; TFS opens only on explicit click',async()=>{
@@ -267,15 +277,27 @@ test('DOM clear resets query range, projects, repositories, statuses and creator
   assert.equal(t.by('clearFilters').hidden,true);assert.equal(t.by('contextSearch').value,'全部 TFS');assert.equal(t.by('statusSearch').value,'作用中')
  }finally{t.close()}
 })
-test('DOM Bot shortcut shows setup, chosen name and relay warning without extra queries',async()=>{
+test('DOM Bot shortcut shows setup, chosen name and dispatch state without extra queries',async()=>{
  const t=await setup({introDismissed:true,bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
  try{
-  await t.complete();assert.equal(t.by('botSummary').textContent,'設定 Bot');assert.equal(t.by('botRelaySummary').textContent,'中繼待機')
+  await t.complete();await t.tick(0);assert.equal(t.by('botSummary').textContent,'設定 Bot');assert.equal(t.by('botRelaySummary').textContent,'直接派送')
   const queries=t.callsOf('view.query').length;t.by('botChip').click();await t.tick(0)
   assert.equal(t.by('botPanel').open,true);assert.equal(t.callsOf('view.query').length,queries)
   t.setBots({ok:true,bots:[{id:G(500),name:'審核專用 Bot',paused:false}],selected:G(500),relay:{running:false,pendingCreate:true}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('botSummary').textContent,'審核專用 Bot');assert.equal(t.by('botRelaySummary').textContent,'⚠ 中繼異常');assert.equal(t.by('botChip').classList.contains('attention'),true)
+  t.by('reloadBots').click();await t.tick(0);await t.tick(0)
+  // An unclear old relay record with no old request waiting is not a problem of the new dispatch.
+  assert.equal(t.by('botSummary').textContent,'審核專用 Bot');assert.equal(t.by('botRelaySummary').textContent,'直接派送');assert.equal(t.by('botChip').classList.contains('attention'),false)
+  assert.match(t.by('botChip').title,/全域預設審核 Bot：審核專用 Bot\n派送：直接派送/)
+  // Orca CLI without the needed features: said on the chip and in the card; never a fallback to the relay.
+  const message='Orca CLI 缺少新版審核派送需要的功能：送出防重（--retry-request）。請更新 Orca（建議 1.4.305 以上）；TFS 查詢不受影響。'
+  t.setComm({cli:{...t.getComm().cli,caps:{...t.getComm().cli.caps,ok:false,features:{...t.getComm().cli.caps.features,retryRequest:false},missing:['送出防重（--retry-request）'],message}}})
+  t.by('commRecheck').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.callsOf('bot.cli').at(-1)!.input.force,true)
+  assert.equal(t.by('botRelaySummary').textContent,'⚠ 無法派送');assert.equal(t.by('botChip').classList.contains('attention'),true)
+  assert.equal(t.by('commIssue').hidden,false);assert.equal(t.by('commIssueText').textContent,message)
+  assert.equal(t.by('commState').textContent,'無法派送')
+  assert.equal([...t.by('commFeatures').querySelectorAll('li.off')].some((li:any)=>li.textContent.includes('--retry-request')),true)
+  assert.equal(t.callsOf('relay.start').length,0)
  }finally{t.close()}
 })
 
@@ -496,26 +518,32 @@ test('內建說明：精確編號與關鍵字範例由使用者觸發，Escape �
  }finally{t.close()}
 })
 
-test('Bot 與中繼：未啟動為正常，異常給復原入口，Bot 讀取失敗不冒充未設定',async()=>{
+test('Bot 與舊版中繼：只在舊請求等待時顯示，異常給復原入口，Bot 讀取失敗不冒充未設定',async()=>{
  const t=await setup({bots:{ok:false,bots:[],selected:'',error:{message:'讀取失敗'},relay:{running:false,pendingCreate:true}}})
  try{
+  await t.tick(0)
   assert.equal(t.by('botIssueText').textContent.includes('無法讀取 Bot'),true)
   assert.equal(t.by('botGuide').classList.contains('attention'),false);assert.equal(t.by('botState').textContent,'讀取失敗')
+  // No old request waits: the transition section stays hidden.
+  assert.equal(t.by('legacyRelay').hidden,true)
+  t.setComm({cli:{...t.getComm().cli,legacy:{pending:2,keys:['a','b']}}})
+  t.by('commRecheck').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('legacyRelay').hidden,false);assert.match(t.by('legacyRelayText').textContent,/還有 2 筆舊版（中繼）送出的請求.*不會轉換或重新派送/)
   assert.equal(t.by('relayIssue').hidden,false);assert.equal(t.by('relayReset').hidden,false)
   assert.equal(t.callsOf('view.query').length,1)
   t.by('relayRecheck').click();await t.tick(0);assert.equal(t.callsOf('relay.status').length,1)
   t.setBots({ok:true,bots:[{id:G(500),name:'審核',paused:false}],selected:G(500),relay:{running:false}})
   t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('relayIssue').hidden,true);assert.equal(t.by('relayStatus').textContent.includes('送出時自動開啟'),true)
+  assert.equal(t.by('relayIssue').hidden,true);assert.equal(t.by('relayStatus').textContent,'中繼未啟動')
   assert.equal(t.by('botIssue').hidden,true)
-  // Ended after an idle hour: its terminal is still recorded, but this is normal, not「中繼異常」.
+  // Ended after an idle hour: its terminal is still recorded, but this is normal.
   t.setBots({ok:true,bots:[{id:G(500),name:'審核',paused:false}],selected:G(500),relay:{running:false,idle:true,terminal:{handle:'term_x'}}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('relayIssue').hidden,true);assert.equal(t.by('relayStatus').textContent,'中繼閒置已結束（送出時自動開啟）')
-  assert.equal(t.by('botRelaySummary').textContent.includes('異常'),false)
+  t.by('reloadBots').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('relayIssue').hidden,true);assert.equal(t.by('relayStatus').textContent,'中繼閒置已結束')
+  assert.equal(t.by('botRelaySummary').textContent.includes('⚠'),false)
   t.setBots({ok:true,bots:[{id:G(500),name:'審核',paused:false}],selected:G(500),relay:{running:false,terminal:{handle:'term_x'}}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('relayIssue').hidden,false);assert.equal(t.by('botRelaySummary').textContent,'⚠ 中繼異常')
+  t.by('reloadBots').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('relayIssue').hidden,false);assert.equal(t.by('botRelaySummary').textContent,'直接派送 · ⚠ 舊中繼')
  }finally{t.close()}
 })
 
@@ -528,15 +556,18 @@ test('圖示操作均具繁體中文 Tooltip 與無障礙名稱',async()=>{
  }finally{t.close()}
 })
 
-test('Bot 可讀取但中繼建立不明時，不顯示 Bot 讀取失敗',async()=>{
+test('Bot 可讀取但舊中繼建立不明時，不顯示 Bot 讀取失敗；沒有舊請求時不打擾',async()=>{
  const t=await setup({bots:{ok:true,bots:[{id:G(500),name:'審核',paused:false}],selected:G(500),relay:{running:false,pendingCreate:true}}})
  try{
+  await t.tick(0);await t.tick(0)
   assert.equal(t.by('botIssue').hidden,true)
-  assert.equal(t.by('relayIssue').hidden,false)
   assert.equal(t.by('relayIssueText').textContent.includes('建立結果不明'),true)
-  assert.equal(t.by('relayReset').hidden,false)
+  assert.equal(t.by('legacyRelay').hidden,true);assert.equal(t.by('botChip').classList.contains('attention'),false)
+  t.setComm({cli:{...t.getComm().cli,legacy:{pending:1,keys:['a']}}})
+  t.by('reloadBots').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('legacyRelay').hidden,false);assert.equal(t.by('relayReset').hidden,false);assert.equal(t.by('botChip').classList.contains('attention'),true)
   t.setBots({ok:true,bots:[{id:G(500),name:'審核',paused:false}],selected:G(500),relay:{running:true}})
-  t.by('reloadBots').click();await t.tick(0)
+  t.by('reloadBots').click();await t.tick(0);await t.tick(0)
   assert.equal(t.by('relayIssue').hidden,true)
   assert.equal(t.by('botChip').classList.contains('attention'),false)
  }finally{t.close()}
@@ -713,7 +744,7 @@ test('DOM send to Bot: confirmation, Bot state apart from TFS state, delivered i
   t.sendReplies.push({state:'confirm',reasons:['Bot 已有 1 個「PR 1 Code Review」chat'],entry:null})
   t.sendReplies.push({state:'accepted',entry:{prKey:key,state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',messageId:'msg_1',chatId:'c1',sha:'b'.repeat(40),replies:[]}})
   t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
-  assert.equal(JSON.stringify(t.callsOf('dispatch.send')[0].input),JSON.stringify({key,botId:G(500),confirm:false}))
+  assert.equal(JSON.stringify(t.callsOf('dispatch.send')[0].input),JSON.stringify({key,botId:G(500),confirm:false,settingsRev:1}))
   assert.equal(t.by('rows').textContent.includes('Bot 已有 1 個'),true)
   t.buttons(t.by('rows'),'仍要送出')[0].click();await t.tick(0)
   assert.equal(t.callsOf('dispatch.send')[1].input.confirm,true)
@@ -2534,5 +2565,99 @@ test('v0.7.1 匯入預覽：Bot 關聯列出筆數、取代與這台電腦沒有
   t.state.routingWarning='已儲存的 Bot 關聯：Collection 數（21）超過上限 20 個。既有設定全部保留並照常生效，但無法再新增；可先恢復繼承部分項目。'
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0);await t.tick(0)
   assert.equal(t.by('routingLimit').hidden,false);assert.match(t.by('routingLimit').textContent,/超過上限 20 個.*全部保留/)
+ }finally{t.close()}
+})
+
+// ---- v0.7.2: dispatch settings card, CLI task states in the list and the detail ----
+test('v0.7.2 通訊與派送：派送方式、Agent、Model／Effort（可不選）、設定版本與過期提示',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  const radio=(v:string)=>t.win.document.querySelector('input[name=dispatchMode][value='+v+']')
+  assert.equal(radio('direct').checked,true);assert.equal(t.by('commModelRow').hidden,false)
+  assert.equal(t.by('commModel').options[0].textContent,'Orca 預設');assert.equal(t.by('commModel').value,'')
+  assert.equal([...t.by('commModel').options].some((o:any)=>o.value==='claude-opus-5-5'),true)
+  assert.equal(t.by('commEffort').disabled,true,'Effort needs a Model first')
+  assert.match(t.by('commAgent').textContent,/^claude（Bot「PR 審核」）/)
+  assert.match(t.by('commCurrent').textContent,/直接派送 · Model Orca 預設 · 設定版本 1/)
+  assert.equal(t.by('commSave').disabled,true)
+  t.by('commModel').value='claude-sonnet-5-5';t.by('commModel').dispatchEvent(new t.win.Event('change'))
+  assert.equal(t.by('commEffort').disabled,false);assert.deepEqual([...t.by('commEffort').options].map((o:any)=>o.value),['','low','medium'])
+  t.by('commEffort').value='low';t.by('commEffort').dispatchEvent(new t.win.Event('change'))
+  assert.equal(t.by('commSave').disabled,false)
+  t.by('commSave').click();await t.tick(0);await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('bot.settings.set')[0].input),JSON.stringify({rev:1,mode:'direct',model:'claude-sonnet-5-5',effort:'low'}))
+  assert.match(t.by('commSaveStatus').textContent,/已儲存/);assert.match(t.by('commCurrent').textContent,/Model claude-sonnet-5-5 · Effort low · 設定版本 2/)
+  // The next send carries the revision the panel showed.
+  t.sendReplies.push({state:'accepted',entry:null})
+  t.by('pageBack').click();await t.tick(0)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send')[0].input.settingsRev,2)
+  // Home Chat mode: Model / Effort are not used and hidden.
+  t.by('botChip').click();await t.tick(0)
+  radio('home').checked=true;radio('home').dispatchEvent(new t.win.Event('change'))
+  assert.equal(t.by('commModelRow').hidden,true)
+  t.by('commSave').click();await t.tick(0);await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('bot.settings.set')[1].input),JSON.stringify({rev:2,mode:'home',model:'',effort:''}))
+  assert.equal(t.by('commState').textContent,'Home Chat 主控')
+  // Changed elsewhere meanwhile: refused, and the panel shows the stored settings again.
+  t.setComm({settings:{...t.getComm().settings,mode:'direct',rev:7}})
+  radio('direct').checked=true;radio('direct').dispatchEvent(new t.win.Event('change'))
+  t.by('commSave').click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('commSaveStatus').textContent,/未儲存：派送設定已在其他地方變更/)
+  assert.match(t.by('commCurrent').textContent,/設定版本 7/)
+ }finally{t.close()}
+})
+
+test('v0.7.2 清單與詳情：CLI 任務八種狀態、接續追蹤／取消、ID 與錯誤收在診斷資訊',async()=>{
+ const t=await setup({virtualTimers:true})
+ const rows=t.state.rows,at=new Date().toISOString()
+ const task=(i:number,state:string,extra:any={})=>({comm:2,prKey:rows[i].key,requestId:'0000000'+i+'-1111-4111-8111-111111111111',botId:G(500),botName:'PR 審核',mode:'direct',snapshot:{agent:'claude',model:'',effort:'',rev:1},reviewKind:'initial',chatMode:'review',at,updatedAt:at,sha:rows[i].sourceCommit,task:state,state:['queued'].includes(state)?'queued':['launching','sending'].includes(state)?'sending':'accepted',seq:3,attempts:{launch:1,send:1,errors:0,reads:2,sendChecks:0},...extra})
+ try{
+  t.setDispatch({[rows[0].key]:task(0,'queued',{attempts:{launch:0,send:0,errors:0,reads:0,sendChecks:0}}),[rows[1].key]:task(1,'reviewing',{chatId:'cccccccc-0000-4000-8000-000000000001',sendState:'sent'}),[rows[2].key]:task(2,'awaiting_result',{chatId:'cccccccc-0000-4000-8000-000000000002',sendState:'sent'})})
+  await t.complete();await t.tick(0)
+  const badges=()=>JSON.stringify(Object.fromEntries([...t.by('rows').querySelectorAll('article')].map((a:any)=>[a.querySelector('.title').textContent,a.querySelector('.badge.review')?.textContent])))
+  assert.equal(badges(),JSON.stringify({'PR 標題 1':'排隊中','PR 標題 3':'等待結果','PR 標題 2':'審核中'}))
+  assert.equal(/審核完成|審核通過/.test(t.by('rows').textContent),false)
+  t.setDispatch({[rows[0].key]:task(0,'launching'),[rows[1].key]:task(1,'reviewing',{recovering:true,chatId:'cccccccc-0000-4000-8000-000000000001',sendState:'sent'}),[rows[2].key]:task(2,'failed',{taskCode:'bot_paused',taskNote:'Bot「PR 審核」已暫停，未送出。',state:'failed'})})
+  await t.tick(20001);await t.tick(0)
+  assert.equal(badges(),JSON.stringify({'PR 標題 1':'派送中','PR 標題 3':'執行失敗','PR 標題 2':'恢復追蹤中'}))
+  // A completed task with a saved result, a task needing a person:
+  const attention=task(1,'needs_attention',{taskCode:'tracking_expired',taskNote:'已追蹤超過 24 小時仍沒有最終結果；可按「接續追蹤」繼續等候同一個審核 Chat。',chatId:'cccccccc-0000-4000-8000-000000000001',orcaRequestId:'dddddddd-0000-4000-8000-000000000001',operationId:'1796378400000-'+'f'.repeat(32),homeWorktreeId:'folder:home',sendState:'sent',lastWait:{at,status:'timed_out'},lastError:{at,code:'timeout',message:'Orca CLI 逾時：agent wait'}})
+  t.setDispatch({[rows[1].key]:attention,[rows[0].key]:task(0,'queued')})
+  await t.tick(20001);await t.tick(0)
+  const title=(n:number)=>[...t.by('rows').querySelectorAll('.title')].find((e:any)=>e.textContent==='PR 標題 '+n)
+  title(2).click();await t.tick(0);await t.tick(0)
+  const d=t.by('detailContent')
+  assert.match(d.textContent,/需要確認（PR 審核）/);assert.match(d.textContent,/直接派送 · 審核 · Agent claude · Model Orca 預設/)
+  assert.equal(d.textContent.includes('可按「接續追蹤」'),true)
+  const diag=d.querySelector('.aitask-diag');assert.equal(diag.open,false)
+  for(const v of [attention.requestId,attention.chatId,attention.orcaRequestId,attention.operationId,'timeout：Orca CLI 逾時：agent wait'])assert.equal(diag.textContent.includes(v),true,v)
+  assert.equal(t.buttons(d,'取消').length,0)
+  t.buttons(d,'接續追蹤')[0].click();await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('dispatch.resume')[0].input),JSON.stringify({key:rows[1].key}))
+  title(1).click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('detailContent').textContent,/排隊中（PR 審核）/)
+  t.buttons(t.by('detailContent'),'取消')[0].click();await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('dispatch.cancel')[0].input),JSON.stringify({key:rows[0].key}))
+  // Completed (saved) before its history digest is read: 審核完成, never 已送達.
+  t.setDispatch({[rows[2].key]:task(2,'completed',{chatId:'cccccccc-0000-4000-8000-000000000002',sendState:'sent'})})
+  await t.tick(20001);await t.tick(0)
+  assert.equal(JSON.parse(badges())['PR 標題 3'],'審核完成')
+  // v0.7.2 acceptance: send_unknown is decided by a person — 已送達 (track by reading) or 確認未送出; no 接續追蹤, no 取消.
+  const unsure=task(1,'needs_attention',{taskCode:'send_unknown',taskNote:'無法確認審核內容是否已送達（Orca 沒有明確回覆）；不會自動重送。',watch:true,state:'unknown',sendState:'unknown',chatId:'cccccccc-0000-4000-8000-000000000001',attempts:{launch:1,send:2,errors:1,reads:0,sendChecks:4},sends:[{n:1,at,outcome:'refused',code:'agent_busy'},{n:2,at,outcome:'lost',code:'timeout'}]})
+  t.setDispatch({[rows[1].key]:unsure})
+  await t.tick(20001);await t.tick(0)
+  title(2).click();await t.tick(0);await t.tick(0)
+  const u=t.by('detailContent')
+  assert.match(u.textContent,/需要確認（PR 審核）/);assert.match(u.textContent,/不會自動重送/)
+  assert.equal(t.buttons(u,'接續追蹤').length,0);assert.equal(t.buttons(u,'取消').length,0)
+  assert.match(u.querySelector('.aitask-diag').textContent,/#1 refused（agent_busy）、#2 lost（timeout）/)
+  assert.match(u.querySelector('.aitask-diag').textContent,/送達檢查 4/)
+  t.buttons(u,'已送達，接續追蹤')[0].click();await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('dispatch.confirmSend')[0].input),JSON.stringify({key:rows[1].key,decision:'sent'}))
+  title(2).click();await t.tick(0);await t.tick(0)
+  t.buttons(t.by('detailContent'),'確認未送出')[0].click();await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('dispatch.confirmSend')[1].input),JSON.stringify({key:rows[1].key,decision:'not_sent'}))
  }finally{t.close()}
 })

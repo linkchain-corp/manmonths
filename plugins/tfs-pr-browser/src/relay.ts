@@ -35,6 +35,9 @@ export function parseStatusReply(body: string): { status: any; text: string; err
   const status: any = { requestId: String(value.requestId).toLowerCase(), phase: value.phase }
   const chat = String(value.chatId || '').replace(/^orca_session_id:/i, '')
   if (UUID.test(chat)) status.chatId = chat.toLowerCase()
+  // v0.7.2 (CLI channel): the PR the Bot says it answers and the round; checked by the worker, never trusted alone.
+  if (Number.isSafeInteger(value.prId) && value.prId > 0) status.prId = value.prId
+  if (value.round === 'review' || value.round === 'rereview') status.round = value.round
   if (value.schemaVersion === undefined) return { status, text, error: '' }
   // A future protocol: the phase is still known, its result is not.
   if (value.schemaVersion !== 2) { status.reportError = 'unsupported_schema'; return { status, text, error: '' } }
@@ -62,7 +65,9 @@ export function parseStatusReply(body: string): { status: any; text: string; err
         if (!item || !SEVERITIES.includes(item.severity) || !title || title.length > MAX_TITLE) return { error: 'review_invalid_issue' }
         // The same issue listed twice counts once.
         if (seen.has(item.severity + '\n' + title)) continue
-        seen.add(item.severity + '\n' + title); issues.push({ severity: item.severity, title })
+        // v0.7.2: an optional short category (問題分類); a malformed one is left out, never fails the result.
+        const category = typeof item.category === 'string' ? item.category.replace(/\s+/g, ' ').trim() : ''
+        seen.add(item.severity + '\n' + title); issues.push(category && category.length <= 40 ? { severity: item.severity, title, category } : { severity: item.severity, title })
       }
     }
     if (v.conclusion === 'changes_required' && issues && !issues.length) return { error: 'review_inconsistent' }

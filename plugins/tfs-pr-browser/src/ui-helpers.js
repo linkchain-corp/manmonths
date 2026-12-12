@@ -173,7 +173,35 @@ export function reviewPhase(entry){
 const DAY=24*3600000
 /** No final answer a day after sending: the relay no longer listens, so it shows as a reporting timeout. */
 const overdue=(entry,now)=>entry.state==='accepted'&&(entry.chatMode==='home'||entry.chatMode==='review')&&!['completed','failed'].includes(reviewPhase(entry))&&now-Date.parse(entry.at)>=DAY
+/**
+ * v0.7.2 CLI tasks (comm 2): what the worker's task engine is doing, in the eight states the list and the detail show.
+ * Kept apart from the AI's own claims: only the worker's validated, saved result reads 審核完成.
+ */
+export const TASK_LABELS={queued:['sending','排隊中'],dispatching:['sending','派送中'],reviewing:['sending','審核中'],waiting:['warn','等待結果'],recovering:['sending','恢復追蹤中'],attention:['warn','需要確認'],completed:['ok','審核完成'],failed:['bad','執行失敗']}
+const TASK_GROUP={queued:'queued',launching:'dispatching',launched:'dispatching',sending:'dispatching',delegating:'dispatching',sent:'reviewing',delegated:'reviewing',reviewing:'reviewing',awaiting_result:'waiting',validating:'waiting',saving:'waiting',needs_confirmation:'attention',needs_attention:'attention',completed:'completed',failed:'failed'}
+export const isCliTask=entry=>!!entry&&entry.comm===2
+const CLI_SUMMARY={queued:{key:'delivered',label:'排隊中',icon:'send',note:'等待派送；Worker 會在派送前再次確認 Bot 與設定。'},dispatching:{key:'delivered',label:'派送中',icon:'send',note:'正在建立審核 Chat 並送出審核內容。'},
+  reviewing:{key:'reviewing',label:'審核中',icon:'clock',note:'Bot 正在審核，尚未取得結果。'},recovering:{key:'reviewing',label:'恢復追蹤中',icon:'clock',note:'Worker 重新啟動後正在接續追蹤同一個審核 Chat。'},
+  waiting:{key:'reviewing',label:'等待結果',icon:'clock',note:'AI 回合已結束，正在等候並驗證結構化結果；回合結束不代表審核完成。'},
+  attention:{key:'incomplete',label:'需要確認',icon:'warn',note:'需要你確認後才能繼續；不會自動重送。'},failed:{key:'incomplete',label:'執行失敗',icon:'warn',note:'這次審核任務沒有完成。'}}
+export function taskLabel(entry){
+  if(!isCliTask(entry))return null
+  const group=TASK_GROUP[entry.task]||'attention'
+  const key=entry.recovering&&group!=='completed'&&group!=='failed'?'recovering':group
+  const [tone,label]=TASK_LABELS[key]
+  return {key,tone,label,task:entry.task}
+}
+/** 接續追蹤 (same chat and request) is offered only for a task confirmed sent; 取消 only before anything reached Orca. */
+export function taskActions(entry){
+  if(!isCliTask(entry)||entry.task==='completed'||entry.task==='failed')return {resume:false,cancel:false,confirmSend:false}
+  const stuck=entry.task==='needs_attention'&&!entry.watch||entry.task==='awaiting_result'||entry.task==='needs_confirmation'
+  // send_unknown: only a person who looked at the Bot chat decides (sent → track by reading; not sent → end the task).
+  const unsure=entry.task==='needs_attention'&&entry.taskCode==='send_unknown'
+  return {resume:stuck&&entry.sendState==='sent'&&!!entry.chatId,cancel:entry.task==='queued'||entry.task==='needs_attention'&&!entry.launchState&&!entry.sendState&&!(entry.attempts&&entry.attempts.send),confirmSend:unsure}
+}
 export function shouldPollBot(entry,now=Date.now()){
+  // CLI tasks: the worker tracks them; the panel only reads the state while the task is not finished.
+  if(isCliTask(entry))return entry.task!=='completed'&&entry.task!=='failed'&&!(entry.task==='needs_attention'&&!entry.watch)&&now-Date.parse(entry.at)<2*DAY
   if(entry.state==='queued'||entry.state==='sending')return true
   if(entry.state!=='accepted')return false
   if(entry.chatMode!=='home'&&entry.chatMode!=='review')return !(entry.replies||[]).length&&now-Date.parse(entry.at)<3*3600000
@@ -183,6 +211,8 @@ export function shouldPollBot(entry,now=Date.now()){
 export function botState(entry,row,now=Date.now()){
   if(!entry)return null
   const newCommit=!!(entry.sha&&row&&row.sourceCommit&&entry.sha!==row.sourceCommit)
+  const task=taskLabel(entry)
+  if(task)return {tone:task.tone==='sending'?'sending':task.tone,label:'Bot '+task.label,replies:(entry.replies||[]).filter(r=>!r.system).length,newCommit,task}
   const map={queued:['sending','Bot 送出中'],sending:['sending','Bot 送出中'],accepted:['ok','已送達 Bot'],unknown:['warn','Bot 結果不明'],failed:['bad','Bot 未送出'],rejected:['bad','Bot 未送出'],expired:['bad','Bot 未送出']}
   const phases={accepted:['ok','Home 已接單'],reviewing:['sending',entry.chatMode==='review'?'Bot 審核中':'子代理審核中'],needs_confirmation:['warn','等待重審確認'],completed:['ok','Bot 審核完成'],failed:['bad','Bot 無法完成審核'],timeout:['warn','Bot 回報逾時']}
   const phase=overdue(entry,now)?'timeout':reviewPhase(entry)
@@ -371,6 +401,14 @@ export function reviewSummary(entry,row,digest=null,now=Date.now()){
   else if(phase==='needs_confirmation')s={key:'reviewing',label:'等待確認',icon:'clock',note:'本 Bot 審核過相同版本，正等待你在審核 chat 確認是否重審。'}
   else if(phase==='reviewing')s={key:'reviewing',label:'審核中',icon:'clock',note:'Bot 正在審核，尚未取得結果。'}
   else s={key:'delivered',label:'已送達',icon:'bot',note:phase==='accepted'?'Home Chat 已接單；這不代表審核完成。':'Orca 已接受送審任務；這不代表審核完成。'}
+  // v0.7.2 CLI task: until the worker validated and saved a result, the task state decides (a reply alone never does).
+  const task=taskLabel(entry)
+  if(task&&task.key!=='completed'&&!(task.key==='failed'&&(phase==='failed'||phase==='completed'))){
+    const c=CLI_SUMMARY[task.key]
+    s=task.key==='attention'||task.key==='failed'?{...c,note:entry.taskNote||c.note,reason:String(entry.taskCode||'')}:{...c}
+  }
+  // Completed (validated and saved) but the saved result is not read yet: never "已送達".
+  else if(task&&task.key==='completed'&&phase!=='completed'&&phase!=='failed')s={key:'delivered',label:'審核完成',icon:'bot',note:'結果已驗證並存入審核歷程；結論讀取中。'}
   s={...base,...s}
   // An earlier valid result is shown apart (never as this task's result) while this task has none of its own.
   const lv=d?.lastValid
