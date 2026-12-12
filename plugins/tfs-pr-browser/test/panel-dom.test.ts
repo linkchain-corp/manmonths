@@ -95,10 +95,11 @@ async function setup(opts:Opts={}){
       if(name==='people.list')return {state:'complete',people:[{id:G(101),name:'同名',account:'DOMAIN\\one'},{id:G(102),name:'同名',account:'DOMAIN\\two'}]}
       if(name==='bot.list')return botList
       // v0.7.1 Bot routing: the same document the worker keeps (IDs only), per test.
-      if(name==='botRouting.get')return {...JSON.parse(JSON.stringify(state.routing||{projects:{},repos:{}})),scope:'',loaded:true,error:''}
+      if(name==='botRouting.get')return {...JSON.parse(JSON.stringify(state.routing||{projects:{},repos:{}})),scope:'',loaded:true,error:'',warning:state.routingWarning||''}
       if(name==='botRouting.set'){if(state.routingFails)throw new Error('資料中心無法寫入');const r=state.routing||(state.routing={projects:{},repos:{}});if(input.level==='project'){if(input.botId)r.projects[input.projectId]=input.botId;else delete r.projects[input.projectId]}else{if(input.botId)r.repos[input.repoId]={projectId:input.projectId,botId:input.botId};else delete r.repos[input.repoId]}return {...JSON.parse(JSON.stringify(r)),scope:'',loaded:true,error:''}}
       if(name==='settings.export')return {text:'{"format":"orca-tfs-pr-settings"}',copied:false,reason:''}
-      if(name==='settings.importPreview')return {ok:false,error:'測試用'}
+      if(name==='settings.importPreview')return state.importPreview||{ok:false,error:'測試用'}
+      if(name==='settings.import')return state.importResult
       if(name==='clipboard.write'||name==='clipboard.writeSoulTemplate')return clipboard
       if(name==='dispatch.send')return sendReplies.shift()
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
@@ -2508,4 +2509,30 @@ test('v0.7.1 Bot routing styles use theme variables and the tone palette only',a
  assert.ok(block.length>1000)
  assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours')
  assert.match(block,/text-overflow:ellipsis/,'long Bot names are cut, with the full name in the tooltip')
+})
+
+test('v0.7.1 匯入預覽：Bot 關聯列出筆數、取代與這台電腦沒有的 Bot；找不到的全域 Bot 不可勾選；匯入後重新讀取 Bot 關聯',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  t.state.importPreview={ok:true,plugin:'0.7.1',exportedAt:'2026-12-12T00:00:00Z',current:'https://tfs.example.com/tfs/DefaultCollection',parts:{
+   dispatchBot:{found:false},botRouting:{collections:2,projects:3,repos:4,skipped:1,current:true,replaces:1,bots:2,unknownBots:1,readable:true}}}
+  t.by('importText').value='{"format":"orca-tfs-pr-settings","version":1}';t.by('importPreview').click();await t.tick(0)
+  const items=[...t.by('importParts').querySelectorAll('li')] as any[],byKey=(k:string)=>items.find(li=>li.querySelector('input').value===k)
+  assert.equal(byKey('dispatchBot').querySelector('input').disabled,true,'a Bot this Orca does not have is never written')
+  assert.match(byKey('dispatchBot').textContent,/這台電腦的 Orca 沒有這個 Bot，不會匯入；全域預設 Bot 維持不變/)
+  const r=byKey('botRouting');assert.equal(r.querySelector('input').checked,true)
+  assert.match(r.textContent,/專案與存放庫的預設 Bot2 個 Collection：專案指定 3 筆、存放庫指定 4 筆，1 筆格式不正確會略過；1 個 Collection 已有設定，會被取代。其中 1 個 Bot 這台電腦沒有/)
+  t.state.importResult={done:{botRouting:2},failed:{},panel:{},base:'https://tfs.example.com/tfs/DefaultCollection'}
+  t.state.routing={projects:{[G(1)]:G(501)},repos:{}}
+  const before=t.callsOf('botRouting.get').length
+  t.by('importApply').click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('settings.import').at(-1)?.input.parts)),['botRouting'])
+  assert.match(t.by('importStatus').textContent,/已匯入：專案與存放庫的預設 Bot/)
+  assert.ok(t.callsOf('botRouting.get').length>before,'the routing is read again after the import')
+  // A routing document over the limits: kept and shown, with the reason.
+  t.state.routingWarning='已儲存的 Bot 關聯：Collection 數（21）超過上限 20 個。既有設定全部保留並照常生效，但無法再新增；可先恢復繼承部分項目。'
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('routingLimit').hidden,false);assert.match(t.by('routingLimit').textContent,/超過上限 20 個.*全部保留/)
+ }finally{t.close()}
 })

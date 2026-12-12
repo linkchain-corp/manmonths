@@ -30,16 +30,36 @@ export function createLock() {
  * never overwrite each other. Only the relay start and enqueue are serialized; waiting for the
  * relay's answer happens outside the lock, so one slow send does not block another PR.
  */
+/**
+ * v0.7.1: the global default Bot. The saved choice when there is one: that Bot, or no Bot with the reason (deleted,
+ * paused) — never another Bot in its place. With nothing saved, the one unpaused Bot named "PR 審核" (the long-standing
+ * default, so a person who never chose keeps working); otherwise none.
+ */
+export function globalBotOf(saved: unknown, bots: Bot[]): { bot: Bot | null; code: string; issue: string } {
+  const id = typeof saved === 'string' ? saved.trim().toLowerCase() : ''
+  if (id) {
+    if (!UUID.test(id)) return { bot: null, code: 'bot_global_invalid', issue: '全域預設 Bot 設定格式不正確，請重新選擇。' }
+    const bot = bots.find(b => b.id.toLowerCase() === id)
+    if (!bot) return { bot: null, code: 'bot_missing', issue: '全域預設 Bot 已不存在（可能已刪除），請重新選擇。' }
+    if (bot.paused) return { bot: null, code: 'bot_paused', issue: '全域預設 Bot「' + bot.name + '」已暫停，請恢復或改選其他 Bot。' }
+    return { bot, code: '', issue: '' }
+  }
+  const named = bots.filter(b => b.name === DEFAULT_BOT && !b.paused)
+  if (named.length === 1) return { bot: named[0], code: '', issue: '' }
+  return { bot: null, code: 'bot_unset', issue: '尚未設定全域預設 Bot，請到「設定 → 審核 Bot」選擇。' }
+}
+
 export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, options: { dispatcher?: Dispatcher; resultWaitMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number
   /** v0.6.0: where the chosen Bot is kept (the data center); the send ledgers stay in Orca storage. */
   settings?: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
   /** v0.6.0: a reason no send may start now (the data center is switching), or ''. */
   paused?: () => string
   /**
-   * v0.7.1: the Bot a PR is meant for by its project / repository setting (source 'repo' or 'project'), or null when the
-   * setting cannot be read. Dispatch still goes to one Bot (the global default); a PR meant for another Bot is refused.
+   * v0.7.1: the Bot a PR is meant for (repository > project > global), resolved with the global default Bot the worker
+   * read itself, or null when the routing setting cannot be read. Dispatch still goes to one Bot (the global default);
+   * a PR meant for another Bot is refused.
    */
-  route?: (pr: PR) => Promise<{ botId: string; source: string } | null> } = {}) {
+  route?: (pr: PR, globalId: string) => Promise<{ botId: string; source: string } | null> } = {}) {
   const d = options.dispatcher ?? createDispatcher()
   const settings = options.settings ?? orca.storage
   const paused = options.paused ?? (() => '')
@@ -241,9 +261,9 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   handle('bot.list', async () => {
     try {
       // The saved choice is optional: an unreadable data center falls back to the default Bot name.
-      const bots = await d.bots(), saved = String(await settings.get(BOT).catch(() => '') ?? '')
-      const selected = bots.find(b => b.id === saved && !b.paused) ?? bots.find(b => b.name === DEFAULT_BOT && !b.paused) ?? null
-      return { ok: true, bots, selected: selected?.id ?? '', relay: d.relayStatus() }
+      const bots = await d.bots(), saved = await settings.get(BOT).catch(() => '')
+      const g = globalBotOf(saved, bots)
+      return { ok: true, bots, selected: g.bot?.id ?? '', issue: g.issue, relay: d.relayStatus() }
     } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
   })
   handle('bot.orca', async () => d.orcaSupport())
@@ -268,14 +288,25 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       try { pr = await deps.fetchFresh(row) } catch (e) { return { state: 'error', error: { code: 'refresh_failed', message: '無法重新取得 PR 最新狀態，未送出：' + errorOf(e).message } } }
       if (prIdOf(pr.web) !== String(pr.id)) return { state: 'error', error: { code: 'bad_url', message: '此 PR 的網址不在目前設定的 TFS Collection 底下，未送出。' } }
       if (pr.status !== 'active') return { state: 'error', error: { code: 'not_active', message: 'PR 目前為「' + ({ completed: '已完成', abandoned: '已放棄' } as any)[pr.status] + '」，只能送進行中的 PR。' }, status: pr.status }
+      // v0.7.1: the worker decides the Bot itself. The panel's Bot ID is only checked against it: the saved global
+      // default (read now), the PR's routing resolved with that global Bot, and the Bot as Orca lists it must all name
+      // the same Bot. Anything else is refused with its reason; nothing is sent to another Bot.
+      const refuse = (code: string, message: string) => ({ state: 'error', error: { code, message } })
+      let saved: unknown
+      try { saved = await settings.get(BOT) } catch (e) { return refuse('bot_global_unknown', '無法讀取全域預設 Bot 設定（' + errorOf(e).message + '），未送出。') }
+      let listed: Bot[]
+      try { listed = await d.bots() } catch (e) { return { state: 'error', error: errorOf(e) } }
+      const g = globalBotOf(saved, listed)
+      if (!g.bot) return refuse(g.code, g.issue + '未送出。')
+      const globalId = g.bot.id.toLowerCase(), asked = String(input?.botId ?? '').toLowerCase()
+      if (!UUID.test(asked)) return refuse('bot_unset', '沒有指定要送給哪個 Bot；請重新整理 Bot 清單後再送。未送出。')
+      if (asked !== globalId) return refuse('bot_changed', '全域預設 Bot 已變更為「' + g.bot.name + '」，面板上的 Bot 設定已過期；請重新整理後確認再送。未送出。')
+      const r = options.route ? await options.route(pr, globalId).catch(() => null) : { botId: globalId, source: 'global' }
+      if (!r) return refuse('bot_route_unknown', '無法讀取 Bot 關聯設定，無法確認這個 PR 應由哪個 Bot 審核，未送出。')
+      if (String(r.botId).toLowerCase() !== globalId)
+        return refuse('bot_route_unsupported', '這個 PR 的' + (r.source === 'repo' ? '存放庫' : r.source === 'project' ? '專案' : '') + '指定由另一個 Bot 審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。未送出。')
       let bot: Bot
-      try { bot = await d.resolveBot(String(input?.botId ?? '')) } catch (e) { return { state: 'error', error: errorOf(e) } }
-      if (options.route) {
-        const r = await options.route(pr).catch(() => null)
-        if (!r) return { state: 'error', error: { code: 'bot_route_unknown', message: '無法讀取 Bot 關聯設定，無法確認這個 PR 應由哪個 Bot 審核，未送出。' } }
-        if ((r.source === 'repo' || r.source === 'project') && r.botId !== bot.id.toLowerCase())
-          return { state: 'error', error: { code: 'bot_route_unsupported', message: '這個 PR 的' + (r.source === 'repo' ? '存放庫' : '專案') + '指定由另一個 Bot 審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。未送出。' } }
-      }
+      try { bot = await d.resolveBot(g.bot.id) } catch (e) { return { state: 'error', error: errorOf(e) } }
       const all = await ledger()
       const history = await botLedger()
       let ownPrevious = history[botKey(pr.key, bot.id)] ?? (all[pr.key]?.botId === bot.id ? all[pr.key] : undefined)

@@ -172,7 +172,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ready
     if (!dataCenter.ready) throw new Error('資料中心目前無法使用（' + (dataCenter.error?.message || '未知原因') + '），無法匯出設定。')
     const get = async (key: string) => { try { return await store.get(key) } catch { return null } }
-    const text = buildExport(VERSION, getBase(), { prefs: await get(KEYS.prefs), repoColors: await get(KEYS.repoColors), layout: await get(KEYS.layout), dispatchBot: await get(KEYS.bot), repositoryLinks: await get(KEYS.links), onboarding: await get(KEYS.onboarding) })
+    const text = buildExport(VERSION, getBase(), { prefs: await get(KEYS.prefs), repoColors: await get(KEYS.repoColors), layout: await get(KEYS.layout), dispatchBot: await get(KEYS.bot), botRouting: await get(KEYS.routing), repositoryLinks: await get(KEYS.links), onboarding: await get(KEYS.onboarding) })
     if (input?.copy === false) return { text, copied: false, reason: '' }
     const copy = await writeSettingsExport(text)
     return { text, ...copy }
@@ -186,12 +186,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     let links = { usable: 0, skipped: 0, error: '' }
     if (d.repositoryLinks) try { const m = await associations.matchLinks(d.repositoryLinks); links = { usable: m.usable.length, skipped: m.skipped, error: '' } } catch (e) { links.error = (e as Error).message }
     const scopes = d.layout ? Object.values(d.layout) : []
+    // Bot IDs belong to one Orca install: those this Orca does not have are counted (they show as 「Bot 不存在」).
+    let known: Set<string> | null = null
+    if (d.botRouting || d.dispatchBot) try { known = new Set((await botDispatcher.bots()).map(b => b.id.toLowerCase())) } catch {}
+    let routingInfo: Record<string, unknown> | null = null
+    if (d.botRouting) {
+      await routing.load(true)
+      const list = Object.entries(d.botRouting.scopes), ids = new Set(list.flatMap(([, r]) => [...Object.values(r.projects), ...Object.values(r.repos).map(x => x.botId)]))
+      routingInfo = { collections: list.length, projects: list.reduce((n, [, r]) => n + Object.keys(r.projects).length, 0), repos: list.reduce((n, [, r]) => n + Object.keys(r.repos).length, 0),
+        skipped: d.botRouting.skipped, current: list.some(([k]) => k === scopeOf(getBase())), replaces: list.filter(([k]) => { const c = routing.get(k); return Object.keys(c.projects).length + Object.keys(c.repos).length > 0 }).length,
+        bots: ids.size, unknownBots: known ? [...ids].filter(id => !known!.has(id)).length : null, readable: routing.ready }
+    }
     return { ok: true, plugin: parsed.plugin, exportedAt: parsed.exportedAt, current: getBase(), parts: {
       connection: d.connection ? { url: d.connection, same: d.connection === getBase() } : null,
       prefs: d.prefs ? { favorites: Array.isArray(d.prefs.favorites) ? d.prefs.favorites.length : 0 } : null,
       repoColors: d.repoColors ? { repos: Object.values(d.repoColors).reduce((n: number, v: any) => n + (v && typeof v === 'object' ? Object.keys(v).length : 0), 0) } : null,
       layout: d.layout ? { collections: scopes.length, aliases: scopes.reduce((n, l) => n + Object.keys(l.aliases).length, 0), ordered: scopes.reduce((n, l) => n + (l.projects.length ? 1 : 0) + Object.keys(l.repos).length, 0) } : null,
-      dispatchBot: d.dispatchBot ? {} : null,
+      dispatchBot: d.dispatchBot ? { found: known ? known.has(d.dispatchBot) : null } : null,
+      botRouting: routingInfo,
       repositoryLinks: d.repositoryLinks ? { total: d.repositoryLinks.length, ...links } : null,
       onboarding: d.onboarding ? {} : null,
     } }
@@ -208,7 +220,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const step = async (part: Part, fn: () => Promise<unknown>) => { if (!want.has(part)) return; try { done[part] = await fn() ?? true } catch (e) { failed[part] = (e as Error).message || '未知錯誤' } }
     await step('connection', async () => { if (!d.connection || d.connection === getBase()) return false; await saveConnection(d.connection); return true })
     await step('layout', async () => d.layout ? layout.importScopes(d.layout, mergeScopes) : 0)
-    await step('dispatchBot', async () => { if (!d.dispatchBot) return false; await store.set(KEYS.bot, d.dispatchBot); return true })
+    // A Bot ID this Orca does not have is not written: the global default stays as it is (never another Bot).
+    await step('dispatchBot', async () => {
+      if (!d.dispatchBot) return false
+      let have: boolean
+      try { have = (await botDispatcher.bots()).some(b => b.id.toLowerCase() === d.dispatchBot) } catch { throw new Error('無法讀取 Orca 的 Bot 清單，未變更全域預設 Bot') }
+      if (!have) throw new Error('這台電腦的 Orca 沒有這個 Bot，未變更全域預設 Bot')
+      await store.set(KEYS.bot, d.dispatchBot); return true
+    })
+    await step('botRouting', async () => d.botRouting ? routing.importScopes(d.botRouting.scopes) : 0)
     await step('repositoryLinks', async () => { if (!d.repositoryLinks) return { imported: 0, skipped: 0 }; const r = await associations.importLinks(d.repositoryLinks, mergeLinks); engine.clearCaches(); return r })
     const panel: Record<string, unknown> = {}
     if (want.has('prefs') && d.prefs) panel.prefs = d.prefs
@@ -232,7 +252,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
     dispatcher: botDispatcher, settings: store,
     // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
-    route: async pr => { await routing.load(); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, '') : null },
+    route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.

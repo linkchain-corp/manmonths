@@ -81,7 +81,7 @@
       <div class="cardbody">
         <p class="hint">以 TFS 專案與存放庫的 ID 記錄，改名或改別名不影響。選「繼承」即恢復繼承。目前版本送 Bot 審核只送給全域預設 Bot：指定其他 Bot 的專案或存放庫，清單會標示「尚未支援派送」，不會改送其他 Bot。</p>
         <div class="routingbar"><input id="routingFilter" type="search" placeholder="篩選專案或存放庫" aria-label="篩選專案或存放庫" autocomplete="off"><button type="button" id="routingReload" class="btn small" title="重新向 TFS 讀取專案與存放庫">重新讀取</button></div>
-        <p id="routingStatus" class="muted" role="status"></p>
+        <p id="routingLimit" class="routinglimit" role="alert" hidden></p><p id="routingStatus" class="muted" role="status"></p>
         <ul id="routingList" class="routinglist" aria-label="專案與存放庫的預設 Bot"></ul>
       </div>
     </section>
@@ -180,7 +180,7 @@
     </div>
     </details><details class="settingsection card" id="transferSection" data-tone="violet"><summary><span class="cardicon"><span class="ic i-transfer" aria-hidden="true"></span></span><span class="cardtext"><strong>匯出及匯入設定</strong><small>換安裝方式或換電腦時帶走設定</small></span></summary>
     <div class="cardbody">
-    <p class="hint">把這台電腦的外掛設定帶到另一個安裝（例如從資料夾安裝改成 Git 安裝，或換電腦）。包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或任何密碼。</p>
+    <p class="hint">把這台電腦的外掛設定帶到另一個安裝（例如從資料夾安裝改成 Git 安裝，或換電腦）。包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、專案與存放庫的預設 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或任何密碼。</p>
     <div class="row"><button type="button" id="exportSettings" class="btn small">匯出（複製 JSON）</button><button type="button" id="exportFile" class="btn small" title="選擇存放位置，把設定存成 .json 檔">另存 JSON 檔…</button><span id="exportStatus" class="muted" role="status"></span></div>
     <details id="exportBox" hidden><summary>顯示匯出內容</summary><textarea id="exportText" class="tx-text" readonly rows="8" aria-label="匯出的設定 JSON"></textarea></details>
     <label for="importText" class="tx-label">匯入：貼上匯出的 JSON</label>
@@ -201,7 +201,7 @@
 <details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇已在 Orca 建立的 Bot。沒有 Bot 時，先在 Orca 新增 Bot，到「設定 → Soul 範本」複製參考範本貼到它的 SOUL.md，並確認 Bot 有 TFS 存取能力。外掛不會建立 Bot 或修改 SOUL.md。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>「派送中」請等待；「已送達 Bot」代表收到，並不代表審核完成。點清單列的 Bot 狀態標籤可直接開啟審核 chat（多個時開最後活動的），或查看 TFS 審核結果。出現新 Commit 時可再送複審。</li></ol><p>「全域預設 Bot」之外，可在「審核 Bot → 專案與存放庫的預設 Bot」為 TFS 專案或存放庫指定其他 Bot（存放庫 &gt; 專案 &gt; 全域，未指定時繼承）。本版送審只送給全域預設 Bot；預計由其他 Bot 審核的 PR 會標示「尚未支援派送」，不會改送。</p><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定</button> <button type="button" class="btn small" data-guide="soul">查看 Soul 範本</button></details>
 <details><summary>Orca 專案關聯（選用）</summary><p>預設「全部 TFS」可搜尋所有可讀取 PR。「Orca 專案」只查已關聯的存放庫；「目前 Workspace」只查目前工作區對應的存放庫。按「專案關聯」可偵測、手動選擇 TFS Project／Repository、解除及重新確認。名稱相同只作候選，多個候選需自行選擇。</p><p>沒有 Git Remote、非 TFS 或遠端專案可維持未關聯；不會禁止送審。找不到關聯時不會自動擴大範圍，可主動選「瀏覽全部 TFS」。開啟 Workspace 只開啟既有工作區，不建立 Worktree、切分支或啟動 Agent。</p><button type="button" class="btn small" data-guide="links">管理專案關聯</button></details>
 <details><summary>如何選擇效能模式</summary><p><b>平衡（建議）</b>：適合大多數人，保留少量記憶體快取，切換搜尋更順暢。<b>低資源</b>：同時開很多工具或記憶體吃緊時使用，少留快取，查詢可能較慢。<b>效能</b>：經常跨大量 PR 搜尋時使用，保留較多快取並使用較多記憶體。</p><p>三種模式都會查詢完整符合範圍，保留歷史搜尋；不會因省記憶體而省略舊 PR。快取只在記憶體，閒置會釋放。</p><button type="button" class="btn small" data-guide="performance">選擇快取模式</button></details>
-<details><summary>匯出／匯入設定（換安裝方式或換電腦）</summary><p>Orca 依安裝來源分開保存外掛資料，從資料夾安裝改成 Git 安裝（或換電腦）時，設定不會自動帶過去。先在舊的安裝開「設定 → 匯出／匯入設定」按「匯出（複製 JSON）」，或按「另存 JSON 檔…」選位置存成檔案；再到新的安裝貼上（或按「從檔案讀入…」選那個檔），按「預覽」、勾選項目後「確認匯入」。</p><p>包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或密碼。格式錯誤時不會變更任何設定；Orca 專案關聯只匯入這台電腦找得到的專案。</p></details>
+<details><summary>匯出／匯入設定（換安裝方式或換電腦）</summary><p>Orca 依安裝來源分開保存外掛資料，從資料夾安裝改成 Git 安裝（或換電腦）時，設定不會自動帶過去。先在舊的安裝開「設定 → 匯出／匯入設定」按「匯出（複製 JSON）」，或按「另存 JSON 檔…」選位置存成檔案；再到新的安裝貼上（或按「從檔案讀入…」選那個檔），按「預覽」、勾選項目後「確認匯入」。</p><p>包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、專案與存放庫的預設 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或密碼。格式錯誤時不會變更任何設定；Orca 專案關聯只匯入這台電腦找得到的專案。</p></details>
 <details id="helpStorage"><summary>資料儲存、備份與重新安裝</summary><p>外掛設定與 PR 審核歷程放在「資料中心」資料夾（預設 <code>%LOCALAPPDATA%\Orca-TFSPR</code>），與外掛安裝目錄分開；重新安裝或更新外掛不會刪除它。可在首次設定或「設定 → 一般設定 → 資料儲存」改到 D 槽、E 槽等其他本機資料夾，並可用「瀏覽…」選擇資料夾。</p><p>改位置時可選「搬移目前資料」（先複製、逐一驗證後才切換，原位置保留不刪除）、「建立空的資料中心」或「使用此位置已有的資料」；已有資料的資料夾不會被覆蓋或合併。審核 Bot 中繼執行中時不能切換，請先在 Bot 面板關閉中繼。</p><p>備份：關閉 Orca（或確認沒有進行中的審核）後，複製整個資料中心資料夾即可。重新安裝後，在首次設定選「使用既有資料中心」（或在「資料儲存」選原本的資料夾、「使用此位置已有的資料」）即可恢復設定與審核歷程；同一台電腦上通常會自動找到上次的位置。資料中心不含密碼或 Token；Bot 與 Orca 專案關聯以這台電腦的 Orca 為準。</p><button type="button" class="btn small" data-guide="storage">開啟資料儲存設定</button></details>
 <details id="helpTroubleshooting"><summary>常見問題與復原操作</summary><dl><dt>尚未設定</dt><dd>尚未填入 TFS Collection 時請先設定連線；尚未設定 Bot 只影響送審。</dd><dt>尚未關聯</dt><dd>在「專案關聯」手動選擇存放庫，或主動改用全部 TFS，不需完成關聯才能使用。</dd><dt>沒有 PR</dt><dd>只在成功查詢後表示目前條件無結果；先清除搜尋／篩選或改查全部狀態。</dd><dt>權限不足</dt><dd>401／403 請確認目前 Windows 帳號可讀取該 TFS Collection、Project 與 Repository，必要時聯絡管理員。</dd><dt>同步失敗</dt><dd>檢查網路、VPN、Collection 網址或 TFS 服務後按重試。仍有同範圍快取時會保留，資料可能不是最新，不代表沒有 PR。</dd><dt>中繼未啟動或閒置已結束</dt><dd>首次送審前、或中繼閒置 60 分鐘自行結束後都是正常狀態，送出時會自動啟動，不需另外啟動服務。</dd><dt>中繼異常或收件結果不明</dt><dd>先看 Bot chat 是否收到，別立即重送。於 Bot 面板重新檢查中繼；停止的已知分頁可關閉後重建；建立結果不明時先檢查多餘分頁再重設。重設不會自動重新送審。</dd></dl><button type="button" class="btn small" data-guide="connection">檢查連線設定</button></details>
 </div></details>

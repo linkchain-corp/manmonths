@@ -1948,7 +1948,7 @@ $('resetPrefs').onclick=async()=>{
 }
 // ---- v0.5.4 settings export / import ----------------------------------------------------------
 // The worker builds the export from storage and checks a pasted one completely before anything is written.
-const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'審核 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'首次設定已完成'}
+const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'全域預設 Bot',botRouting:'專案與存放庫的預設 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'首次設定已完成'}
 let importPending=''
 $('exportSettings').onclick=async()=>{
   const b=$('exportSettings');b.disabled=true;$('exportStatus').textContent='正在匯出…'
@@ -2001,7 +2001,8 @@ $('importPreview').onclick=async()=>{
     add('prefs','檢視、排序、分頁、快取模式、分組、篩選條件、收合狀態'+(p.prefs?.favorites?'，收藏 '+p.prefs.favorites+' 個專案':'')+'；會取代目前偏好')
     add('repoColors',p.repoColors?p.repoColors.repos+' 個存放庫的配色；會取代目前配色':'')
     add('layout',p.layout?p.layout.collections+' 個 Collection，別名 '+p.layout.aliases+' 個、自訂排序 '+p.layout.ordered+' 組；同一 Collection 會被取代':'')
-    add('dispatchBot','選定的審核 Bot（這台電腦找不到該 Bot 時，仍使用預設 Bot）')
+    if(p.dispatchBot)add('dispatchBot',p.dispatchBot.found===false?'這台電腦的 Orca 沒有這個 Bot，不會匯入；全域預設 Bot 維持不變':p.dispatchBot.found===null?'無法讀取 Orca 的 Bot 清單；匯入時再確認，找不到就不變更':'取代目前的全域預設 Bot',{checked:p.dispatchBot.found!==false,disabled:p.dispatchBot.found===false})
+    if(p.botRouting){const b=p.botRouting;add('botRouting',b.readable===false?'無法讀取目前的 Bot 關聯設定，不能匯入':b.collections+' 個 Collection：專案指定 '+b.projects+' 筆、存放庫指定 '+b.repos+' 筆'+(b.skipped?'，'+b.skipped+' 筆格式不正確會略過':'')+(b.replaces?'；'+b.replaces+' 個 Collection 已有設定，會被取代':'；同一 Collection 會被取代')+(b.unknownBots?'。其中 '+b.unknownBots+' 個 Bot 這台電腦沒有，對應項目會標示「Bot 不存在」且不會送審':'')+(b.current?'':'（不含目前的 Collection）'),{disabled:b.readable===false})}
     if(p.repositoryLinks){const l=p.repositoryLinks;add('repositoryLinks',l.error?'無法比對：'+l.error:l.usable?l.usable+' 筆對應這台電腦的 Orca 專案'+(l.skipped?'，'+l.skipped+' 筆找不到對應專案會略過':''):'共 '+l.total+' 筆，但這台電腦沒有對應的 Orca 專案（換電腦時關聯需重新設定）',{disabled:!!l.error||!l.usable})}
     add('onboarding','不再顯示首次設定')
     const ul=$('importParts')
@@ -2033,7 +2034,7 @@ $('importApply').onclick=async()=>{
     $('importStatus').textContent=(ok.length?'已匯入：'+ok.join('、')+'。':'')+(bad.length?' 未完成：'+bad.join('、')+'；其他項目不受影響。':'')
     if(!bad.length){$('importText').value=''}
     closeImportPlan()
-    await loadLayout();loadBots();if(lmVisible())loadInventory()
+    await loadLayout();loadBots();loadRouting();if(lmVisible())loadInventory()
     $('rows').replaceChildren();schedule(true,r.done.connection===true)
   }catch(e){$('importStatus').textContent='匯入失敗：'+(e.message||'未知錯誤')}
   finally{b.disabled=false}
@@ -2270,7 +2271,7 @@ async function loadBots(){
     $('botSummary').textContent=r.error?'無法讀取 Bot':bot?bot.name:'設定 Bot'
     if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
     $('botChip').classList.toggle('attention',attention||orcaLow)
-    $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':'尚未選擇審核 Bot，請從上方選單選擇；不影響 TFS 查詢。'
+    $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':(r.issue||'尚未選擇審核 Bot，請從上方選單選擇。')+'不影響 TFS 查詢。'
     paintSendButtons();showRelay(r.relay);if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
     paintBotState();renderIntro()
     if(lastPage)renderPage(lastPage)
@@ -2355,6 +2356,8 @@ async function sendToBot(row,confirm=false){
   repaint(row.key);refreshRelay()
   if(r&&r.state==='error'&&r.error&&r.error.code==='not_active')schedule(true)
   if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')showOrcaAlert(r.error.message)
+  // The worker found the panel's Bot or routing out of date: read both again, so what is shown is what it would send.
+  if(r&&r.state==='error'&&r.error&&/^bot_(changed|unset|missing|paused|global_|route_)/.test(r.error.code||'')){loadBots();loadRouting()}
   if(r&&r.state==='accepted')loadDispatch([row.key],true)
 }
 /** The guide card stays on the Bot page; it asks for attention only while no usable Bot exists. */
@@ -2657,10 +2660,10 @@ addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTime
 // ---- v0.7.1 Bot routing: global default (the Bot choice above), project and repository defaults -------------------
 // Stored by the worker per collection, by IDs only. The panel resolves repository > project > global with the same rule
 // as the worker; only the global default is sent to (the worker refuses any other), so a PR meant for another Bot says so.
-let routing={projects:{},repos:{}},routingError='',routeRevision=0
+let routing={projects:{},repos:{}},routingError='',routingWarning='',routeRevision=0
 const rtOpen=new Set()
 function setRouting(dto){
-  routing={projects:{...(dto?.projects||{})},repos:{...(dto?.repos||{})}};routingError=dto?.error||'';routeRevision++
+  routing={projects:{...(dto?.projects||{})},repos:{...(dto?.repos||{})}};routingError=dto?.error||'';routingWarning=dto?.warning||'';routeRevision++
   renderRouting();if(lastPage)renderPage(lastPage);if(det)renderDetail()
 }
 async function loadRouting(){try{setRouting(await bridge.request('botRouting.get'))}catch(e){routingError=e.message||'讀取失敗';renderRouting()}}
@@ -2720,7 +2723,8 @@ function renderRouting(){
   setCardState('routingState',c.bad?'bad':c.projects+c.repos?'ok':'none',c.bad?c.bad+' 個異常':c.projects+c.repos?'個別指定 '+(c.projects+c.repos):'全部繼承全域')
   if(managementPage!=='botPanel')return
   const list=$('routingList'),status=$('routingStatus')
-  if(routingError){status.textContent='無法讀取 Bot 關聯設定：'+routingError;list.replaceChildren();return}
+  $('routingLimit').hidden=!routingWarning;$('routingLimit').textContent=routingWarning
+  if(routingError){status.textContent=/^無法讀取 Bot 關聯設定/.test(routingError)?routingError:'無法讀取 Bot 關聯設定：'+routingError;list.replaceChildren();return}
   if(!inv.projects){status.textContent=inv.loading?'正在讀取 TFS 專案與存放庫…':inv.error?'無法讀取專案清單：'+inv.error:'';list.replaceChildren();return}
   const filter=$('routingFilter').value.trim().toLowerCase(),gName=botId?botName(botId):'未設定'
   const known=new Set(inv.projects.map(p=>p.id.toLowerCase()))

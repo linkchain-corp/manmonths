@@ -375,7 +375,9 @@ function dispatchHarness(over: any = {}) {
   }
   let now = Date.parse('2026-12-04T10:00:00Z')
   registerBotDispatch(orca, { findRow: key => key === row.key ? row : undefined, fetchFresh: async () => { state.fetches++; if (state.failFetch) throw new Error('TFS HTTP 503'); return { ...fresh } } }, { dispatcher, sleep: async () => { await new Promise(r => setTimeout(r, 1)) }, resultWaitMs: 5000, now: () => now })
-  return { handlers, store, row, fresh, state, dispatcher, send: (input: any) => handlers.get('dispatch.send')!(input), tick: (ms: number) => { now += ms } }
+  // v0.7.1: the worker sends only to the saved global default Bot; `as` saves that choice first, as the panel does.
+  const send = async (input: any, as?: string) => { if (as) await handlers.get('bot.select')!({ botId: as }); return handlers.get('dispatch.send')!(input) }
+  return { handlers, store, row, fresh, state, dispatcher, send, tick: (ms: number) => { now += ms } }
 }
 
 test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats, in-flight is busy', async () => {
@@ -431,22 +433,23 @@ test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats,
 test('different Bots review independently and switching back retains each Bot confirmation history', async () => {
   const other = '11111111-1111-4111-8111-111111111111'
   const h = dispatchHarness({
+    bots: async () => [{ id: BOT, name: '原 Bot', paused: false }, { id: other, name: '同事 Bot', paused: false }],
     resolveBot: async (id: string) => ({ id, name: id === BOT ? '原 Bot' : '同事 Bot', paused: false }),
     chats: async () => [],
   })
-  assert.equal((await h.send({ key: h.row.key, botId: BOT })).state, 'accepted')
+  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'accepted')
   assert.equal(h.state.queued[0].allowRepeat, false)
-  assert.equal((await h.send({ key: h.row.key, botId: other })).state, 'accepted')
+  assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
   assert.equal(h.state.queued[1].allowRepeat, false)
-  const original = await h.send({ key: h.row.key, botId: BOT })
+  const original = await h.send({ key: h.row.key, botId: BOT }, BOT)
   assert.equal(original.state, 'confirm')
   assert.equal(original.reasons[0].includes('原 Bot'), true)
   assert.equal(original.reasons[0].includes(BOT), true)
   assert.equal(h.state.queued.length, 2)
-  const colleague = await h.send({ key: h.row.key, botId: other })
+  const colleague = await h.send({ key: h.row.key, botId: other }, other)
   assert.equal(colleague.state, 'confirm')
   assert.equal(colleague.reasons[0].includes('同事 Bot'), true)
-  assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true })).state, 'accepted')
+  assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true }, BOT)).state, 'accepted')
   assert.equal(h.state.queued[2].allowRepeat, true)
   assert.equal(h.state.queued[2].botId, BOT)
 })
@@ -550,12 +553,13 @@ test('same PR reviewed again: the newer request owns the PR state; a late result
 })
 
 test('legacy dispatch records only warn for their own Bot', async () => {
-  const h = dispatchHarness({ chats: async () => [], resolveBot: async (id: string) => ({ id, name: 'Bot', paused: false }) })
+  const other = '11111111-1111-4111-8111-111111111111'
+  const h = dispatchHarness({ chats: async () => [], bots: async () => [{ id: BOT, name: 'Bot', paused: false }, { id: other, name: 'Bot 2', paused: false }], resolveBot: async (id: string) => ({ id, name: 'Bot', paused: false }) })
   const old = { prKey: h.row.key, botId: BOT, botName: '舊 Bot', state: 'accepted', at: '2026-12-04T09:00:00Z', updatedAt: '2026-12-04T09:00:00Z', sha: h.row.sourceCommit, requestId: 'old' }
   h.store.set('dispatchLedger', { [h.row.key]: old })
-  assert.equal((await h.send({ key: h.row.key, botId: BOT })).state, 'confirm')
-  assert.equal((await h.send({ key: h.row.key, botId: '11111111-1111-4111-8111-111111111111' })).state, 'accepted')
-  assert.equal((await h.send({ key: h.row.key, botId: BOT })).state, 'confirm')
+  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
+  assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
+  assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
 })
 
 test('worker dispatch: drafts ask first; a failed re-read sends nothing', async () => {

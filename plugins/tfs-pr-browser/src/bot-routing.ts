@@ -21,16 +21,21 @@ export const ROUTING_LIMITS = { projects: 2000, repos: 5000, scopes: 20 }
 export type Routing = { projects: Record<string, string>; repos: Record<string, { projectId: string; botId: string }> }
 export type RouteSource = 'repo' | 'project' | 'global' | 'none'
 export type Route = { botId: string; source: RouteSource; projectBotId: string; repoBotId: string }
-export type RoutingDto = Routing & { scope: string; loaded: boolean; error: string }
+export type RoutingDto = Routing & { scope: string; loaded: boolean; error: string; warning: string; counts: RoutingCounts; limits: typeof ROUTING_LIMITS }
+export type RoutingCounts = { scopes: number; projects: number; repos: number }
 
 export const emptyRouting = (): Routing => ({ projects: {}, repos: {} })
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
+const scopeKeyOk = (k: string) => !!k && k.length <= 400
 
-/** One collection's choices: lower-case GUIDs only; anything malformed is dropped, the rest kept as written. */
+/**
+ * One collection's choices: lower-case GUIDs only; malformed entries are skipped for resolving. Nothing is truncated
+ * here: a stored document over the limits is still read completely (see BotRoutingStore for how it is written).
+ */
 export function routingOf(raw: unknown): Routing {
   const out = emptyRouting(), o = isObj(raw) ? raw : {}
-  if (isObj(o.projects)) for (const [k, v] of Object.entries(o.projects).slice(0, ROUTING_LIMITS.projects)) { const p = lower(k), b = lower(v); if (GUID.test(p) && GUID.test(b)) out.projects[p] = b }
-  if (isObj(o.repos)) for (const [k, v] of Object.entries(o.repos).slice(0, ROUTING_LIMITS.repos)) {
+  if (isObj(o.projects)) for (const [k, v] of Object.entries(o.projects)) { const p = lower(k), b = lower(v); if (GUID.test(p) && GUID.test(b)) out.projects[p] = b }
+  if (isObj(o.repos)) for (const [k, v] of Object.entries(o.repos)) {
     const r = lower(k), p = lower(isObj(v) ? v.projectId : ''), b = lower(isObj(v) ? v.botId : '')
     if (GUID.test(r) && GUID.test(p) && GUID.test(b)) out.repos[r] = { projectId: p, botId: b }
   }
@@ -38,8 +43,20 @@ export function routingOf(raw: unknown): Routing {
 }
 export function routingStoreOf(raw: unknown): Record<string, Routing> {
   const scopes: Record<string, Routing> = {}, s = isObj(raw) && isObj(raw.scopes) ? raw.scopes : {}
-  for (const [k, v] of Object.entries(s).slice(0, ROUTING_LIMITS.scopes)) if (k && k.length <= 400) scopes[k] = routingOf(v)
+  for (const [k, v] of Object.entries(s)) if (scopeKeyOk(k)) scopes[scopeOf(k)] = routingOf(v)
   return scopes
+}
+/** Collections and the largest per-collection counts of a set of choices. */
+export function routingCounts(scopes: Record<string, Routing>): RoutingCounts {
+  const all = Object.values(scopes)
+  return { scopes: all.length, projects: Math.max(0, ...all.map(r => Object.keys(r.projects).length)), repos: Math.max(0, ...all.map(r => Object.keys(r.repos).length)) }
+}
+/** Why a set of choices is over the limits, or ''. */
+export function overLimit(c: RoutingCounts): string {
+  if (c.scopes > ROUTING_LIMITS.scopes) return 'Collection 數（' + c.scopes + '）超過上限 ' + ROUTING_LIMITS.scopes + ' 個'
+  if (c.projects > ROUTING_LIMITS.projects) return '單一 Collection 的專案指定（' + c.projects + '）超過上限 ' + ROUTING_LIMITS.projects + ' 筆'
+  if (c.repos > ROUTING_LIMITS.repos) return '單一 Collection 的存放庫指定（' + c.repos + '）超過上限 ' + ROUTING_LIMITS.repos + ' 筆'
+  return ''
 }
 
 /**
@@ -55,8 +72,16 @@ export function resolveRoute(r: Routing, projectId: string, repoId: string, glob
 }
 
 type Storage = { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
+/**
+ * The stored choices. Reading never truncates: a document over the limits (written by hand or by another tool) is read
+ * completely and still resolves, and the settings page shows a warning. Writing changes only the one entry it is about
+ * and keeps everything else of the stored document exactly as it was (other collections, malformed or unknown entries,
+ * other fields), so nothing is lost silently. An entry that would add a collection, a project choice or a repository
+ * choice beyond a limit is refused with the reason; changing or removing an existing choice is always allowed.
+ */
 export class BotRoutingStore {
   private scopes: Record<string, Routing> = {}
+  private doc: Record<string, any> = {}
   private loaded = false
   private loading: Promise<void> | null = null
   private chain: Promise<unknown> = Promise.resolve()
@@ -67,18 +92,28 @@ export class BotRoutingStore {
     if (this.loaded && !force) return Promise.resolve()
     if (this.loading) return this.loading
     this.loading = (async () => {
-      try { this.scopes = routingStoreOf(await this.storage.get(ROUTING_KEY)); this.loaded = true; this.error = '' }
+      try { const raw = await this.storage.get(ROUTING_KEY); this.doc = isObj(raw) ? raw : {}; this.scopes = routingStoreOf(this.doc); this.loaded = true; this.error = '' }
       catch (e) { this.loaded = false; this.error = '無法讀取 Bot 關聯設定：' + ((e as Error).message || '未知錯誤') }
       finally { this.loading = null }
     })()
     return this.loading
   }
   get(scope: string): Routing { return this.scopes[scopeOf(scope)] ?? emptyRouting() }
-  dto(scope: string): RoutingDto { const r = this.get(scope); return { projects: { ...r.projects }, repos: { ...r.repos }, scope: scopeOf(scope), loaded: this.loaded, error: this.error } }
+  counts(): RoutingCounts { return routingCounts(this.scopes) }
+  /** All collections' choices (valid entries only), for the settings export. */
+  all(): Record<string, Routing> { return JSON.parse(JSON.stringify(this.scopes)) }
+  dto(scope: string): RoutingDto {
+    const r = this.get(scope), counts = this.counts(), over = overLimit(counts)
+    return { projects: { ...r.projects }, repos: { ...r.repos }, scope: scopeOf(scope), loaded: this.loaded, error: this.error, counts, limits: ROUTING_LIMITS,
+      warning: over ? '已儲存的 Bot 關聯：' + over + '。既有設定全部保留並照常生效，但無法再新增；可先恢復繼承部分項目。' : '' }
+  }
   route(scope: string, projectId: string, repoId: string, globalId: string): Route { return resolveRoute(this.get(scope), projectId, repoId, globalId) }
+  private serial<T>(run: () => Promise<T>): Promise<T> { const p = this.chain.then(run, run); this.chain = p.catch(() => {}); return p }
+  /** The stored scope object whose key is this collection (any letter case), if any. */
+  private rawKey(key: string) { const scopes = isObj(this.doc.scopes) ? this.doc.scopes : {}; return Object.keys(scopes).find(k => scopeKeyOk(k) && scopeOf(k) === key) }
   /**
    * Sets or clears (botId '' / null) one choice. Refused while the stored choices cannot be read, so they are never
-   * replaced by an empty set. Writes are serialized; each one writes the whole document.
+   * replaced by an empty set. Writes are serialized.
    */
   set(scope: string, input: { level?: unknown; projectId?: unknown; repoId?: unknown; botId?: unknown }): Promise<RoutingDto> {
     const level = input?.level, projectId = lower(input?.projectId), repoId = lower(input?.repoId), botId = lower(input?.botId ?? '')
@@ -87,24 +122,53 @@ export class BotRoutingStore {
     if (!GUID.test(projectId)) return bad('無效的專案 ID')
     if (level === 'repo' && !GUID.test(repoId)) return bad('無效的存放庫 ID')
     if (botId && !GUID.test(botId)) return bad('Bot ID 格式不正確')
-    const run = async () => {
-      await this.load()
+    return this.serial(async () => {
+      await this.load(true)
       if (!this.loaded) throw new Error(this.error || 'Bot 關聯設定尚未讀取完成，未儲存。')
       const key = scopeOf(scope)
       if (!key) throw new Error('尚未設定 TFS Collection，無法儲存 Bot 關聯。')
-      const cur = this.get(key), next: Routing = { projects: { ...cur.projects }, repos: { ...cur.repos } }
-      if (level === 'project') { if (botId) next.projects[projectId] = botId; else delete next.projects[projectId] }
-      else { if (botId) next.repos[repoId] = { projectId, botId }; else delete next.repos[repoId] }
-      if (JSON.stringify(next) === JSON.stringify(cur)) return this.dto(key)
-      if (Object.keys(next.projects).length > ROUTING_LIMITS.projects || Object.keys(next.repos).length > ROUTING_LIMITS.repos) throw new Error('Bot 關聯設定已達上限，未儲存。')
-      const scopes = { ...this.scopes, [key]: next }
-      await this.storage.set(ROUTING_KEY, { version: 1, scopes })
-      this.scopes = scopes
+      const cur = this.get(key), id = level === 'project' ? projectId : repoId
+      const has = level === 'project' ? id in cur.projects : id in cur.repos
+      const same = level === 'project' ? (cur.projects[id] || '') === botId : (botId ? cur.repos[id]?.botId === botId && cur.repos[id]?.projectId === projectId : !has)
+      if (same) return this.dto(key)
+      if (botId && !has) {
+        const limit = (m: string) => Object.assign(new Error('Bot 關聯設定已達上限（' + m + '），未儲存。既有設定未變更。'), { code: 'limit' })
+        if (!(key in this.scopes) && Object.keys(this.scopes).length >= ROUTING_LIMITS.scopes) throw limit('最多 ' + ROUTING_LIMITS.scopes + ' 個 Collection')
+        if (level === 'project' && Object.keys(cur.projects).length >= ROUTING_LIMITS.projects) throw limit('每個 Collection 最多 ' + ROUTING_LIMITS.projects + ' 個專案指定')
+        if (level === 'repo' && Object.keys(cur.repos).length >= ROUTING_LIMITS.repos) throw limit('每個 Collection 最多 ' + ROUTING_LIMITS.repos + ' 個存放庫指定')
+      }
+      // Only this entry changes; everything else of the stored document is written back as it was read.
+      const doc = JSON.parse(JSON.stringify(this.doc)), scopes = isObj(doc.scopes) ? doc.scopes : {}, rk = this.rawKey(key) ?? key
+      const sc = isObj(scopes[rk]) ? scopes[rk] : {}, field = level === 'project' ? 'projects' : 'repos', map = isObj(sc[field]) ? sc[field] : {}
+      for (const k of Object.keys(map)) if (lower(k) === id) delete map[k]
+      if (botId) map[id] = level === 'project' ? botId : { projectId, botId }
+      sc[field] = map; scopes[rk] = sc; doc.scopes = scopes; doc.version = 1
+      await this.storage.set(ROUTING_KEY, doc)
+      this.doc = doc; this.scopes = routingStoreOf(doc)
       this.onChange(key)
       return this.dto(key)
-    }
-    const p = this.chain.then(run, run)
-    this.chain = p.catch(() => {})
-    return p
+    })
+  }
+  /**
+   * Settings import: each imported collection replaces that collection's choices; other collections stay as stored.
+   * Refused as a whole (nothing written) when it would go over a limit. Returns the number of collections written.
+   */
+  importScopes(incoming: Record<string, Routing>): Promise<number> {
+    return this.serial(async () => {
+      await this.load(true)
+      if (!this.loaded) throw new Error(this.error || 'Bot 關聯設定尚未讀取完成，未匯入。')
+      const clean = routingStoreOf({ scopes: incoming }), keys = Object.keys(clean)
+      if (!keys.length) return 0
+      const next = { ...this.scopes, ...clean }, over = overLimit(routingCounts(next))
+      if (over && !overLimit(this.counts())) throw Object.assign(new Error('匯入後 Bot 關聯：' + over + '，未匯入。既有設定未變更。'), { code: 'limit' })
+      if (over) throw Object.assign(new Error('目前已儲存的 Bot 關聯：' + overLimit(this.counts()) + '，先恢復繼承部分項目後再匯入。未匯入。'), { code: 'limit' })
+      const doc = JSON.parse(JSON.stringify(this.doc)), scopes = isObj(doc.scopes) ? doc.scopes : {}
+      for (const k of keys) { const rk = this.rawKey(k); if (rk && rk !== k) delete scopes[rk]; scopes[k] = clean[k] }
+      doc.scopes = scopes; doc.version = 1
+      await this.storage.set(ROUTING_KEY, doc)
+      this.doc = doc; this.scopes = routingStoreOf(doc)
+      for (const k of keys) this.onChange(k)
+      return keys.length
+    })
   }
 }

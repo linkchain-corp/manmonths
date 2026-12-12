@@ -1,5 +1,6 @@
 import { GUID, lower, parseBase } from './core'
 import { layoutStoreOf, LAYOUT_KEY, type Layout } from './layout'
+import { ROUTING_KEY, routingOf, overLimit, routingCounts, type Routing } from './bot-routing'
 
 /**
  * v0.5.4 settings export / import (JSON text the user copies and pastes).
@@ -13,8 +14,8 @@ import { layoutStoreOf, LAYOUT_KEY, type Layout } from './layout'
 export const EXPORT_FORMAT = 'orca-tfs-pr-settings'
 export const EXPORT_VERSION = 1
 export const IMPORT_MAX_CHARS = 1_000_000
-export const KEYS = { prefs: 'prefs', repoColors: 'repoColors.v3', layout: LAYOUT_KEY, bot: 'dispatchBot', links: 'repositoryLinks.v1', onboarding: 'onboarding.v1.dismissed' } as const
-export const PARTS = ['connection', 'prefs', 'repoColors', 'layout', 'dispatchBot', 'repositoryLinks', 'onboarding'] as const
+export const KEYS = { prefs: 'prefs', repoColors: 'repoColors.v3', layout: LAYOUT_KEY, bot: 'dispatchBot', links: 'repositoryLinks.v1', onboarding: 'onboarding.v1.dismissed', routing: ROUTING_KEY } as const
+export const PARTS = ['connection', 'prefs', 'repoColors', 'layout', 'dispatchBot', 'botRouting', 'repositoryLinks', 'onboarding'] as const
 export type Part = typeof PARTS[number]
 export type Link = { projectId: string; hostId: string | null; collection: string; tfsProjectId: string; repoId: string; source: 'manual' | 'auto' | 'none' }
 export type ImportData = {
@@ -23,6 +24,8 @@ export type ImportData = {
   repoColors?: Record<string, unknown>
   layout?: Record<string, Layout>
   dispatchBot?: string
+  /** v0.7.1: project / repository default Bots per collection (IDs only), and how many malformed entries were left out. */
+  botRouting?: { scopes: Record<string, Routing>; skipped: number }
   repositoryLinks?: Link[]
   onboarding?: boolean
 }
@@ -45,8 +48,30 @@ export function linksOf(raw: unknown): Link[] {
   return out
 }
 
+/**
+ * v0.7.1 Bot routing in an export: collection URL (as the store keys it) → { projects: {projectId: botId},
+ * repos: {repoId: {projectId, botId}} }. `strict` (import): the shape must be right and the counts within the limits,
+ * or the whole text is refused; malformed single entries are left out and counted.
+ */
+export function routingPartOf(raw: unknown, strict: boolean): { scopes: Record<string, Routing>; skipped: number } | string {
+  if (!isObj(raw) || !isObj(raw.scopes)) return 'Bot 關聯設定格式不正確。'
+  const scopes: Record<string, Routing> = {}
+  let skipped = 0
+  for (const [k, v] of Object.entries(raw.scopes)) {
+    const key = lower(k).replace(/\/+$/, '')
+    if (!key || key.length > 400 || !/^https?:\/\//.test(key)) { if (strict) return 'Bot 關聯設定的 Collection 網址不正確。'; continue }
+    if (!isObj(v) || (v.projects !== undefined && !isObj(v.projects)) || (v.repos !== undefined && !isObj(v.repos))) { if (strict) return 'Bot 關聯設定格式不正確（' + key + '）。'; continue }
+    const r = routingOf(v)
+    skipped += Object.keys(v.projects ?? {}).length - Object.keys(r.projects).length + Object.keys(v.repos ?? {}).length - Object.keys(r.repos).length
+    if (Object.keys(r.projects).length || Object.keys(r.repos).length) scopes[key] = r
+  }
+  const over = overLimit(routingCounts(scopes))
+  if (over && strict) return 'Bot 關聯設定：' + over + '，無法匯入。'
+  return { scopes, skipped }
+}
+
 /** The export document. `values`: the stored values by part (null/absent parts are left out). */
-export function buildExport(version: string, base: string, values: { prefs?: unknown; repoColors?: unknown; layout?: unknown; dispatchBot?: unknown; repositoryLinks?: unknown; onboarding?: unknown }, now = new Date()): string {
+export function buildExport(version: string, base: string, values: { prefs?: unknown; repoColors?: unknown; layout?: unknown; dispatchBot?: unknown; botRouting?: unknown; repositoryLinks?: unknown; onboarding?: unknown }, now = new Date()): string {
   const doc: Record<string, unknown> = { format: EXPORT_FORMAT, version: EXPORT_VERSION, plugin: version, exportedAt: now.toISOString() }
   if (base) doc.connection = { tfsCollectionUrl: base }
   if (isObj(values.prefs)) doc.prefs = values.prefs
@@ -54,6 +79,8 @@ export function buildExport(version: string, base: string, values: { prefs?: unk
   const scopes = layoutStoreOf(values.layout)
   if (Object.keys(scopes).length) doc.layout = { version: 1, scopes }
   if (typeof values.dispatchBot === 'string' && UUID.test(values.dispatchBot)) doc.dispatchBot = values.dispatchBot
+  const routing = isObj(values.botRouting) ? routingPartOf(values.botRouting, false) : null
+  if (routing && typeof routing === 'object' && Object.keys(routing.scopes).length) doc.botRouting = { version: 1, scopes: routing.scopes }
   const links = linksOf(values.repositoryLinks)
   if (links.length) doc.repositoryLinks = links
   if (values.onboarding === true) doc.onboardingDismissed = true
@@ -82,6 +109,13 @@ export function parseExport(text: unknown): Parsed {
     if (Object.keys(scopes).length) data.layout = scopes
   }
   if (doc.dispatchBot !== undefined) { if (typeof doc.dispatchBot !== 'string' || !UUID.test(doc.dispatchBot)) return { ok: false, error: '審核 Bot 格式不正確。' }; data.dispatchBot = doc.dispatchBot.toLowerCase() }
+  // Absent in exports before v0.7.1: then nothing about Bot routing is imported or changed.
+  if (doc.botRouting !== undefined) {
+    if (!isObj(doc.botRouting) || (doc.botRouting.version !== undefined && doc.botRouting.version !== 1)) return { ok: false, error: 'Bot 關聯設定格式不正確。' }
+    const r = routingPartOf(doc.botRouting, true)
+    if (typeof r === 'string') return { ok: false, error: r }
+    if (Object.keys(r.scopes).length) data.botRouting = r
+  }
   if (doc.repositoryLinks !== undefined) {
     if (!Array.isArray(doc.repositoryLinks)) return { ok: false, error: 'Orca 專案關聯格式不正確。' }
     const links = linksOf(doc.repositoryLinks)

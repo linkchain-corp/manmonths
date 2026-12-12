@@ -1023,3 +1023,4 @@ html.light{--t-blue:#0969da;--t-teal:#0f7b75;--t-violet:#8250df;--t-amber:#9a670
 @media(prefers-reduced-motion:reduce){.backbtn svg{transition:none}.backbtn:hover svg{transform:none}}
 /* A single-choice picker in a settings card matches its field: no longer clipped by the card, it must not run off a narrow panel either. */
 .card .combo>.picker-options:not(.multi){width:auto;max-width:none}
+.routinglimit{margin:0 0 6px;padding:6px 10px;border:1px solid color-mix(in srgb,var(--warn) 55%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--warn) 12%,transparent);font-size:12px;line-height:1.45}
