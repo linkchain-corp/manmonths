@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { writeClipboard, writeSettingsExport, writeSoulTemplate } from './clipboard'
+import { writeClipboard, writeSettingsExport, writeSoulTemplate, writeSkillSnippet } from './clipboard'
 import { registerBotDispatch } from './bot-dispatch'
 import { loadSoulTemplates } from './soul'
 import { BotRoutingStore } from './bot-routing'
@@ -12,7 +12,8 @@ import { createReviewCounter } from './review-count'
 import { Associations } from './associations'
 import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
-import { createOrcaCli } from './orca-cli'
+import { createOrcaCli, cliWorkDir } from './orca-cli'
+import { createSkillManager, loadOfficial, skillUseFor, SOUL_SNIPPET, STATE_TEXT, type SkillPackage } from './skill-manager'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
 import { listFolders } from './folders'
@@ -21,7 +22,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.7.2'
+export const VERSION = '0.7.3'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -253,12 +254,46 @@ export default function activate(orca: OrcaWorkerApi): void {
   const botDispatcher = createDispatcher({ historyTarget: () => dataCenter.historyTarget() })
   // v0.7.2: one Orca CLI module for every Bot call (dispatch, tracking, settings checks).
   const orcaCli = createOrcaCli()
+  // v0.7.3: the official shared review Skill (one release resource in the plugin; installed per Bot on request).
+  let official: SkillPackage | null = null
+  const officialSkill = () => official ??= loadOfficial()
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
     dispatcher: botDispatcher, settings: store, cli: orcaCli, log: m => orca.log(m),
+    skillOf: (bot, home) => { try { return skillUseFor(bot.id, home, officialSkill()) } catch { return { state: 'fallback', status: 'unknown' } } },
     // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   stopTasks = () => dispatcher.engine.stop()
+  let wtCache: { at: number; value: ReturnType<typeof orcaCli.worktrees> } | null = null
+  const skills = createSkillManager({
+    bots: () => orcaCli.bots(),
+    // The Bot Home as Orca lists it: exactly one local, unarchived botHome workspace with this Bot's name.
+    homeOf: async bot => {
+      // One `worktree ps` serves a whole list read (a few seconds); every install still re-reads it.
+      if (!wtCache || Date.now() - wtCache.at > 3000) wtCache = { at: Date.now(), value: orcaCli.worktrees() }
+      let w
+      try { w = await wtCache.value } catch (e) { wtCache = null; throw e }
+      const homes = w.list.filter((x: any) => x && x.botHome === true && typeof x.bot === 'string' && x.bot.toLowerCase() === bot.name.toLowerCase() && (x.hostId === undefined || x.hostId === 'local') && x.isArchived !== true && typeof x.path === 'string' && x.path)
+      if (homes.length !== 1) return { ok: false as const, code: homes.length ? 'home_ambiguous' : 'home_missing', message: homes.length ? '這個 Bot 有多個 Home 工作區，無法確認 Bot 資料夾。' : w.truncated ? 'Orca 工作區清單過長，找不到這個 Bot 的資料夾。' : 'Orca 沒有列出這個 Bot 的本機資料夾（Bot Home）。' }
+      return { ok: true as const, path: String(homes[0].path) }
+    },
+    busy: async botId => (await dispatcher.engine.active()).filter(t => String(t.botId).toLowerCase() === botId && (t.task !== 'needs_attention' || t.watch)).length,
+    workDir: cliWorkDir(), official: officialSkill, log: m => orca.log(m),
+  })
+  // Orca accepts only strict JSON from a handler: fields left `undefined` (e.g. no backup) would make it reject the whole
+  // answer, so every Skill answer goes through one JSON round trip.
+  const plain = <T,>(v: T): T => JSON.parse(JSON.stringify(v ?? null))
+  const skillError = (e: unknown) => ({ ok: false, error: { code: String((e as any)?.code || 'skills_failed'), message: String((e as any)?.message || e).slice(0, 300) } })
+  orca.panels.handle('skills.list', async () => { try { return plain({ ok: true, ...(await skills.list()), states: STATE_TEXT, soulSnippet: SOUL_SNIPPET }) } catch (e) { let info = null; try { info = skills.officialInfo() } catch {} return plain({ ...skillError(e), official: info, bots: [], states: STATE_TEXT, soulSnippet: SOUL_SNIPPET }) } })
+  orca.panels.handle('skills.apply', async (input: any) => {
+    const items = Array.isArray(input?.items) ? input.items.slice(0, 100).map((x: any) => ({ botId: String(x?.botId ?? ''), expect: typeof x?.expect === 'string' ? x.expect : undefined, confirm: x?.confirm === true })) : []
+    if (!items.length) return plain({ ok: false, results: [], error: { code: 'invalid_params', message: '沒有選擇 Bot。' } })
+    wtCache = null
+    try { return plain({ ok: true, ...(await skills.applyMany(items)) }) } catch (e) { return plain({ ...skillError(e), results: [] }) }
+  })
+  orca.panels.handle('clipboard.writeSkillSnippet', async () => writeSkillSnippet())
+  orca.panels.handle('skills.diff', async (input: any) => { try { return plain(await skills.diff(String(input?.botId ?? ''))) } catch (e) { return plain({ ok: false, message: String((e as any)?.message || e) }) } })
+  orca.panels.handle('skills.export', async (input: any) => { try { return plain(skills.exportPackage(String(input?.path ?? '').slice(0, 400))) } catch (e) { return plain({ ok: false, message: String((e as any)?.message || e) }) } })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.
   // Files of a request are removed only when the review history already holds all of its data (checked per request,

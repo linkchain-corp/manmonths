@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync, renameSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { CliError, newOperationId, resolveBotTarget, UUID, READ_LIMIT_MAX, type OrcaCli } from './orca-cli'
-import { reviewBrief, homeBrief, findResult, findDelegation, briefState, holdsBrief, homeMark, chatTitle, roundOf, BRIEF_MAX, type ReviewKind, type Entry } from './review-protocol'
+import { reviewBrief, homeBrief, findResult, findDelegation, briefState, holdsBrief, homeMark, chatTitle, roundOf, BRIEF_MAX, type ReviewKind, type Entry, type SkillUse } from './review-protocol'
 
 /**
  * v0.7.2 review task engine: Worker → Orca CLI → Bot chat → tracking and validation → SQLite.
@@ -55,6 +55,10 @@ export type CliTask = {
   /** Home mode: the child request ID Home Chat reported, and whether Orca linked it to the child chat. */
   delegatedRequestId?: string; delegationCheck?: 'linked' | 'request_unlinked'
   shaCheck?: ShaCheck
+  /** v0.7.3: the official Skill as found in the Bot home at preflight (decides the brief text; never "loaded"). */
+  skill?: SkillUse
+  /** v0.7.3 optional status fields the Bot reported (recorded only, never trusted for validation). */
+  skillReported?: string; reviewType?: string
   lastWait?: { at: string; status: string; outcome?: string }; lastError?: { at: string; code: string; message: string }
   attempts: Attempts
   turnDoneAt?: string; deliveredAt?: string; trackFrom?: string; nextAt?: string; watch?: boolean; recovering?: boolean; duplicates?: number; foreign?: number
@@ -78,6 +82,8 @@ export type TaskDeps = {
   prVersion: (task: CliTask) => Promise<{ sourceSha: string; targetSha: string } | null>
   /** A reason no send may start now (data center switching), or ''. */
   paused: () => string
+  /** v0.7.3: the official Skill in this Bot's home (read from disk at preflight); absent = brief as in v0.7.2. */
+  skillOf?: (bot: { id: string; name: string }, homePath: string) => SkillUse | Promise<SkillUse>
   briefDir: string
   now?: () => number
   log?: (m: string) => void
@@ -151,26 +157,44 @@ const clean = (v: unknown): any => JSON.parse(JSON.stringify(v ?? null))
  * unverified review (the history then never counts it as the current version), unless its known half contradicts.
  */
 export type ShaVerdict = { ok: true; check: ShaCheck } | { ok: false; code: 'sha_mismatch' | 'sha_unverified'; detail: string } | { ok: 'tfs' }
+/**
+ * v0.7.3: a task sent without a Target SHA no longer passes on its Source alone. Whenever the Bot reports a Target or
+ * TFS can give one now, TFS decides: the reported pair must be the PR's current pair (a full Target confirmed by TFS);
+ * a report missing one half is saved unverified (`missing`, never the current version). Only when TFS gives no Target
+ * now either (an older TFS) does the Source alone identify the version (`source_only`, as before).
+ */
 export function shaVerdict(review: { sourceSha: string | null; targetSha: string | null }, sent: { sha?: string; targetSha?: string }, current?: { sourceSha: string; targetSha: string } | null): ShaVerdict {
   const was = { s: lower(sent.sha), t: lower(sent.targetSha) }, got = { s: lower(review.sourceSha), t: lower(review.targetSha) }
-  const legacy = !was.t
   const now = current === undefined ? undefined : current && lower(current.sourceSha) ? { s: lower(current.sourceSha), t: lower(current.targetSha) } : null
-  // A pair equals a known version; a version without a Target SHA (older TFS) is identified by its Source alone.
-  const same = (v: { s: string; t: string }) => got.s === v.s && (!v.t || got.t === v.t)
-  if (got.s && (got.t || legacy)) {
-    if (same(was)) return { ok: true, check: was.t ? 'sent' : 'source_only' }
-    if (now === undefined) return { ok: 'tfs' }
-    if (!now) return { ok: false, code: 'sha_unverified', detail: 'TFS 讀取失敗' }
-    if (same(now)) return { ok: true, check: now.t ? 'current' : 'source_only' }
-    const mixed = got.s === was.s && got.t === now.t || got.s === now.s && got.t === was.t
-    return { ok: false, code: 'sha_mismatch', detail: mixed ? '送出時與目前版本混合的組合' : '不是送出時或目前的版本' }
+  const tfs = (): ShaVerdict | null => now === undefined ? { ok: 'tfs' } : !now ? { ok: false, code: 'sha_unverified', detail: 'TFS 讀取失敗' } : null
+  const pair = (v: { s: string; t: string }) => got.s === v.s && got.t === v.t
+  if (was.t) {
+    if (got.s && got.t) {
+      if (pair(was)) return { ok: true, check: 'sent' }
+      const ask = tfs(); if (ask) return ask
+      if (now!.t && pair(now!)) return { ok: true, check: 'current' }
+      const mixed = got.s === was.s && got.t === now!.t || got.s === now!.s && got.t === was.t
+      return { ok: false, code: 'sha_mismatch', detail: mixed ? '送出時與目前版本混合的組合' : !now!.t ? 'TFS 目前沒有 Target SHA，無法確認回報的組合' : '不是送出時或目前的版本' }
+    }
+    // Missing: the half that is known must still be the sent or the current one.
+    const half = got.s ? 's' : got.t ? 't' : ''
+    if (!half || got[half] === was[half]) return { ok: true, check: 'missing' }
+    const ask = tfs(); if (ask) return ask
+    return got[half] === now![half] ? { ok: true, check: 'missing' } : { ok: false, code: 'sha_mismatch', detail: (half === 's' ? 'Source' : 'Target') + ' SHA 不是送出時或目前的版本' }
   }
-  // Missing: the half that is known must still be the sent or the current one.
-  const half = got.s ? 's' : got.t ? 't' : ''
-  if (!half || got[half] === was[half]) return { ok: true, check: 'missing' }
-  if (now === undefined) return { ok: 'tfs' }
-  if (!now) return { ok: false, code: 'sha_unverified', detail: 'TFS 讀取失敗' }
-  return got[half] === now[half] ? { ok: true, check: 'missing' } : { ok: false, code: 'sha_mismatch', detail: (half === 's' ? 'Source' : 'Target') + ' SHA 不是送出時或目前的版本' }
+  // Sent without a Target SHA: nothing the Bot says about the Target can be checked against the send.
+  if (!got.s && !got.t) return { ok: true, check: 'missing' }
+  const ask = tfs(); if (ask) return ask
+  const n = now!
+  if (n.t) {
+    // TFS has a full pair now: only that pair is a verified version; a half is unverified, anything else rejected.
+    if (got.s && got.t) return pair(n) ? { ok: true, check: 'current' } : { ok: false, code: 'sha_mismatch', detail: got.s === was.s || got.s === n.s ? '送出時沒有 Target SHA，回報的 Target 不是 TFS 確認的目前版本（未經確認的混合組合）' : '不是送出時或目前的版本' }
+    if (got.s) return got.s === was.s || got.s === n.s ? { ok: true, check: 'missing' } : { ok: false, code: 'sha_mismatch', detail: 'Source SHA 不是送出時或目前的版本' }
+    return got.t === n.t ? { ok: true, check: 'missing' } : { ok: false, code: 'sha_mismatch', detail: 'Target SHA 不是 TFS 確認的目前版本' }
+  }
+  // An older TFS without Target SHA (then and now): the Source alone identifies the version.
+  if (got.s) return got.s === was.s || got.s === n.s ? { ok: true, check: 'source_only' } : { ok: false, code: 'sha_mismatch', detail: 'Source SHA 不是送出時或目前的版本' }
+  return { ok: true, check: 'missing' }
 }
 
 export function createTaskEngine(deps: TaskDeps) {
@@ -180,6 +204,8 @@ export function createTaskEngine(deps: TaskDeps) {
   const log = deps.log ?? (() => {})
   const lock = createLock()
   const timers = new Map<string, ReturnType<typeof setTimeout>>(), running = new Set<string>(), preflight = new Set<string>()
+  /** v0.7.3: counting and taking a dispatch slot is one step (no two tasks can both see the last free slot). */
+  const slotLock = createLock()
   let stopped = false
   const stats = { steps: 0, resumed: 0, completed: 0, failed: 0, attention: 0, staleWrites: 0, lastStepAt: '' }
 
@@ -322,13 +348,24 @@ export function createTaskEngine(deps: TaskDeps) {
     }
   }
   /** Tasks holding a dispatch slot now: in a side-effect phase (stored), or in the preflight of this worker. */
-  async function slotsInUse() { return Object.values(await readAll()).filter(x => x && x.comm === 2 && DISPATCH_STATES.includes(x.task)).length + preflight.size }
+  async function slotsInUse() { return Object.values(await readAll()).filter(x => x && x.comm === 2 && DISPATCH_STATES.includes(x.task) && !preflight.has(x.requestId)).length + preflight.size }
+  /**
+   * Takes a slot for this task's preflight, or false when all are in use. The count and the claim run under one lock,
+   * so concurrent tasks never pass the check together; the claim is released in queued()'s finally on every path
+   * (sent on, failed, cancelled, needs attention, an exception). A task that went on to launching holds its slot
+   * through its stored state instead.
+   */
+  const claimSlot = (id: string) => slotLock(async () => {
+    if (preflight.has(id)) return true
+    if (await slotsInUse() >= T.dispatchSlots) return false
+    preflight.add(id)
+    return true
+  })
 
   /** Before the first side effect: the target and settings must still be the ones the task was queued with. */
   async function queued(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
-    if (await slotsInUse() >= T.dispatchSlots) return 1000
-    preflight.add(t.requestId)
+    if (!(await claimSlot(t.requestId))) return 1000
     try {
       const caps = await deps.cli.capabilities()
       if (!caps.ok) { await fail(t, 'orca_unsupported', caps.message || 'Orca CLI 不支援新版派送，未送出。'); return null }
@@ -349,17 +386,26 @@ export function createTaskEngine(deps: TaskDeps) {
         try { const list = await deps.cli.models(a.agent, target.homeWorktreeId); const m = list.find(x => x.id === a.model); ok = !!m && (!a.effort || m.efforts.includes(a.effort)) } catch (e) { await fail(t, 'model_check_failed', '無法確認 Model「' + a.model + '」是否可用（' + errorOf(e).message + '），未送出。'); return null }
         if (!ok) { await fail(t, 'model_unavailable', 'Model「' + a.model + '」' + (a.effort ? '或 Effort「' + a.effort + '」' : '') + '目前不可用，未送出；請到審核 Bot 設定重新選擇。'); return null }
       }
+      // v0.7.3: which brief this task gets is decided once, here, and kept with the task (resends and checks reuse it).
+      const skill = await skillUse(target)
       if (t.mode === 'home') {
         if (!target.homeChatId) { await fail(t, 'home_chat_missing', 'Bot「' + target.bot.name + '」沒有唯一的 Home Chat，無法以 Home Chat 主控方式交辦，未送出。'); return null }
-        const file = writeBrief(t)
+        const file = writeBrief({ ...t, ...(skill ? { skill } : {}) })
         // A cancel written meanwhile wins (compare-and-set): nothing is sent then.
-        await commit(t, { task: 'sending', homeWorktreeId: target.homeWorktreeId, homeChatId: target.homeChatId, briefFile: file, sendState: undefined, botName: target.bot.name })
+        await commit(t, { task: 'sending', homeWorktreeId: target.homeWorktreeId, homeChatId: target.homeChatId, briefFile: file, sendState: undefined, botName: target.bot.name, ...(skill ? { skill } : {}) })
         return 0
       }
       // The operation ID is durable before the launch: a lost answer or a restart retries this same ID.
-      await commit(t, { task: 'launching', launchState: 'launching', operationId: newOperationId(now()), homeWorktreeId: target.homeWorktreeId, botName: target.bot.name })
+      await commit(t, { task: 'launching', launchState: 'launching', operationId: newOperationId(now()), homeWorktreeId: target.homeWorktreeId, botName: target.bot.name, ...(skill ? { skill } : {}) })
       return 0
     } finally { preflight.delete(t.requestId) }
+  }
+  /** The Skill state for the brief; anything that cannot be read is a fallback (the complete v0.7.2 rules). */
+  async function skillUse(target: { bot: { id: string; name: string }; homePath?: string }): Promise<SkillUse | undefined> {
+    // No Skill source at all (an engine built without one): the v0.7.2 brief, unchanged.
+    if (!deps.skillOf) return undefined
+    if (!target.homePath) return { state: 'fallback', status: 'unknown' }
+    try { const s = await deps.skillOf(target.bot, target.homePath); return s && (s.state === 'installed' || s.state === 'fallback') ? s : { state: 'fallback', status: 'unknown' } } catch { return { state: 'fallback', status: 'unknown' } }
   }
   function writeBrief(t: CliTask) {
     mkdirSync(deps.briefDir, { recursive: true })
@@ -367,7 +413,7 @@ export function createTaskEngine(deps: TaskDeps) {
     writeFileSync(tmp, '﻿' + reviewBrief(briefOf(t)), 'utf8'); renameSync(tmp, file)
     return file
   }
-  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck })
+  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck, ...(t.skill ? { skill: t.skill } : {}) })
 
   async function launching(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
@@ -639,7 +685,7 @@ export function createTaskEngine(deps: TaskDeps) {
       await commit(t, { task: 'validating', attempts: { ...t.attempts, sha: 0 }, duplicates: found.duplicates || undefined, foreign: found.foreign || undefined, recovering: undefined, watch: undefined,
         replyId: found.final.replyId,
         replies: [{ id: found.final.replyId, type: 'status', subject: '', body: found.final.text.slice(0, 4000), at: iso(), requestId: t.requestId, phase: found.final.status.phase, schemaVersion: 2, chatId: t.chatId }],
-        reports: [{ replyId: found.final.replyId, requestId: t.requestId, phase: found.final.status.phase, receivedAt: iso(), ...(found.final.status.review ? { review: found.final.status.review } : { failureReason: found.final.status.failureReason }) }] })
+        reports: [{ replyId: found.final.replyId, requestId: t.requestId, phase: found.final.status.phase, receivedAt: iso(), ...(found.final.status.reviewType ? { reviewType: found.final.status.reviewType } : {}), ...(found.final.status.skill ? { skill: found.final.status.skill } : {}), ...(found.final.status.review ? { review: found.final.status.review } : { failureReason: found.final.status.failureReason }) }] })
       return 0
     }
     // Orca lost the request (wait unproven) and the chat shows no answer at all: a person decides, nothing is resent.
@@ -679,7 +725,8 @@ export function createTaskEngine(deps: TaskDeps) {
       if (v.ok === true) check = v.check
     }
     const reports = check ? t.reports!.map((x, i) => i === 0 ? { ...x, shaCheck: check } : x) : t.reports
-    await commit(t, { task: 'saving', shaCheck: check, reports, attempts: { ...t.attempts, errors: 0, sha: 0 } })
+    const first = t.reports?.[0] || {}
+    await commit(t, { task: 'saving', shaCheck: check, reports, attempts: { ...t.attempts, errors: 0, sha: 0 }, ...(typeof first.reviewType === 'string' ? { reviewType: first.reviewType } : {}), ...(typeof first.skill === 'string' ? { skillReported: first.skill } : {}) })
     return 0
   }
   /** Saved once the history committed it (or holds it durably in its outbox); until then the task stays 'saving'. */
@@ -775,7 +822,7 @@ export function createTaskEngine(deps: TaskDeps) {
   const diagnostics = async () => {
     const all = await list(), by: Record<string, number> = {}
     for (const t of all) by[t.task] = (by[t.task] || 0) + 1
-    const inDispatch = all.filter(t => DISPATCH_STATES.includes(t.task)).length
+    const inDispatch = all.filter(t => DISPATCH_STATES.includes(t.task) && !preflight.has(t.requestId)).length
     return { tasks: all.length, byState: by, scheduled: timers.size, running: running.size, dispatching: inDispatch + preflight.size, preflight: preflight.size,
       limits: { dispatchSlots: T.dispatchSlots, dispatchStates: DISPATCH_STATES, launchAttempts: T.launchAttempts, sendAttempts: T.sendAttempts, sendCheckAttempts: T.sendCheckAttempts, errorLimit: T.errorLimit, shaAttempts: T.shaAttempts, delegationGraceMs: T.delegationGraceMs, resultGraceMs: T.resultGraceMs, trackLimitMs: T.trackLimitMs },
       ...stats, cli: deps.cli.stats }

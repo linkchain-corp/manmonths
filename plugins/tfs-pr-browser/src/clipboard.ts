@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { isReviewText } from './core'
 import { soulTemplate } from './soul'
+import { SOUL_SNIPPET } from './skill-manager'
 type Run=(file:string,args:string[],input:Buffer|null)=>Promise<string>
 const run:Run=(file,args,input)=>new Promise((resolve,reject)=>{
   const child=execFile(file,args,{windowsHide:true,timeout:8000,maxBuffer:2*1024*1024,encoding:'buffer'},(error,stdout)=>{if(error)reject(error);else resolve(Buffer.from(stdout).toString('utf8'))})
@@ -19,6 +20,8 @@ export async function writeSoulTemplate(id:string,exec:Run=run):Promise<{copied:
   if(!t)return {copied:false,reason:'找不到這個範本'}
   return put(t.markdown,exec)
 }
+/** v0.7.3: the short SOUL.md addition for the shared review Skill (fixed text of the plugin, never from the panel). */
+export function writeSkillSnippet(exec:Run=run):Promise<{copied:boolean;reason:string}>{return put(SOUL_SNIPPET,exec)}
 /** v0.5.4: the settings export, which the worker builds itself from its own storage (never text from the panel). */
 export function writeSettingsExport(text:string,exec:Run=run):Promise<{copied:boolean;reason:string}>{return put(text,exec)}
 async function put(text:string,exec:Run):Promise<{copied:boolean;reason:string}>{

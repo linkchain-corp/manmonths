@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createReviewHistory } from '../src/review-history'
-import { createTaskEngine, type CliTask, type TargetNow } from '../src/review-tasks'
+import { createTaskEngine, type CliTask, type TargetNow, type TaskDeps } from '../src/review-tasks'
 import { fakeOrca, BOT_A } from './fake-orca'
 
 export const BASE = 'https://tfs.example.com/tfs/DefaultCollection'
@@ -12,19 +12,24 @@ const P = '00000000-0000-4000-8000-000000000001', R = '00000000-0000-4000-8000-0
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 export const FAST = { waitSeconds: 1, pollMs: 1, readFirstMs: 1, readMaxMs: 5, errorBaseMs: 1, errorMaxMs: 5, sendCheckMs: 1, verifyMs: 1, watchMs: 2 }
 
-export function harness(o: { storage?: Map<string, unknown>; orca?: ReturnType<typeof fakeOrca>; dir?: string; timing?: any } = {}) {
+export function harness(o: { storage?: Map<string, unknown>; orca?: ReturnType<typeof fakeOrca>; dir?: string; timing?: any; skillOf?: TaskDeps['skillOf']; targetDelay?: number; storageDelay?: number } = {}) {
   const orca = o.orca ?? fakeOrca()
   const store = o.storage ?? new Map<string, unknown>()
-  const storage = { get: async (k: string) => store.get(k) ?? null, set: async (k: string, v: unknown) => { store.set(k, JSON.parse(JSON.stringify(v))) } }
+  // storageDelay: orca.storage is an IPC round trip in Orca; concurrent steps then interleave like they do there.
+  // Replies of reads waiting at the same moment are delivered together (one tick), as IPC answers can arrive back to back.
+  let batch: (() => void)[] = []
+  const delivered = () => new Promise<void>(r => { batch.push(r); if (batch.length === 1) setTimeout(() => { const b = batch; batch = []; for (const f of b) f() }, o.storageDelay) })
+  const storage = { get: async (k: string) => { if (o.storageDelay) await delivered(); return store.get(k) ?? null }, set: async (k: string, v: unknown) => { store.set(k, JSON.parse(JSON.stringify(v))) } }
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'tfspr-cli-'))
   const real = createReviewHistory(join(dir, 'history'))
-  const ctl = { historyOn: true, historyFail: 0, target: null as TargetNow | null, version: { sourceSha: 'a'.repeat(40), targetSha: 'b'.repeat(40) } as any, paused: '', versionFail: 0, clock: Date.parse('2026-12-12T10:00:00Z') }
+  const ctl = { historyOn: true, historyFail: 0, target: null as TargetNow | null, version: { sourceSha: 'a'.repeat(40), targetSha: 'b'.repeat(40) } as any, paused: '', versionFail: 0, inTarget: 0, maxInTarget: 0, targetThrow: 0, clock: Date.parse('2026-12-12T10:00:00Z') }
   const mirrored: CliTask[] = []
   const engine = createTaskEngine({
     cli: orca.cli, storage, now: () => ctl.clock, timing: { ...FAST, ...(o.timing || {}) }, briefDir: join(dir, 'briefs'), paused: () => ctl.paused,
     history: () => ctl.historyOn ? { ingest: (input: any, source?: string) => { if (ctl.historyFail) { ctl.historyFail--; return false } return real.ingest(input, source) } } : undefined,
     mirror: async t => { mirrored.push(JSON.parse(JSON.stringify(t))) },
-    targetOf: async t => ctl.target ?? { ok: true, snapshot: t.snapshot },
+    targetOf: async t => { ctl.inTarget++; ctl.maxInTarget = Math.max(ctl.maxInTarget, ctl.inTarget); try { if (o.targetDelay) await sleep(o.targetDelay); if (ctl.targetThrow) { ctl.targetThrow--; throw new Error('target exploded') } return ctl.target ?? { ok: true, snapshot: t.snapshot } } finally { ctl.inTarget-- } },
+    skillOf: o.skillOf,
     prVersion: async () => { if (ctl.versionFail) { ctl.versionFail--; return null } return ctl.version },
   })
   const at = new Date(ctl.clock).toISOString()

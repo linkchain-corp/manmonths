@@ -173,9 +173,11 @@ test('SHA verdict: sent pair, TFS current pair, mixes, null SHA, older TFS witho
   assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: null }, sent), { ok: true, check: 'missing' })
   assert.deepEqual(shaVerdict({ sourceSha: C, targetSha: null }, sent), { ok: 'tfs' })
   assert.equal((shaVerdict({ sourceSha: C, targetSha: null }, sent, { sourceSha: D, targetSha: B }) as any).code, 'sha_mismatch')
-  // Older TFS: no Target SHA when sent (and none now): the Source alone identifies the version.
-  assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: null }, { sha: A, targetSha: '' }), { ok: true, check: 'source_only' })
-  assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: D }, { sha: A }), { ok: true, check: 'source_only' })
+  // Older TFS: no Target SHA when sent (and none now): the Source alone identifies the version. v0.7.3: TFS is asked
+  // first (a Target it gives now is never ignored; see skill-v073.test.ts for the cases where it does).
+  assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: null }, { sha: A, targetSha: '' }), { ok: 'tfs' })
+  assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: null }, { sha: A, targetSha: '' }, { sourceSha: A, targetSha: '' }), { ok: true, check: 'source_only' })
+  assert.deepEqual(shaVerdict({ sourceSha: A, targetSha: D }, { sha: A }, { sourceSha: A, targetSha: '' }), { ok: true, check: 'source_only' })
   assert.deepEqual(shaVerdict({ sourceSha: C, targetSha: null }, { sha: A }, { sourceSha: C, targetSha: '' }), { ok: true, check: 'source_only' })
 })
 

@@ -77,7 +77,9 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
    */
   route?: (pr: PR, globalId: string) => Promise<{ botId: string; source: string } | null>
   /** v0.7.2: the Orca CLI channel, its task engine's brief directory and timing (tests). */
-  cli?: OrcaCli; briefDir?: string; taskTiming?: TaskDeps['timing']; log?: (m: string) => void; autoStart?: boolean } = {}) {
+  cli?: OrcaCli; briefDir?: string; taskTiming?: TaskDeps['timing']; log?: (m: string) => void; autoStart?: boolean
+  /** v0.7.3: the official Skill in a Bot home (chooses the brief text). */
+  skillOf?: TaskDeps['skillOf'] } = {}) {
   const d = options.dispatcher ?? createDispatcher()
   const cli = options.cli ?? createOrcaCli()
   const settings = options.settings ?? orca.storage
@@ -168,7 +170,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   const UNREADABLE = ['target_unknown', 'bot_global_unknown', 'bot_list_failed', 'no_cli', 'bot_route_unknown']
   const engine = createTaskEngine({
     cli, storage: orca.storage, history: () => d.history, log: options.log ?? (m => { try { orca.log?.(m) } catch {} }), now, timing: options.taskTiming,
-    briefDir: options.briefDir ?? join(cliWorkDir(), 'briefs'), paused,
+    briefDir: options.briefDir ?? join(cliWorkDir(), 'briefs'), paused, skillOf: options.skillOf,
     mirror: async t => { await historyReady; return save(t as unknown as LedgerEntry) },
     // A setting or list that cannot be read right now is "unknown" (a person checks); anything else means the target moved.
     targetOf: async t => { const r = await targetNow({ projectId: t.projectId, repoId: t.repositoryId }); return r.ok ? { ok: true, snapshot: r.snapshot } : { ok: false, code: UNREADABLE.includes(r.code) ? 'target_unknown' : 'target_changed', message: r.message } },

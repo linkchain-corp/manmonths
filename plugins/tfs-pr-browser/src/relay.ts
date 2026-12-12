@@ -38,6 +38,9 @@ export function parseStatusReply(body: string): { status: any; text: string; err
   // v0.7.2 (CLI channel): the PR the Bot says it answers and the round; checked by the worker, never trusted alone.
   if (Number.isSafeInteger(value.prId) && value.prId > 0) status.prId = value.prId
   if (value.round === 'review' || value.round === 'rereview') status.round = value.round
+  // v0.7.3 optional, compatible fields (tfspr-review Skill): recorded only; a malformed one is left out, never fails.
+  if (typeof value.reviewType === 'string' && /^[^\u0000-\u001f]{1,40}$/.test(value.reviewType.trim())) status.reviewType = value.reviewType.trim()
+  if (typeof value.skill === 'string' && /^tfspr-review@\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value.skill.trim())) status.skill = value.skill.trim()
   if (value.schemaVersion === undefined) return { status, text, error: '' }
   // A future protocol: the phase is still known, its result is not.
   if (value.schemaVersion !== 2) { status.reportError = 'unsupported_schema'; return { status, text, error: '' } }

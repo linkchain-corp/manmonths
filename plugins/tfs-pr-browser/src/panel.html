@@ -51,7 +51,7 @@
     <p id="wzStorageStatus" class="wzstatus" role="status" aria-live="polite"></p>
   </div>
   <div id="wzPage3" class="wzpage" data-step="3" hidden>
-    <p class="hint">選擇已在 Orca 建立的 Bot，之後按「送 Bot 審核」會交給它。外掛不會建立 Bot、安裝 Skill 或修改 SOUL.md；不設定 Bot 也能瀏覽與搜尋 PR。</p>
+    <p class="hint">選擇已在 Orca 建立的 Bot，之後按「送 Bot 審核」會交給它。外掛不會建立 Bot 或修改 SOUL.md；共用審核 Skill 只在你按安裝時寫入。不設定 Bot 也能瀏覽與搜尋 PR。</p>
     <label for="wzBot" class="wzlabel">預設審核 Bot</label>
     <div class="row"><select id="wzBot"><option value="">讀取 Bot 中…</option></select><button id="wzReloadBots" type="button" class="btn small">重新讀取 Bot</button></div>
     <p id="wzBotStatus" class="wzstatus" role="status" aria-live="polite"></p>
@@ -68,31 +68,31 @@
   <summary hidden>審核 Bot</summary>
   <div class="drawerbody">
     <div class="drawerhead"><strong>審核 Bot 與派送</strong><button type="button" class="btn ghost small" data-close="botPanel">返回 PR 清單</button></div>
-    <section class="card" data-tone="violet" aria-labelledby="botCardTitle">
-      <header class="cardhead"><span class="cardicon"><span class="ic i-bot" aria-hidden="true"></span></span><span class="cardtext"><strong id="botCardTitle">全域預設 Bot</strong><small>未個別指定的專案與存放庫都使用這個 Bot；送 Bot 審核目前只送給它</small></span><span id="botState" class="cardstate" data-state="none">讀取中</span></header>
+    <details id="botCard" class="settingsection card" data-tone="violet" open>
+      <summary><span class="cardicon"><span class="ic i-bot" aria-hidden="true"></span></span><span class="cardtext"><strong id="botCardTitle">全域預設 Bot</strong><small>未個別指定的專案與存放庫都使用這個 Bot；送 Bot 審核目前只送給它</small></span><span id="botState" class="cardstate" data-state="none">讀取中</span></summary>
       <div class="cardbody">
         <div class="botbar"><label>全域預設<select id="bot"><option value="">讀取 Bot 中…</option></select></label><span class="botbtns"><button type="button" id="reloadBots" class="btn small">重新讀取 Bot</button></span></div>
         <section id="orcaIssue" class="alert warn" hidden role="status"><span id="orcaIssueText"></span></section>
         <section id="botIssue" class="alert warn" hidden role="status"><span id="botIssueText"></span> <button type="button" id="botIssueHelp" class="btn small">查看 Bot 設定</button></section>
       </div>
-    </section>
-    <section id="routingCard" class="card" data-tone="teal" aria-labelledby="routingTitle">
-      <header class="cardhead"><span class="cardicon"><span class="ic i-layers" aria-hidden="true"></span></span><span class="cardtext"><strong id="routingTitle">專案與存放庫的預設 Bot</strong><small>存放庫 &gt; 專案 &gt; 全域；未指定時繼承上一層。與「專案關聯」（Orca 工作區）無關</small></span><span id="routingState" class="cardstate" data-state="none">—</span></header>
+    </details>
+    <details id="routingCard" class="settingsection card" data-tone="teal">
+      <summary><span class="cardicon"><span class="ic i-layers" aria-hidden="true"></span></span><span class="cardtext"><strong id="routingTitle">專案與存放庫的預設 Bot</strong><small>存放庫 &gt; 專案 &gt; 全域；未指定時繼承上一層。與「專案關聯」（Orca 工作區）無關</small></span><span id="routingState" class="cardstate" data-state="none">—</span></summary>
       <div class="cardbody">
         <p class="hint">以 TFS 專案與存放庫的 ID 記錄，改名或改別名不影響。選「繼承」即恢復繼承。目前版本送 Bot 審核只送給全域預設 Bot：指定其他 Bot 的專案或存放庫，清單會標示「尚未支援派送」，不會改送其他 Bot。</p>
         <div class="routingbar"><input id="routingFilter" type="search" placeholder="篩選專案或存放庫" aria-label="篩選專案或存放庫" autocomplete="off"><button type="button" id="routingReload" class="btn small" title="重新向 TFS 讀取專案與存放庫">重新讀取</button></div>
         <p id="routingLimit" class="routinglimit" role="alert" hidden></p><p id="routingStatus" class="muted" role="status"></p>
         <ul id="routingList" class="routinglist" aria-label="專案與存放庫的預設 Bot"></ul>
       </div>
-    </section>
-    <section id="commCard" class="card" data-tone="blue" aria-labelledby="commCardTitle">
-      <header class="cardhead"><span class="cardicon"><span class="ic i-link" aria-hidden="true"></span></span><span class="cardtext"><strong id="commCardTitle">通訊與派送</strong><small>外掛透過 Orca CLI 建立審核 Chat、送出審核內容並追蹤結果，不使用中繼分頁</small></span><span id="commState" class="cardstate" data-state="busy">檢查中</span></header>
+    </details>
+    <details id="commCard" class="settingsection card" data-tone="blue" open>
+      <summary><span class="cardicon"><span class="ic i-link" aria-hidden="true"></span></span><span class="cardtext"><strong id="commCardTitle">通訊與派送</strong><small>外掛透過 Orca CLI 建立審核 Chat、送出審核內容並追蹤結果，不使用中繼分頁</small></span><span id="commState" class="cardstate" data-state="busy">檢查中</span></summary>
       <div class="cardbody">
         <fieldset id="commMode" class="commmode"><legend>派送方式</legend>
           <label class="commopt"><input type="radio" name="dispatchMode" value="direct"><span><strong>直接派送</strong><small>外掛在 Bot 的 Home 工作區建立獨立審核 Chat、送出審核內容並直接追蹤。</small></span></label>
           <label class="commopt"><input type="radio" name="dispatchMode" value="home"><span><strong>Home Chat 主控</strong><small>交給 Bot 的 Home Chat 建立審核 Chat；外掛核對它回報的 Chat 後直接追蹤，回報不正確時不會重送。</small></span></label>
         </fieldset>
-        <dl class="diag comminfo"><dt>Agent</dt><dd id="commAgent">—</dd><dt>目前設定</dt><dd id="commCurrent">—</dd></dl>
+        <dl class="diag comminfo"><dt>Agent</dt><dd id="commAgent">—</dd><dt>目前設定</dt><dd id="commCurrent">—</dd><dt>共用 Skill</dt><dd id="commSkill">—</dd></dl>
         <div id="commModelRow" class="commmodel"><label>Model<select id="commModel"><option value="">Orca 預設</option></select></label><label>Effort<select id="commEffort"><option value="">Orca 預設</option></select></label></div>
         <p id="commModelHint" class="hint">Model 與 Effort 皆可不選，此時使用 Orca 為這個 Agent 設定的預設值。Effort 需要先選 Model；清單來自 Orca，儲存前會再確認。</p>
         <div class="row"><button type="button" id="commSave" class="btn small primary" disabled>儲存派送設定</button><span id="commSaveStatus" class="muted" role="status"></span></div>
@@ -110,15 +110,45 @@
         </section>
         <p class="hint">每次審核或複審各開一個獨立的審核 Chat。外掛對 TFS 只讀取；AI 回合結束不代表審核完成，只有收到並驗證結構化結果才標示「審核完成」。關閉面板或切換專案不會中斷追蹤。</p>
       </div>
-    </section>
-    <section id="botGuide" class="card botguide" data-tone="amber" aria-labelledby="botGuideTitle">
-      <header class="cardhead"><span class="cardicon"><span class="ic i-doc" aria-hidden="true"></span></span><span class="cardtext"><strong id="botGuideTitle" tabindex="-1">在 Orca 建立審核 Bot</strong><small>外掛只關聯既有 Bot，不會建立 Bot、安裝 Skill 或修改 SOUL.md</small></span></header>
+    </details>
+    <details id="skillCard" class="settingsection card" data-tone="green">
+      <summary><span class="cardicon"><span class="ic i-checklist" aria-hidden="true"></span></span><span class="cardtext"><strong>共用審核 Skill</strong><small>官方 tfspr-review：審核協議與結果回報格式；審核範圍仍由各 Bot 的 SOUL.md 決定</small></span><span id="skillState" class="cardstate" data-state="none">—</span></summary>
+      <div class="cardbody">
+        <dl class="diag skillinfo"><dt>官方 Skill</dt><dd id="skillName">tfspr-review</dd><dt>版本</dt><dd id="skillVersion">—</dd><dt>支援協議</dt><dd id="skillProtocol">—</dd></dl>
+        <ul id="skillCounts" class="skillcounts" aria-label="各 Bot 的安裝情形"></ul>
+        <div class="row skillacts"><button type="button" id="skillRefresh" class="btn small">重新整理狀態</button><button type="button" id="skillExportToggle" class="btn small" aria-expanded="false" aria-controls="skillExportBox">匯出 Skill…</button></div>
+        <div id="skillExportBox" class="skillexport" hidden>
+          <label>匯出到資料夾<input id="skillExportPath" type="text" placeholder="例如 D:\Skills" autocomplete="off" spellcheck="false"></label>
+          <div class="row"><button type="button" id="skillExport" class="btn small" disabled>匯出</button><span id="skillExportStatus" class="muted" role="status"></span></div>
+          <p class="hint">會建立 <code>tfspr-review-&lt;版本&gt;</code> 資料夾（Skill、版本清單與安裝說明），供手動安裝或其他電腦使用；不會覆蓋既有資料夾。</p>
+        </div>
+        <div class="routingbar"><input id="skillFilter" type="search" placeholder="搜尋 Bot" aria-label="搜尋 Bot" autocomplete="off"><button type="button" id="skillSelectNeeded" class="btn small">選取需要安裝或更新的 Bot</button></div>
+        <p id="skillStatus" class="muted" role="status"></p>
+        <ul id="skillList" class="skilllist" aria-label="各 Bot 的共用審核 Skill"></ul>
+        <div class="row skillbatch"><span id="skillSelCount" class="muted">未選取</span><button type="button" id="skillBatch" class="btn small primary" disabled>安裝／更新所選…</button></div>
+        <section id="skillConfirm" class="skillconfirm" hidden aria-labelledby="skillConfirmTitle">
+          <p><strong id="skillConfirmTitle">確認安裝／更新</strong></p>
+          <ul id="skillConfirmList"></ul>
+          <p class="hint">每個 Bot 會先重新確認身分與 Bot 資料夾，只寫入 <code>skills\tfspr-review</code>；更新前先備份原內容，失敗時恢復原狀。有進行中審核的 Bot 會略過。</p>
+          <div class="row"><button type="button" id="skillConfirmGo" class="btn small primary">確認執行</button><button type="button" id="skillConfirmCancel" class="btn small">取消</button></div>
+        </section>
+        <section id="skillResults" class="skillresults" hidden aria-labelledby="skillResultsTitle"><p><strong id="skillResultsTitle">執行結果</strong></p><ul id="skillResultList"></ul></section>
+        <details id="skillSoul" class="commcli"><summary>Soul 補充指令（建議貼到 SOUL.md）</summary>
+          <p id="skillSnippet" class="skillsnippet"></p>
+          <div class="row"><button type="button" id="skillCopySnippet" class="btn small">複製</button><span id="skillCopyStatus" class="muted" role="status"></span></div>
+          <p class="hint">安裝 Skill 不代表 AI 一定會使用。Bot 已安裝最新版時，送審內容會要求遵循 tfspr-review；這句加到 SOUL.md 能讓 Bot 更穩定地使用。外掛不會修改 SOUL.md。</p>
+        </details>
+        <p class="hint">安裝只寫入 Bot 資料夾的 <code>skills\tfspr-review</code>，不動 SOUL.md、其他 Skills 或舊版 <code>tfspr-review-relay</code>。「已是最新版本」代表檔案已就位，不代表 AI 已載入；已開啟的 Chat 請開新 Chat。未安裝時送審照常進行，改用不依賴 Skill 的完整審核內容；結果一律由外掛驗證。</p>
+      </div>
+    </details>
+    <details id="botGuide" class="settingsection card botguide" data-tone="amber">
+      <summary><span class="cardicon"><span class="ic i-doc" aria-hidden="true"></span></span><span class="cardtext"><strong id="botGuideTitle">在 Orca 建立審核 Bot</strong><small>外掛只關聯既有 Bot，不會建立 Bot 或修改 SOUL.md；共用審核 Skill 只在你按安裝時寫入</small></span></summary>
       <div class="cardbody">
         <p id="botGuideLead" class="hint">還沒有可用的審核 Bot 時無法「送 Bot 審核」；仍可用「複製審核訊息」。</p>
         <ol class="steps"><li>在 Orca 新增一個 Bot，選擇要使用的 agent。</li><li>到「Soul 範本」選一份參考範本複製，貼到這個 Bot 的 <code>SOUL.md</code>，依團隊需求調整後存檔。</li><li>確認 Bot 能讀取並留言 TFS PR（例如在 Orca 為它加入 TFS MCP 工具），否則 Bot 會回報「無法完成審核」。</li><li>回到這裡按「重新讀取 Bot」，選擇剛建立的 Bot。</li></ol>
         <div class="row"><button type="button" id="openSoulTemplates" class="btn small">查看 Soul 範本</button></div>
       </div>
-    </section>
+    </details>
   </div>
 </details>
 
@@ -216,7 +246,7 @@
 <div class="drawerhead"><strong>使用說明</strong><button type="button" class="btn small" id="replayIntro">重新執行首次設定</button><button type="button" class="btn ghost small" data-close="helpPanel">返回 PR 清單</button></div>
 <p>先連線 TFS 並搜尋 PR，再選擇是否使用 Bot。Orca 專案關聯完全選用。</p>
 <details open><summary>基本操作與搜尋語法</summary><p>設定 Collection 後，以「專案 → 存放庫 → PR」瀏覽；點標題看詳情。可依專案、存放庫、狀態、建立者篩選（四個欄位皆可複選：同一欄位符合任一項即可，不同欄位須同時符合；勾選後關閉選單才查詢），切換排序、分頁及精簡／詳細／表格檢視。★ 只代表收藏，不代表 Orca 關聯。</p><p>拖拉專案或存放庫標題左側的握把（或在標題上按 Alt+↑／↓）可調整群組順序；排序選單只排列群組內的 PR。專案別名與完整順序在「設定 → 專案與存放庫管理」調整，別名只影響畫面顯示。</p><p><code>#12345</code> 只找編號完全相同的 PR；<code>12345</code> 會比對包含這段數字的編號或文字。<code>登入 修正</code> 代表兩個關鍵字都需符合，可跨標題、建立者、專案、存放庫比對，不分大小寫。已完成或已放棄的 PR 請切換「全部狀態」。</p><div class="row"><button type="button" class="btn small" data-search-example="#12345">試試 #12345 精確搜尋</button><button type="button" class="btn small" data-search-example="登入 修正">試試關鍵字搜尋</button></div><p class="hint">按範例會更新搜尋內容並立即查詢；不會送 Bot。</p></details>
-<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇已在 Orca 建立的 Bot。沒有 Bot 時，先在 Orca 新增 Bot，到「設定 → Soul 範本」複製參考範本貼到它的 SOUL.md，並確認 Bot 有 TFS 存取能力。外掛不會建立 Bot 或修改 SOUL.md。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>送出後依序顯示「排隊中 → 派送中 → 審核中 → 等待結果 → 審核完成」；無法完成時顯示「執行失敗」，需要你判斷時顯示「需要確認」，Worker 重新啟動後接續追蹤時顯示「恢復追蹤中」。只有收到並驗證結構化結果才算「審核完成」。關閉面板或切換專案不會中斷追蹤。出現新 Commit 時可再送複審。</li><li>「審核 Bot → 通訊與派送」可選擇派送方式：直接派送（外掛建立審核 Chat 並送出，新安裝預設）或 Home Chat 主控（交給 Bot 的 Home Chat 建立審核 Chat，從舊版升級者預設）。直接派送時可選 Model 與 Effort，不選則使用 Orca 預設。</li></ol><p>「全域預設 Bot」之外，可在「審核 Bot → 專案與存放庫的預設 Bot」為 TFS 專案或存放庫指定其他 Bot（存放庫 &gt; 專案 &gt; 全域，未指定時繼承）。本版送審只送給全域預設 Bot；預計由其他 Bot 審核的 PR 會標示「尚未支援派送」，不會改送。</p><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定</button> <button type="button" class="btn small" data-guide="soul">查看 Soul 範本</button></details>
+<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇已在 Orca 建立的 Bot。沒有 Bot 時，先在 Orca 新增 Bot，到「設定 → Soul 範本」複製參考範本貼到它的 SOUL.md，並確認 Bot 有 TFS 存取能力。外掛不會建立 Bot 或修改 SOUL.md。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>送出後依序顯示「排隊中 → 派送中 → 審核中 → 等待結果 → 審核完成」；無法完成時顯示「執行失敗」，需要你判斷時顯示「需要確認」，Worker 重新啟動後接續追蹤時顯示「恢復追蹤中」。只有收到並驗證結構化結果才算「審核完成」。關閉面板或切換專案不會中斷追蹤。出現新 Commit 時可再送複審。</li><li>「審核 Bot → 通訊與派送」可選擇派送方式：直接派送（外掛建立審核 Chat 並送出，新安裝預設）或 Home Chat 主控（交給 Bot 的 Home Chat 建立審核 Chat，從舊版升級者預設）。直接派送時可選 Model 與 Effort，不選則使用 Orca 預設。</li><li>「審核 Bot → 共用審核 Skill」可為 Bot 安裝或更新官方 Skill tfspr-review（審核協議與結果格式），更新前會備份、失敗自動恢復；安裝後請在 Orca 開新的 Chat。不安裝也能送審：送審內容會完整列出規則。</li></ol><p>「全域預設 Bot」之外，可在「審核 Bot → 專案與存放庫的預設 Bot」為 TFS 專案或存放庫指定其他 Bot（存放庫 &gt; 專案 &gt; 全域，未指定時繼承）。本版送審只送給全域預設 Bot；預計由其他 Bot 審核的 PR 會標示「尚未支援派送」，不會改送。</p><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定</button> <button type="button" class="btn small" data-guide="soul">查看 Soul 範本</button></details>
 <details><summary>Orca 專案關聯（選用）</summary><p>預設「全部 TFS」可搜尋所有可讀取 PR。「Orca 專案」只查已關聯的存放庫；「目前 Workspace」只查目前工作區對應的存放庫。按「專案關聯」可偵測、手動選擇 TFS Project／Repository、解除及重新確認。名稱相同只作候選，多個候選需自行選擇。</p><p>沒有 Git Remote、非 TFS 或遠端專案可維持未關聯；不會禁止送審。找不到關聯時不會自動擴大範圍，可主動選「瀏覽全部 TFS」。開啟 Workspace 只開啟既有工作區，不建立 Worktree、切分支或啟動 Agent。</p><button type="button" class="btn small" data-guide="links">管理專案關聯</button></details>
 <details><summary>如何選擇效能模式</summary><p><b>平衡（建議）</b>：適合大多數人，保留少量記憶體快取，切換搜尋更順暢。<b>低資源</b>：同時開很多工具或記憶體吃緊時使用，少留快取，查詢可能較慢。<b>效能</b>：經常跨大量 PR 搜尋時使用，保留較多快取並使用較多記憶體。</p><p>三種模式都會查詢完整符合範圍，保留歷史搜尋；不會因省記憶體而省略舊 PR。快取只在記憶體，閒置會釋放。</p><button type="button" class="btn small" data-guide="performance">選擇快取模式</button></details>
 <details><summary>匯出／匯入設定（換安裝方式或換電腦）</summary><p>Orca 依安裝來源分開保存外掛資料，從資料夾安裝改成 Git 安裝（或換電腦）時，設定不會自動帶過去。先在舊的安裝開「設定 → 匯出／匯入設定」按「匯出（複製 JSON）」，或按「另存 JSON 檔…」選位置存成檔案；再到新的安裝貼上（或按「從檔案讀入…」選那個檔），按「預覽」、勾選項目後「確認匯入」。</p><p>包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、專案與存放庫的預設 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或密碼。格式錯誤時不會變更任何設定；Orca 專案關聯只匯入這台電腦找得到的專案。</p></details>
@@ -227,7 +257,7 @@
 <details id="linksPanel" class="drawer"><summary hidden>Orca 專案關聯</summary><div class="drawerbody"><div class="drawerhead"><strong>Orca 專案關聯</strong><button id="redetect" type="button" class="btn small">重新偵測</button><button id="browseAll" type="button" class="btn small">瀏覽全部 TFS</button></div><p class="hint">把 Orca 專案與 TFS 存放庫對應起來，就能依 Orca 專案或目前 Workspace 縮小查詢範圍。收藏與關聯各自獨立；同名存放庫只作候選。解除後維持未關聯，選擇存放庫可重新關聯。專案別名與排序在「一般設定 → 專案與存放庫管理」。</p><label class="linksearch"><span class="sr">搜尋專案關聯</span><input id="linksSearch" type="search" placeholder="搜尋 Orca 專案、TFS 專案或存放庫"></label><p id="linksStatus" role="status"></p><div id="linksRows"></div></div></details>
 <details id="soulPanel" class="drawer"><summary hidden>Soul 範本</summary><div class="drawerbody">
 <div class="drawerhead"><strong>Soul 範本</strong><button type="button" class="btn ghost small" data-close="soulPanel">返回 PR 清單</button></div>
-<p class="hint soulintro">參考範本只供閱讀與複製：在 Orca 自行建立 Bot，打開它的 <code>SOUL.md</code>，貼上範本後依團隊需求調整。範本只定義角色、審核範圍與行為原則；外掛不會建立 Bot、安裝 Skill 或修改 SOUL.md。建議先用「綜合 PR 審核」，其他專項範本可在需要深入檢查時另外使用，不需要建立多個 Bot。</p>
+<p class="hint soulintro">參考範本只供閱讀與複製：在 Orca 自行建立 Bot，打開它的 <code>SOUL.md</code>，貼上範本後依團隊需求調整。範本只定義角色、審核範圍與行為原則，送審協議由共用審核 Skill tfspr-review 提供；外掛不會建立 Bot 或修改 SOUL.md。建議先用「綜合 PR 審核」，其他專項範本可在需要深入檢查時另外使用，不需要建立多個 Bot。</p>
 <p id="soulError" class="alert warn" role="status" hidden></p>
 <div class="soulgrid">
   <div id="soulList" class="soullist" role="radiogroup" aria-label="Soul 範本"></div>

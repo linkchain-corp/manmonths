@@ -137,7 +137,7 @@ test('v0.7.1 Soul templates: six Traditional Chinese templates, comprehensive re
     for (const s of ['嚴重', '高', '中', '低']) assert.ok(t.markdown.includes(s), t.id + ' severity ' + s)
     for (const r of ['🟢 審核通過', '🔴 審核未通過', '⚪ 無法完成審核']) assert.ok(t.markdown.includes(r), t.id + ' result ' + r)
     // Soul defines role, scope and behaviour only: no storage, relay, schema, product or person names.
-    for (const banned of [/SQLite/i, /Relay/i, /中繼/, /JSON/i, /Schema/i, /TFSPR/i, /LC-Orca-Agent/i, /Home Chat/i, /Skill/i, /data-center/i, /manifest/i])
+    for (const banned of [/SQLite/i, /Relay/i, /中繼/, /JSON/i, /Schema/i, /\[TFSPR-/, /LC-Orca-Agent/i, /Home Chat/i, /data-center/i, /manifest/i])
       assert.ok(!banned.test(t.markdown), t.id + ' mentions ' + banned)
     assert.ok(t.markdown.length < 6000, t.id + ' stays concise')
   }

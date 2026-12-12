@@ -109,6 +109,12 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     // v0.7.2 acceptance: how the reported SHA pair and the Home Chat delegation were verified (never inferred).
     shaCheck: ['sent', 'current', 'source_only', 'missing'].includes(input.shaCheck) ? input.shaCheck : null,
     delegationCheck: ['linked', 'request_unlinked'].includes(input.delegationCheck) ? input.delegationCheck : null,
+    // v0.7.3: the official Skill as the worker found it at dispatch (installed = files present, never "loaded"), and what
+    // the Bot reported about it and its review type (recorded, never used to validate).
+    skillState: ['installed', 'fallback'].includes(input.skill?.state) ? input.skill.state : null,
+    skillVersion: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(input.skill?.version)) ? input.skill.version : null,
+    skillReported: /^tfspr-review@\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(input.skillReported)) ? input.skillReported : null,
+    reviewType: typeof input.reviewType === 'string' && input.reviewType.length <= 40 ? input.reviewType : null,
   }
   const empty = (id: string) => ({ schemaVersion: 1, requestId: id, serverUrl: null, collectionId: null, collection: null, projectId: null, repositoryId: null, prId: null, prKey: null, prUrl: null, botId: null, botName: null,
     sentAt: null, updatedAt: null, dispatchState: null, botState: 'unknown', agentState: null, chatId: null, messageId: null,
@@ -135,7 +141,7 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     if (s.timedOutAt && !r.timedOutAt) r.timedOutAt = s.timedOutAt
     // v0.7.2 CLI task facts: identifiers are kept once known; the task state follows the newest event.
     if (s.comm === 2) {
-      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
+      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck', 'skillState', 'skillVersion', 'skillReported', 'reviewType']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
       if (s.taskState && (newer || !r.taskState)) r.taskState = s.taskState
       if (s.shaCheck) r.shaCheck = s.shaCheck
     }

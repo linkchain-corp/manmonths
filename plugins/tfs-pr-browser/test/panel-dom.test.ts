@@ -13,7 +13,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any}
+type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -113,6 +113,7 @@ async function setup(opts:Opts={}){
       if(name==='bot.settings')return comm.settings
       if(name==='bot.settings.set'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'派送設定已在其他地方變更，請重新讀取後再儲存。'},settings:comm.settings};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,rev:comm.settings.rev+1,origin:'user',explicit:true};return comm.settings}
       if(name==='bot.cli')return comm.cli
+      if(name.startsWith('skills.')||name==='clipboard.writeSkillSnippet'){const r=opts.skills?.(name,input);if(r!==undefined)return await r}
       if(name==='bot.models')return comm.models
       if(name==='dispatch.resume'||name==='dispatch.cancel'||name==='dispatch.confirmSend')return comm.action
       if(name==='bot.orca')return opts.orca??{version:'1.4.293',ok:true,tested:true,min:'1.4.293',missing:[],message:''}
@@ -2660,4 +2661,110 @@ test('v0.7.2 清單與詳情：CLI 任務八種狀態、接續追蹤／取消、
   t.buttons(t.by('detailContent'),'確認未送出')[0].click();await t.tick(0)
   assert.equal(JSON.stringify(t.callsOf('dispatch.confirmSend')[1].input),JSON.stringify({key:rows[1].key,decision:'not_sent'}))
  }finally{t.close()}
+})
+
+test('v0.7.3 共用審核 Skill：狀態與計數、搜尋、批次確認摘要、逐一結果、衝突要看差異並按兩次確認、SOUL 片段複製',async()=>{
+ const SN='收到 TFS PR Browser 的正式審核任務時，必須遵循 tfspr-review Skill。'
+ const STATES={not_installed:'未安裝',current:'已是最新版本',update_available:'可更新',newer_local:'本機版本較新',modified:'內容已被修改',corrupt:'安裝損毀',conflict:'同名 Skill 衝突',unknown:'無法確認',bot_unavailable:'Bot 不存在或不可用'}
+ const long='效能與架構審核（夜間排程，只看 release 分支的大型 PR，名稱很長很長很長）'
+ const bots=[{id:G(500),name:'PR 審核',agent:'claude',state:'current',installedVersion:'1.0.0',availableVersion:'1.0.0',message:''},{id:G(501),name:'資安審核',agent:'codex',state:'update_available',installedVersion:'0.9.0',availableVersion:'1.0.0',legacy:true,message:''},{id:G(502),name:long,agent:'claude',state:'not_installed',installedVersion:null,availableVersion:'1.0.0',message:''},{id:G(503),name:'邏輯審核',agent:'codex',state:'conflict',installedVersion:null,availableVersion:'1.0.0',message:'不是外掛安裝的'},{id:G(504),name:'已刪除',agent:'claude',state:'bot_unavailable',installedVersion:null,availableVersion:'1.0.0',message:'找不到資料夾'}]
+ const calls:any[]=[]
+ const t=await setup({introDismissed:true,skills:(name,input)=>{
+  calls.push({name,input})
+  if(name==='skills.list')return {ok:true,official:{name:'tfspr-review',version:'1.0.0',schemaVersion:2},states:STATES,bots:JSON.parse(JSON.stringify(bots)),soulSnippet:SN}
+  if(name==='skills.diff')return {ok:true,botId:input.botId,files:[{path:'SKILL.md',state:'changed',diff:{added:1,removed:1,truncated:false,lines:[{op:'-',text:'舊'},{op:'+',text:'新'}]}}]}
+  if(name==='skills.apply'){const results=input.items.map((it:any)=>it.botId===G(501)?{botId:it.botId,ok:false,code:'bot_busy',message:'有進行中的審核任務，已略過'}:{botId:it.botId,ok:true,code:'installed',message:'已安裝並驗證'});for(const r of results)if(r.ok){const b=bots.find(x=>x.id===r.botId)!;b.state='current';b.installedVersion='1.0.0'}return {ok:true,results,succeeded:results.filter((r:any)=>r.ok).length,unchanged:0,failed:results.filter((r:any)=>!r.ok).length}}
+  if(name==='clipboard.writeSkillSnippet')return {copied:true,reason:''}
+ }})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  // The dispatch card already reads the states (the global Bot's Skill), without opening the Skill card.
+  assert.match(t.by('commSkill').textContent,/已安裝 1\.0\.0（送審要求遵循 Skill）/)
+  assert.equal(t.by('skillCard').tagName,'DETAILS')
+  assert.equal(t.by('skillVersion').textContent,'1.0.0');assert.match(t.by('skillProtocol').textContent,/schemaVersion 2/)
+  const counts=t.by('skillCounts').textContent;assert.match(counts,/最新1/);assert.match(counts,/可更新1/);assert.match(counts,/未安裝1/);assert.match(counts,/需處理1/);assert.match(counts,/不可用1/)
+  const rows=()=>[...t.by('skillList').querySelectorAll('.skrow')] as any[]
+  assert.equal(rows().length,5)
+  const rowOf=(n:string)=>rows().find(r=>r.querySelector('.skname').textContent===n)
+  assert.equal(rowOf(long).querySelector('.skname').title,long,'long names keep a tooltip')
+  assert.match(rowOf('資安審核').textContent,/舊版 tfspr-review-relay（保留）/)
+  // Only installable / updatable Bots can be selected.
+  assert.equal(JSON.stringify(rows().map(r=>r.querySelector('input[type=checkbox]').disabled)),JSON.stringify([true,false,false,true,true]))
+  // Search.
+  t.by('skillFilter').value='codex';t.by('skillFilter').dispatchEvent(new t.win.Event('input'));assert.equal(rows().length,2)
+  t.by('skillFilter').value='';t.by('skillFilter').dispatchEvent(new t.win.Event('input'))
+  // Select all that need it → summary before running.
+  t.by('skillSelectNeeded').click();assert.match(t.by('skillSelCount').textContent,/已選取 2 個/)
+  t.by('skillBatch').click()
+  assert.equal(t.by('skillConfirm').hidden,false);assert.match(t.by('skillConfirmTitle').textContent,/安裝 1 個、更新 1 個/)
+  assert.equal(calls.filter(c=>c.name==='skills.apply').length,0,'nothing runs before the confirmation')
+  t.by('skillConfirmGo').click();await t.tick(0);await t.tick(0);await t.tick(0)
+  const apply=calls.filter(c=>c.name==='skills.apply');assert.equal(apply.length,1)
+  assert.equal(JSON.stringify(apply[0].input.items.map((i:any)=>i.expect).sort()),JSON.stringify(['not_installed','update_available']))
+  assert.equal(t.by('skillResults').hidden,false);assert.match(t.by('skillResultsTitle').textContent,/成功 1、未變更 0、失敗或略過 1/)
+  const res=[...t.by('skillResultList').children] as any[]
+  assert.equal(res.find(li=>/資安審核/.test(li.textContent)).className,'skip')
+  assert.equal(res.find(li=>/已安裝並驗證/.test(li.textContent)).className,'ok')
+  assert.equal(rowOf(long).dataset.state,'current','reloaded from the Bot homes after the run')
+  // Conflict: show the differences first, then two presses to replace (with confirm:true).
+  const view=[...rowOf('邏輯審核').querySelectorAll('button')].find((b:any)=>b.textContent==='檢視差異…') as any
+  assert.ok(view);view.click();await t.tick(0);await t.tick(0)
+  assert.ok(calls.some(c=>c.name==='skills.diff'&&c.input.botId===G(503)))
+  assert.equal(rowOf('邏輯審核').querySelectorAll('.skdiff .del').length,1)
+  const go=()=>[...rowOf('邏輯審核').querySelectorAll('button')].find((b:any)=>/取代/.test(b.textContent)) as any
+  assert.match(go().textContent,/以官方 1\.0\.0 取代（先備份）/)
+  go().click();await t.tick(0);assert.equal(calls.filter(c=>c.name==='skills.apply').length,1,'first press only arms')
+  assert.equal(go().textContent,'確定取代？')
+  go().click();await t.tick(0);await t.tick(0);await t.tick(0)
+  const last=calls.filter(c=>c.name==='skills.apply').at(-1);assert.equal(JSON.stringify(last.input.items),JSON.stringify([{botId:G(503),expect:'conflict',confirm:true}]))
+  // Soul snippet: preview and copy.
+  assert.equal(t.by('skillSnippet').textContent,SN)
+  t.by('skillCopySnippet').click();await t.tick(0);assert.match(t.by('skillCopyStatus').textContent,/已複製/)
+ }finally{t.close()}
+})
+
+test('v0.7.3 共用審核 Skill：讀取失敗時不顯示假的成功；派送卡說明照常以完整內容送審',async()=>{
+ const t=await setup({introDismissed:true,skills:name=>name==='skills.list'?{ok:false,bots:[],error:{message:'Orca CLI 沒有回應'}}:undefined})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('skillStatus').textContent,/無法讀取 Skill 狀態：Orca CLI 沒有回應/)
+  assert.equal(t.by('commSkill').textContent,'無法確認')
+  assert.equal(t.by('skillBatch').disabled,true);assert.equal(t.by('skillSelectNeeded').disabled,true)
+ }finally{t.close()}
+})
+
+test('v0.7.3 共用審核 Skill：收不到 skills.apply 的回應時不說「未執行」，改說結果不明並重新讀取實際狀態',async()=>{
+ let state='not_installed',lists=0
+ const t=await setup({introDismissed:true,skills:name=>{
+  if(name==='skills.list'){lists++;return {ok:true,official:{name:'tfspr-review',version:'1.0.0',schemaVersion:2},states:{not_installed:'未安裝',current:'已是最新版本'},bots:[{id:G(500),name:'PR 審核',agent:'claude',state,installedVersion:state==='current'?'1.0.0':null,availableVersion:'1.0.0',message:''}],soulSnippet:'x'}}
+  if(name==='skills.apply'){state='current';throw new Error('skills.apply answered with a non-JSON value')}
+ }})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  const before=lists
+  ;([...t.by('skillList').querySelectorAll('button')].find((b:any)=>b.textContent==='安裝') as any).click()
+  await t.tick(0);await t.tick(0);await t.tick(0)
+  assert.equal(t.by('skillResultsTitle').textContent,'執行結果不明')
+  assert.match(t.by('skillResultList').textContent,/操作可能已完成/);assert.ok(!/未執行/.test(t.by('skillResultList').textContent))
+  assert.ok(lists>before,'states read again');assert.equal(t.by('skillList').querySelector('.skrow').dataset.state,'current')
+ }finally{t.close()}
+})
+
+test('v0.7.3 審核 Bot 頁：每張卡片可依標題收合；預設展開全域 Bot 與通訊，其餘收合；沒有 Bot 時自動展開建立說明',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  const ids=['botCard','routingCard','commCard','skillCard','botGuide']
+  for(const id of ids){assert.equal(t.by(id).tagName,'DETAILS',id);assert.equal(t.by(id).firstElementChild.tagName,'SUMMARY',id)}
+  assert.equal(JSON.stringify(ids.map(id=>t.by(id).open)),JSON.stringify([true,false,true,false,false]))
+  assert.equal(t.by('botCardTitle').closest('summary').parentElement.id,'botCard')
+  t.by('botCard').querySelector('summary').click();await t.tick(0);assert.equal(t.by('botCard').open,false)
+  t.by('routingCard').querySelector('summary').click();await t.tick(0);assert.equal(t.by('routingCard').open,true)
+ }finally{t.close()}
+ const n=await setup({introDismissed:true,bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
+ try{
+  await n.complete();await n.tick(0);n.by('botChip').click();await n.tick(0);await n.tick(0)
+  assert.equal(n.by('botGuide').open,true,'no usable Bot: the guide opens by itself')
+  assert.ok(n.by('botGuide').classList.contains('attention'))
+ }finally{n.close()}
 })

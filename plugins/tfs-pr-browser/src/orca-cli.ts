@@ -258,7 +258,7 @@ export type OrcaCli = ReturnType<typeof createOrcaCli>
  * `worktree ps` links Bot and Home only by name), it has not exactly one local unarchived Bot Home (`botHome:true`), or
  * `bot chats --bot <id>` resolves the ID to another name. Folders on disk are never used to decide a Bot exists.
  */
-export type BotTarget = { bot: Bot; homeWorktreeId: string; homeChatId: string; chats: BotChat[] }
+export type BotTarget = { bot: Bot; homeWorktreeId: string; homeChatId: string; chats: BotChat[]; homePath?: string }
 export async function resolveBotTarget(cli: Pick<OrcaCli, 'bots' | 'worktrees' | 'botChats'>, botId: string): Promise<BotTarget> {
   const id = String(botId || '').toLowerCase()
   if (!UUID.test(id)) throw new CliError('Bot ID 格式不正確，未送出。', 'bot_invalid')
@@ -275,5 +275,5 @@ export async function resolveBotTarget(cli: Pick<OrcaCli, 'bots' | 'worktrees' |
   const c = await cli.botChats(bot.id)
   if (c.bot && c.bot.toLowerCase() !== bot.name.toLowerCase()) throw new CliError('Bot ID 與名稱對不上（Orca 回傳「' + c.bot + '」），未送出。', 'bot_mismatch')
   const home = c.chats.filter(x => x.home && !x.closed)
-  return { bot, homeWorktreeId: String(homes[0].worktreeId), homeChatId: home.length === 1 ? home[0].id : '', chats: c.chats }
+  return { bot, homeWorktreeId: String(homes[0].worktreeId), homeChatId: home.length === 1 ? home[0].id : '', chats: c.chats, ...(typeof homes[0].path === 'string' && homes[0].path ? { homePath: String(homes[0].path) } : {}) }
 }

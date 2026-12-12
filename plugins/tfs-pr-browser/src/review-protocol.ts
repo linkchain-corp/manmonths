@@ -29,9 +29,30 @@ export const chatTitle = (prId: number, kind: ReviewKind, requestId: string) => 
 /** A brief has to fit one Windows command line argument (32 767 characters) with room to spare. */
 export const BRIEF_MAX = 12000
 
-export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable' }
+/**
+ * v0.7.3: the official shared Skill as the worker found it in the Bot home when the task left the queue. `installed`:
+ * the current official files are there (which never proves the AI loaded them); `fallback`: not installed, older,
+ * changed or unknown, so the brief carries the complete v0.7.2 rules. A task without `skill` (queued by v0.7.2) keeps
+ * the v0.7.2 text exactly, so a brief already sent or forwarded is still recognised.
+ */
+export type SkillUse = { state: 'installed' | 'fallback'; version?: string; status?: string }
+export const SKILL_NAME = 'tfspr-review'
+export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; skill?: SkillUse }
 const hex40 = (v: unknown) => /^[0-9a-f]{40}$/i.test(String(v)) ? String(v).toLowerCase() : ''
 const statusLine = (t: BriefTask, phase: string, extra?: any) => '[TFSPR-STATUS] ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, prId: t.prId, round: roundOf(t.reviewKind), phase, ...(extra || {}) })
+
+const RULES_FULL = '規則：requestId 與 prId 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。issues 為本次全部有效問題，每項一次、與 TFS 留言一致；severity 依 SOUL.md 判定（critical＝嚴重、high＝高、medium＝中、low＝低），category 為簡短分類（例如 安全性、邏輯、效能）。確定零問題才填 []，無法完整列出填 null。limitations 列未驗證事項，無則 []。'
+/** With the current official Skill installed: the rules the validator checks stay, the details come from the Skill. */
+const RULES_SHORT = '規則：requestId、prId、round 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的同一組值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。severity 用 critical／high／medium／low（嚴重／高／中／低）；確定零問題 issues 才填 []，無法完整列出填 null；limitations 無則 []。其餘欄位與格式依 tfspr-review Skill。'
+const OPTIONAL = '可選填 reviewType（依 SOUL.md 的審核類型）與 skill（例如 "' + SKILL_NAME + '@1.0.0"），外掛只記錄。'
+/** The line every v0.7.3 brief carries: follow the official Skill; never the old relay Skill or flow. */
+function skillLine(skill: SkillUse | undefined, who: 'review' | 'home'): string {
+  if (!skill) return ''
+  const legacy = '這是新版任務，不使用舊版 tfspr-review-relay Skill、orchestration send／reply 或中繼流程。'
+  const part = who === 'home' ? 'Home Chat 交辦規則' : '審核協議與結果回報格式'
+  if (skill.state === 'installed') return '協議：必須遵循官方共用審核 Skill「' + SKILL_NAME + '」' + (skill.version ? '（本 Bot 已安裝 ' + skill.version + '，協議 schemaVersion 2）' : '') + '的' + part + '；審核範圍、專業重點與判斷標準仍依你的 SOUL.md。本訊息的任務資料與指令優先於 Skill。' + legacy + '\n'
+  return '協議：本任務遵循官方共用審核 Skill「' + SKILL_NAME + '」的' + part + '；本 Bot 尚未安裝最新版或無法確認，下列步驟與回報規則已完整列出，依本訊息即可完成；審核範圍仍依你的 SOUL.md。' + legacy + '\n'
+}
 
 /** The review brief (same text in both modes). Task data, the reply protocol and safety limits only: review rules stay in SOUL.md. */
 export function reviewBrief(t: BriefTask): string {
@@ -42,6 +63,7 @@ export function reviewBrief(t: BriefTask): string {
   const workDir = '%TEMP%\\TFSPR-' + t.requestId
   const text = taskMark(t.requestId) + ' TFS PR ' + t.prId + ' ' + ROUND_TEXT[round] + '請求（由「TFS PR 清單」外掛經 Orca CLI 送出）\n'
     + '請依你的 SOUL.md 完整審核這個 TFS PR，範圍是整個 PR 的最終變更，不限新增 Commit；本 chat 直接審核，不另交辦、不另開 chat。\n'
+    + skillLine(t.skill, 'review')
     + 'PR：' + t.prUrl + '\n'
     + '外掛請求 ID：' + t.requestId + '；PR 編號：' + t.prId + '；Bot：' + JSON.stringify(String(t.botName || '未提供')) + '（' + t.botId + '）\n'
     + '送出時 Source：' + (hex40(t.sha) || '未提供') + '、Target：' + (hex40(t.targetSha) || '未提供') + '（審核以 TFS 當下版本為準）\n'
@@ -53,7 +75,7 @@ export function reviewBrief(t: BriefTask): string {
     + '- 已審核並發布（未通過也算）：' + statusLine(t, 'completed', { review: { conclusion: 'passed|changes_required', sourceSha: '<實際審核的完整 Source SHA>', targetSha: '<實際審核的完整 Target SHA>', reviewedAt: '<ISO 8601>', issues: [{ severity: 'critical|high|medium|low', category: '<問題分類>', title: '<一句繁中問題摘要>' }], limitations: [] } }) + '\n'
     + '- 無法完成（PR 無效、草稿、缺少工具或權限）：' + statusLine(t, 'failed', { failureReason: '<原因>', review: null }) + '\n'
     + '- 需使用者確認後才能繼續：' + statusLine(t, 'needs_confirmation') + '\n'
-    + '規則：requestId 與 prId 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。issues 為本次全部有效問題，每項一次、與 TFS 留言一致；severity 依 SOUL.md 判定（critical＝嚴重、high＝高、medium＝中、low＝低），category 為簡短分類（例如 安全性、邏輯、效能）。確定零問題才填 []，無法完整列出填 null。limitations 列未驗證事項，無則 []。\n'
+    + (t.skill?.state === 'installed' ? RULES_SHORT : RULES_FULL + (t.skill ? OPTIONAL : '')) + '\n'
   return text
 }
 
@@ -65,6 +87,7 @@ export function reviewBrief(t: BriefTask): string {
 export function homeBrief(t: BriefTask, o: { briefFile: string; homeWorktreeId: string; agent: string }): string {
   return '[TFSPR-HOME:' + t.requestId + '] PR ' + t.prId + ' ' + ROUND_TEXT[roundOf(t.reviewKind)] + '交辦（由「TFS PR 清單」外掛經 Orca CLI 送出）\n'
     + 'PR：' + t.prUrl + '\n外掛請求 ID：' + t.requestId + '；Bot：' + JSON.stringify(String(t.botName || '未提供')) + '（' + t.botId + '）\n'
+    + skillLine(t.skill, 'home')
     + '你只負責交辦，不自己審核、不改寫交辦檔、不等待或轉送審核結果（外掛會直接追蹤審核 chat）。依序執行：\n'
     + '1. 依你的 SOUL.md 決定審核 chat 的 agent、model、effort；SOUL.md 沒有規定時用 --agent ' + o.agent + '，不加 --model／--effort（--effort 必須搭配 --model）。\n'
     + '2. 在本 Bot 的 Home 工作區建立獨立審核 chat（不帶 --prompt）：orca agent launch --agent <agent> --worktree ' + o.homeWorktreeId + ' --surface chat [--model <model> [--effort <effort>]] --json，記下 result.outcome.sessionId。\n'

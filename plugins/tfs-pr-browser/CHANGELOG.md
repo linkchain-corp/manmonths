@@ -1,5 +1,23 @@
 # 變更紀錄
 
+## 0.7.3（2026-12-12）
+
+新增官方共用審核 Skill `tfspr-review`（Skill 1.0.0，協議 `schemaVersion: 2` 不變），以及在「審核 Bot」頁安裝、更新、檢查與匯出它的功能。送審流程、單一 Bot 限制、資料中心（Manifest v2）、SQLite／WAL／Gzip、Queue／Ledger／Outbox、Bot 路由與派送設定均沿用 v0.7.2。設計、版本相容與失敗復原見 `docs/v0.7.3-共用審核Skill.md`。
+
+新增與變更：
+- 官方 Skill 套件 `plugin/skills/tfspr-review/`（`SKILL.md` ＋ `tfspr-skill.json`：名稱、版本、支援協議、相容性、檔案與正規化 SHA-256）與手動安裝說明 `plugin/skills/MANUAL-INSTALL.md`。Skill 只規範通用協議（任務識別、請求 ID、PR、Source／Target SHA、輪次、狀態與結論、分類與嚴重度 嚴重／高／中／低、Home Chat 交辦、獨立審核 chat、結果格式、異常與需要人工確認）；審核範圍仍依 SOUL.md。新增選填回報欄位 `reviewType`、`skill`（只記錄）。
+- Skill 管理（`skill-manager.ts`）：依 Orca 實際的 Bot Home（`worktree ps`）與 `bot.json` 確認身分，寫入 `<Bot Home>\skills\tfspr-review`；九種狀態（未安裝、已是最新版本、可更新、本機版本較新、內容已被修改、安裝損毀、同名 Skill 衝突、無法確認、Bot 不存在或不可用），以檔案雜湊判斷而非只看版本號。安裝／更新：暫存寫入並驗證、先備份（每 Bot 保留 5 份）、改名交換、交換後再驗證、失敗自動恢復、journal 中斷復原；同一 Bot 不併行操作，有進行中審核任務的 Bot 略過；修改、損毀、衝突、較新的版本需看差異並確認，不自動降級；拒絕連結與路徑穿越。
+- 「設定 → 審核 Bot」新增可收合的「共用審核 Skill」卡片：官方版本與協議、狀態計數、重新整理、搜尋、單一／批次安裝與更新（執行前摘要、逐一結果）、差異檢視與兩段確認、匯出手動安裝包、Soul 補充指令預覽與一鍵複製；「通訊與派送」顯示全域 Bot 的 Skill 狀態；任務詳情的診斷資訊顯示派送時的 Skill 狀態與 Bot 回報。
+- 審核內容（直接派送與 Home Chat）：Bot 已安裝最新版時明確要求遵循 `tfspr-review`，規則精簡；未安裝、較舊或無法確認時沿用 v0.7.2 完整內容並註明。新審核內容明確不使用舊版 `tfspr-review-relay`；舊 Skill 不刪除、不改名、不覆寫。結果仍由 Worker 驗證。
+- 六份 Soul 範本各加一段「共用審核協議」（一句話指向 Skill，不重複協議）；外掛不修改使用者的 SOUL.md。
+- 修正：派送名額的檢查與占用改為原子操作（`claimSlot`），任何結束方式都釋放，已在前置檢查的任務不重複計算。
+- 修正：`shaVerdict()` 送出時沒有 Target SHA 時，改以 TFS 目前的完整一組驗證；未經確認的混合組合拒絕；區分無法驗證與已驗證；舊版 TFS 沒有 Target 時只比對 Source。
+- 修正（真實 Orca 實測發現）：安裝成功但面板顯示「未執行：skills.apply answered with a non-JSON value」。Orca 只接受嚴格 JSON 的回應，沒有備份時結果帶有 `undefined` 欄位而被整筆拒絕；所有 `skills.*` 回應改為先轉成純 JSON。收不到回應時，面板改為「執行結果不明」並以重新讀取的實際狀態為準，不再誤報「未執行」。
+- 「設定 → 審核 Bot」的卡片（全域預設 Bot、專案與存放庫的預設 Bot、通訊與派送、共用審核 Skill、在 Orca 建立審核 Bot）都可依標題收合，與「一般設定」相同；預設展開全域預設 Bot 與通訊與派送，沒有可用 Bot 時自動展開建立說明。
+- 開發：`scripts/skill-manifest.mjs`（產生／檢查 manifest，已納入 `scripts/check.mjs`）、`scripts/shots/setup-v073.mjs`（Mock Host 截圖）。
+
+測試：完整回歸 438 項，438 通過、0 失敗、0 略過（v0.7.2 為 405 項）；新增 `skill-v073.test.ts`（29 項）、`panel-dom.test.ts` 的 Skill 卡片與可收合卡片（4 項），更新 `cli-acceptance.test.ts`（SHA 驗證）、`setup-v071.test.ts`。Mock Host 截圖 44 張（深色／淺色 × 760／400px），無水平溢出。真實 Agent：在 Bot Home 結構的複本中實際安裝後，Claude Code 與 Codex 都從自己的 skills 清單載入 `tfspr-review`（`evidence/v073/live/`）；真實 Orca 只做唯讀狀態檢查，未修改任何既有 Bot。未驗證項目見設計文件 §12。
+
 ## 0.7.2（2026-12-12）
 
 送審通訊改為 Worker → Orca CLI → Bot Chat → 結果追蹤與驗證 → SQLite，新任務不再使用 Relay terminal。資料中心（Manifest v2）、SQLite／WAL／交易、自適應 Gzip、Queue／Ledger／Outbox、搬移／備份／還原均沿用。詳細設計見 `docs/v0.7.2-通訊架構.md`。

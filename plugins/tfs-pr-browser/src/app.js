@@ -229,7 +229,7 @@ function guideTo(action){
   if(action==='search'){closeManagement();$('search').focus();return}
   if(action==='links'){openDrawer('linksPanel');return}
   if(action==='soul'){openDrawer('soulPanel');return}
-  if(action==='bot'){openDrawer('botPanel');$('bot').focus();return}
+  if(action==='bot'){openDrawer('botPanel');$('botCard').open=true;$('bot').focus();return}
   openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'connUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
@@ -451,7 +451,7 @@ async function completeSetup(via){
   try{await store.set(SETUP_KEY,{completed:true,at:new Date().toISOString(),via});await store.set(INTRO_KEY,true)}
   catch{toast('本次已完成首次設定，但無法儲存完成狀態；資料中心可寫入後不會再顯示。')}
 }
-$('botIssueHelp').onclick=()=>{if(botReadFailed){openDrawer('helpPanel');$('helpTroubleshooting').open=true;$('helpTroubleshooting').querySelector('summary').focus();return}if(!bots.some(b=>!b.paused)){$('botGuideTitle').focus()}else $('bot').focus()}
+$('botIssueHelp').onclick=()=>{if(botReadFailed){openDrawer('helpPanel');$('helpTroubleshooting').open=true;$('helpTroubleshooting').querySelector('summary').focus();return}if(!bots.some(b=>!b.paused)){$('botGuide').open=true;$('botGuide').querySelector('summary').focus()}else{$('botCard').open=true;$('bot').focus()}}
 $('relayRecheck').onclick=()=>refreshRelay()
 $('openSoulTemplates').onclick=()=>showManagement('soulPanel')
 
@@ -1194,6 +1194,9 @@ function cliTaskLine(row,entry,box,head,bot,hint){
   add('外掛請求 ID',entry.requestId);add('狀態',entry.task+(entry.taskCode?'（'+entry.taskCode+'）':''));add('派送方式',modeText(entry.mode))
   add('Bot ID',entry.botId);add('Home 工作區',entry.homeWorktreeId);add('建立 Chat 防重編號',entry.operationId);add('審核 Chat',entry.chatId);add('Orca 請求 ID',entry.orcaRequestId)
   add('Home Chat',entry.homeChatId);add('Home Chat 請求 ID',entry.homeRequestId);add('送出狀態',entry.sendState);add('設定版本',snap.rev)
+  // v0.7.3: the shared Skill as found when the task left the queue (files present ≠ loaded by the AI), and what the Bot reported.
+  if(entry.skill)add('共用 Skill',entry.skill.state==='installed'?'已安裝 '+(entry.skill.version||'')+'（審核內容要求遵循 tfspr-review）':'未使用（'+(entry.skill.status||'無法確認')+'；審核內容含完整回報規則）')
+  add('Bot 回報',[entry.skillReported,entry.reviewType&&'審核類型 '+entry.reviewType].filter(Boolean).join(' · '))
   if(entry.lastWait)add('最後等待結果',entry.lastWait.status+(entry.lastWait.outcome?' / '+entry.lastWait.outcome:'')+' · '+fullTime(entry.lastWait.at))
   if(entry.lastError)add('最後錯誤',entry.lastError.code+'：'+entry.lastError.message+' · '+fullTime(entry.lastError.at))
   if(entry.attempts)add('重試',`建立 ${entry.attempts.launch} · 送出 ${entry.attempts.send} · 送達檢查 ${entry.attempts.sendChecks||0} · 錯誤 ${entry.attempts.errors} · 讀取 ${entry.attempts.reads}`)
@@ -2307,7 +2310,7 @@ async function loadComm(force=false){
     dispatchCfg=s&&s.ok?s:null;commError=s&&!s.ok?(s.error?.message||'無法讀取派送設定'):''
     commCaps=c?.caps||null;commLegacy=c?.legacy||null;commTasksInfo=c?.tasks||null
   }catch(e){commError='無法讀取派送設定或 Orca CLI 狀態：'+(e.message||'未知錯誤')}
-  paintComm();loadModels()
+  paintComm();loadModels();loadSkills()
 }
 async function loadModels(){
   if(!botId){commModels=null;paintComm();return}
@@ -2379,6 +2382,135 @@ $('commSave').onclick=async()=>{
   for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort')])delete el.dataset.touched
   commBusy=false;paintComm()
 }
+// ---- v0.7.3 共用審核 Skill: the official tfspr-review, its state in every Bot home, install / update / export -----------
+let skillData=null,skillBusy=false,skillLoading=null
+const skillSel=new Set(),skillOpen=new Set(),skillDiffs=new Map(),skillArmed=new Map()
+const SKILL_TONE={current:'ok',update_available:'warn',not_installed:'none',newer_local:'warn',modified:'bad',corrupt:'bad',conflict:'bad',unknown:'warn',bot_unavailable:'bad'}
+const SKILL_NEED=['not_installed','update_available'],SKILL_CONFIRM=['modified','corrupt','conflict','newer_local']
+const skillText=st=>skillData?.states?.[st]||st
+const skillRows=()=>Array.isArray(skillData?.bots)?skillData.bots:[]
+/** Reads the state of every Bot again from its home (never from a cache). */
+function loadSkills(){
+  if(skillLoading)return skillLoading
+  $('skillStatus').textContent='正在讀取各 Bot 的 Skill…'
+  skillLoading=(async()=>{
+    try{skillData=await bridge.request('skills.list',{},{timeoutMs:120000})}catch(e){skillData={ok:false,bots:[],error:{message:e.message||'未知錯誤'}}}
+    for(const id of [...skillSel]){const r=skillRows().find(b=>b.id===id);if(!r||!SKILL_NEED.includes(r.state))skillSel.delete(id)}
+    skillDiffs.clear();$('skillStatus').textContent=skillData.ok?'':'無法讀取 Skill 狀態：'+(skillData.error?.message||'未知錯誤')
+    paintSkills()
+  })().finally(()=>{skillLoading=null})
+  return skillLoading
+}
+function paintSkills(){
+  const d=skillData,o=d?.official,rows=skillRows()
+  $('skillVersion').textContent=o?o.version:'—';$('skillProtocol').textContent=o?'schemaVersion '+o.schemaVersion+'（Skill 版本與協議版本分開）':'—'
+  const n=st=>rows.filter(b=>b.state===st).length,attention=rows.filter(b=>SKILL_CONFIRM.includes(b.state)||b.state==='unknown').length
+  const counts=[['最新',n('current'),'ok'],['可更新',n('update_available'),'warn'],['未安裝',n('not_installed'),''],['需處理',attention,attention?'bad':''],['不可用',n('bot_unavailable'),'']]
+  $('skillCounts').replaceChildren(...counts.filter(([k,v])=>v||k!=='不可用').map(([k,v,t])=>{const li=node('li',k);li.append(node('b',String(v)));if(t&&v)li.dataset.state=t;return li}))
+  setCardState('skillState',!d?'busy':!d.ok?'bad':attention?'bad':n('update_available')?'warn':rows.length&&n('current')===rows.filter(b=>b.state!=='bot_unavailable').length?'ok':'none',!d?'讀取中':!d.ok?'無法讀取':attention?attention+' 個需處理':n('update_available')?n('update_available')+' 個可更新':n('not_installed')?n('not_installed')+' 個未安裝':rows.length?'全部最新':'沒有 Bot')
+  const snippet=d?.soulSnippet||'';$('skillSnippet').textContent=snippet;$('skillCopySnippet').disabled=!snippet
+  paintCommSkill()
+  const q=$('skillFilter').value.trim().toLowerCase()
+  const shown=rows.filter(b=>!q||b.name.toLowerCase().includes(q)||String(b.agent||'').toLowerCase().includes(q))
+  const list=$('skillList')
+  list.replaceChildren(...shown.map(skillRow))
+  if(!shown.length)list.append(node('li',rows.length?'沒有符合「'+$('skillFilter').value.trim()+'」的 Bot。':d?.ok?'Orca 沒有任何 Bot。':'—','muted'))
+  paintSkillBatch()
+}
+function skillRow(b){
+  const li=node('li',undefined,'skrow');li.dataset.state=b.state;const tone=SKILL_TONE[b.state]||'none';if(tone==='warn'||tone==='bad')li.dataset.tone=tone
+  const head=node('div',undefined,'skhead')
+  const cb=document.createElement('input');cb.type='checkbox';cb.checked=skillSel.has(b.id);cb.disabled=skillBusy||!SKILL_NEED.includes(b.state);cb.setAttribute('aria-label','選取 '+b.name)
+  cb.onchange=()=>{if(cb.checked)skillSel.add(b.id);else skillSel.delete(b.id);paintSkillBatch()}
+  const main=node('div',undefined,'skmain'),name=node('span',b.name,'skname');name.title=b.name+(b.paused?'（已暫停）':'')
+  const line=node('div',undefined,'skline'),chip=node('span',skillText(b.state),'skstate');chip.dataset.state=tone;chip.title=b.message||''
+  line.append(chip,node('span',b.agent||'Agent 未知'),node('span','已安裝 '+(b.installedVersion||'—')+' · 可用 '+(b.availableVersion||'—')))
+  if(b.paused)line.append(node('span','已暫停'))
+  if(b.legacy)line.append(node('span','有舊版 tfspr-review-relay（保留）'))
+  main.append(name,line)
+  const ctl=node('div',undefined,'skctl')
+  const act=SKILL_NEED.includes(b.state)?(b.state==='not_installed'?'安裝':'更新'):SKILL_CONFIRM.includes(b.state)?(skillOpen.has(b.id)?'收合':'檢視差異…'):b.state==='current'?'最新':''
+  if(act){
+    const bt=btn(act,'small'+(SKILL_NEED.includes(b.state)?' primary':''));bt.disabled=skillBusy||b.state==='current'
+    bt.onclick=()=>{if(SKILL_NEED.includes(b.state))runSkillOps([{botId:b.id,expect:b.state}],(b.state==='not_installed'?'安裝 ':'更新 ')+b.name);else{if(skillOpen.has(b.id))skillOpen.delete(b.id);else{skillOpen.add(b.id);loadSkillDiff(b.id)}paintSkills()}}
+    ctl.append(bt)
+  }
+  head.append(cb,main,ctl);li.append(head)
+  const explain=(b.state==='bot_unavailable'||b.state==='unknown')&&b.message
+  if(skillOpen.has(b.id)&&SKILL_CONFIRM.includes(b.state)||explain){
+    const more=node('div',undefined,'skmore')
+    more.append(node('p',b.message||''))
+    if(SKILL_CONFIRM.includes(b.state)&&skillOpen.has(b.id)){
+      const diff=skillDiffs.get(b.id)
+      if(!diff)more.append(node('p','讀取差異中…','muted'))
+      else if(!diff.ok)more.append(node('p','無法讀取差異：'+(diff.message||'未知錯誤'),'muted'))
+      else for(const f of diff.files||[]){
+        more.append(node('p',f.path+'：'+({same:'與官方相同',changed:'內容不同',missing:'缺少',extra:'外掛沒有安裝的檔案'}[f.state]||f.state)+(f.diff?'（+'+f.diff.added+' / −'+f.diff.removed+'）':'')))
+        if(f.diff){const pre=node('div',undefined,'skdiff');for(const l of f.diff.lines)pre.append(node('div',(l.op===' '?'  ':l.op+' ')+l.text,l.op==='+'?'add':l.op==='-'?'del':'ctx'));if(f.diff.truncated)pre.append(node('div','…（只顯示前段差異）','ctx'));more.append(pre)}
+      }
+      const why=b.state==='newer_local'?'以外掛內的 '+b.availableVersion+' 取代（降級，先備份）':'以官方 '+b.availableVersion+' 取代（先備份）'
+      const armed=Date.now()-(skillArmed.get(b.id)||0)<8000
+      const go=btn(armed?'確定取代？':why,'small'+(armed?' danger':''));go.disabled=skillBusy
+      go.onclick=()=>{if(Date.now()-(skillArmed.get(b.id)||0)>8000){skillArmed.set(b.id,Date.now());paintSkills();setTimeout(paintSkills,8100);return}skillArmed.delete(b.id);runSkillOps([{botId:b.id,expect:b.state,confirm:true}],'取代 '+b.name+' 的 Skill')}
+      const row=node('div',undefined,'row');row.append(go,node('span','需要再按一次確認；原內容會備份到外掛的資料夾，可以還原。','muted'));more.append(row)
+    }
+    li.append(more)
+  }
+  return li
+}
+async function loadSkillDiff(id){try{skillDiffs.set(id,await bridge.request('skills.diff',{botId:id},{timeoutMs:60000}))}catch(e){skillDiffs.set(id,{ok:false,message:e.message})}paintSkills()}
+function paintSkillBatch(){
+  const sel=[...skillSel].map(id=>skillRows().find(b=>b.id===id)).filter(Boolean)
+  $('skillSelCount').textContent=sel.length?'已選取 '+sel.length+' 個 Bot':'未選取'
+  $('skillBatch').disabled=skillBusy||!sel.length;$('skillBatch').textContent=sel.length?'安裝／更新所選（'+sel.length+'）…':'安裝／更新所選…'
+  $('skillSelectNeeded').disabled=skillBusy||!skillRows().some(b=>SKILL_NEED.includes(b.state))
+  $('skillRefresh').disabled=skillBusy
+}
+/** The global Bot's Skill in the dispatch card: whether briefs rely on the Skill or carry the complete rules. */
+function paintCommSkill(){
+  const r=skillRows().find(b=>b.id===botId)
+  $('commSkill').textContent=!botId?'—':!skillData?'讀取中…':!r?'無法確認':r.state==='current'?'已安裝 '+r.installedVersion+'（送審要求遵循 Skill）':skillText(r.state)+'（送審使用不依賴 Skill 的完整審核內容，照常運作）'
+}
+$('skillCard').addEventListener('toggle',()=>{if($('skillCard').open&&!skillData)loadSkills()})
+$('skillRefresh').onclick=()=>{$('skillResults').hidden=true;loadSkills()}
+$('skillFilter').oninput=()=>paintSkills()
+$('skillSelectNeeded').onclick=()=>{const q=$('skillFilter').value.trim().toLowerCase();for(const b of skillRows())if(SKILL_NEED.includes(b.state)&&(!q||b.name.toLowerCase().includes(q)))skillSel.add(b.id);paintSkills()}
+$('skillBatch').onclick=()=>{
+  const sel=[...skillSel].map(id=>skillRows().find(b=>b.id===id)).filter(Boolean);if(!sel.length)return
+  const ins=sel.filter(b=>b.state==='not_installed'),upd=sel.filter(b=>b.state==='update_available')
+  $('skillConfirmTitle').textContent='確認：安裝 '+ins.length+' 個、更新 '+upd.length+' 個 Bot（tfspr-review '+(skillData?.official?.version||'')+'）'
+  $('skillConfirmList').replaceChildren(...sel.map(b=>{const li=node('li',(b.state==='not_installed'?'安裝：':'更新 '+(b.installedVersion||'')+' → '+b.availableVersion+'：')+b.name);li.title=b.name;return li}))
+  $('skillConfirm').hidden=false;$('skillResults').hidden=true;$('skillConfirmGo').focus()
+}
+$('skillConfirmCancel').onclick=()=>{$('skillConfirm').hidden=true}
+$('skillConfirmGo').onclick=()=>{const sel=[...skillSel].map(id=>skillRows().find(b=>b.id===id)).filter(Boolean);$('skillConfirm').hidden=true;runSkillOps(sel.map(b=>({botId:b.id,expect:b.state})),'批次安裝／更新')}
+/** Runs the operations in the worker (one Bot after another) and lists every Bot's own result. */
+async function runSkillOps(items,label){
+  if(skillBusy)return
+  skillBusy=true;paintSkills();$('skillStatus').textContent=label+'中…'
+  let r=null
+  try{r=await bridge.request('skills.apply',{items},{timeoutMs:600000})}catch(e){r={ok:false,results:[],error:{message:e.message}}}
+  skillBusy=false
+  const names=new Map(skillRows().map(b=>[b.id,b.name]))
+  const list=(r.results||[]).map(x=>{const li=node('li',(names.get(x.botId)||x.botName||x.botId)+'：'+x.message,x.ok?'ok':['bot_busy','needs_confirmation','already_current','state_changed','busy_op'].includes(x.code)?'skip':'bad');return li})
+  const unknown=!r.ok&&!list.length&&!r.error?.code
+  if(!r.ok&&!list.length)list.push(node('li',unknown?'沒有收到執行結果（'+(r.error?.message||'未知錯誤')+'），操作可能已完成；下方已重新讀取各 Bot 的實際狀態，請以它為準。':'未執行：'+(r.error?.message||'未知錯誤'),unknown?'skip':'bad'))
+  $('skillResultList').replaceChildren(...list);$('skillResultsTitle').textContent=unknown?'執行結果不明':'執行結果：成功 '+(r.succeeded||0)+'、未變更 '+(r.unchanged||0)+'、失敗或略過 '+(r.failed||0);$('skillResults').hidden=false
+  for(const x of r.results||[])if(x.ok)skillSel.delete(x.botId)
+  await loadSkills()
+  $('skillStatus').textContent=''
+}
+$('skillExportToggle').onclick=()=>{const box=$('skillExportBox');box.hidden=!box.hidden;$('skillExportToggle').setAttribute('aria-expanded',String(!box.hidden));if(!box.hidden)$('skillExportPath').focus()}
+$('skillExportPath').oninput=()=>{$('skillExport').disabled=!$('skillExportPath').value.trim();$('skillExportStatus').textContent=''}
+$('skillExportPath').onkeydown=e=>{if(e.key==='Enter'&&!$('skillExport').disabled){e.preventDefault();$('skillExport').click()}}
+$('skillExport').onclick=async()=>{
+  const path=$('skillExportPath').value.trim();if(!path)return
+  $('skillExport').disabled=true;$('skillExportStatus').textContent='匯出中…'
+  try{const r=await bridge.request('skills.export',{path},{timeoutMs:60000});$('skillExportStatus').textContent=r.ok?'已匯出到 '+r.path+'（'+r.files+' 個檔案，已驗證）。':'未匯出：'+r.message}
+  catch(e){$('skillExportStatus').textContent='未匯出：'+(e.message||'未知錯誤')}
+  finally{$('skillExport').disabled=!$('skillExportPath').value.trim()}
+}
+$('skillCopySnippet').onclick=async()=>{let r={copied:false,reason:''};try{r=await bridge.request('clipboard.writeSkillSnippet')}catch{}$('skillCopyStatus').textContent=r.copied?'已複製，請貼到 Bot 的 SOUL.md。':'未能複製（'+(r.reason||'剪貼簿無法使用')+'），請手動選取上方文字。';if(!r.copied){const sel=getSelection(),range=document.createRange();range.selectNodeContents($('skillSnippet'));sel.removeAllRanges();sel.addRange(range)}}
 /** Orca too old for the Bot review flow: say so once, keep TFS browsing usable, and mark the Bot chip. */
 async function checkOrca(){
   let o=null;try{o=await bridge.request('bot.orca')}catch{return}
@@ -2499,6 +2631,8 @@ async function sendToBot(row,confirm=false){
 /** The guide card stays on the Bot page; it asks for attention only while no usable Bot exists. */
 function showGuide(on){
   $('botGuide').classList.toggle('attention',on)
+  // v0.7.3: the cards fold by their title; the guide opens by itself only while no usable Bot exists.
+  if(on)$('botGuide').open=true
   $('botGuideLead').textContent=on?'還沒有可用的審核 Bot，暫時無法「送 Bot 審核」；仍可用「複製審核訊息」。':'要新增另一個審核 Bot 時，同樣在 Orca 建立後回到這裡選擇。'
 }
 function paintBotState(){

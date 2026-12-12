@@ -3,7 +3,7 @@
   "id": "tfs-pr-browser",
   "publisher": "linkchain-corp",
   "name": "TFS PR 清單",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "在 Orca 集中瀏覽與搜尋 TFS／Azure DevOps Server 的 PR，掌握待審核、建立者與處理狀態；可選用 AI Bot 協助審核及 Orca 專案關聯。",
   "author": {
     "name": "人月",
