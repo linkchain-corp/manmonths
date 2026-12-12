@@ -458,46 +458,64 @@
 
       <!-- 工項詳情 -->
       <section id="view-detail" class="detail-view hidden" aria-labelledby="detail-title">
-        <div class="detail-topbar">
-          <button id="btn-close-detail" class="btn btn-ghost btn-sm" type="button" title="返回工項清單（保留篩選與捲動位置）">
-            <svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>返回清單</span>
-          </button>
-          <button id="btn-detail-up" class="btn btn-ghost btn-sm hidden" type="button" title="回到上一筆工項">
-            <svg class="ic" aria-hidden="true"><use href="#i-chevron-left"/></svg><span id="detail-up-label">上一筆</span>
-          </button>
-          <div class="detail-top-actions">
-            <button id="btn-detail-refresh" class="btn btn-icon btn-sm" type="button" title="重新取得這筆工項的最新內容" aria-label="重新整理這筆工項">
-              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+        <!-- 固定資訊區：不隨頁籤切換 -->
+        <div class="detail-fixed">
+          <div class="detail-topbar">
+            <button id="btn-close-detail" class="btn btn-ghost btn-sm" type="button" title="返回工項清單（保留篩選與捲動位置）">
+              <svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>返回清單</span>
             </button>
-            <button id="btn-detail-copy" class="btn btn-sm" type="button" title="複製編號與標題">
-              <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="btn-label">複製</span>
+            <button id="btn-detail-up" class="btn btn-ghost btn-sm hidden" type="button" title="回到上一筆工項">
+              <svg class="ic" aria-hidden="true"><use href="#i-chevron-left"/></svg><span id="detail-up-label">上一筆</span>
             </button>
-            <button id="btn-detail-open" class="btn btn-sm" type="button" title="在瀏覽器開啟原始工項">
-              <svg class="ic" aria-hidden="true"><use href="#i-open"/></svg><span class="btn-label">開啟原始工項</span>
-            </button>
+            <div class="detail-top-actions">
+              <button id="btn-detail-refresh" class="btn btn-icon btn-sm" type="button" title="重新取得這筆工項的最新內容" aria-label="重新整理這筆工項">
+                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+              </button>
+              <button id="btn-detail-copy" class="btn btn-sm" type="button" title="複製編號與標題">
+                <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="btn-label">複製</span>
+              </button>
+              <button id="btn-detail-open" class="btn btn-sm" type="button" title="在瀏覽器開啟原始工項">
+                <svg class="ic" aria-hidden="true"><use href="#i-open"/></svg><span class="btn-label">開啟原始工項</span>
+              </button>
+            </div>
           </div>
+
+          <nav id="detail-trail" class="detail-trail hidden" aria-label="瀏覽路徑"></nav>
+
+          <header class="detail-head">
+            <div id="detail-badges" class="detail-meta">
+              <span id="detail-header-id" class="detail-id">#0</span>
+            </div>
+            <h2 id="detail-title" class="detail-title"></h2>
+            <div class="detail-sub">
+              <div id="detail-project" class="detail-project"></div>
+              <div id="detail-assignee" class="detail-assignee"></div>
+            </div>
+          </header>
+
+          <div id="detail-sync" class="detail-sync hidden" role="status"></div>
         </div>
 
-        <nav id="detail-trail" class="detail-trail hidden" aria-label="瀏覽路徑"></nav>
+        <!-- 頁籤（按鈕由 detail-view.js 建立） -->
+        <div id="detail-tabs" class="dtabs"></div>
 
-        <header class="detail-head">
-          <div id="detail-badges" class="detail-meta">
-            <span id="detail-header-id" class="detail-id">#0</span>
-          </div>
-          <h2 id="detail-title" class="detail-title"></h2>
-          <div id="detail-project" class="detail-project"></div>
-        </header>
-
-        <dl id="detail-info" class="detail-info"></dl>
-
-        <section id="detail-parents-wrap" class="detail-section hidden" aria-label="上層需求">
-          <h3 class="section-title"><svg class="ic" aria-hidden="true"><use href="#i-tree"/></svg>上層需求</h3>
-          <div id="detail-parents" class="detail-parents"></div>
-        </section>
-
-        <div id="detail-sync" class="detail-sync hidden" role="status"></div>
-
-        <div id="detail-body" class="detail-body"></div>
+        <!-- 頁籤內容：獨立垂直捲動 -->
+        <div id="detail-body" class="detail-body">
+          <section id="dpanel-desc" class="dpanel"><div class="dpanel-body"></div></section>
+          <section id="dpanel-comments" class="dpanel" hidden><div class="dpanel-body"></div></section>
+          <section id="dpanel-attachments" class="dpanel" hidden><div class="dpanel-body"></div></section>
+          <section id="dpanel-links" class="dpanel" hidden>
+            <section id="detail-parents-wrap" class="detail-section hidden" aria-label="上層路徑">
+              <h3 class="dblock-title"><svg class="ic" aria-hidden="true"><use href="#i-tree"/></svg><span>上層路徑</span></h3>
+              <div id="detail-parents" class="detail-parents"></div>
+            </section>
+            <div class="dpanel-body"></div>
+          </section>
+          <section id="dpanel-other" class="dpanel" hidden>
+            <dl id="detail-info" class="detail-info"></dl>
+            <div class="dpanel-body"></div>
+          </section>
+        </div>
 
         <section class="detail-actions" aria-label="傳送給 Agent">
           <h3 class="section-title"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>傳送給 Agent</h3>
@@ -506,10 +524,10 @@
             <button id="btn-refresh-agents" class="btn btn-icon" type="button" title="重新偵測目前視窗的 Agent" aria-label="重新偵測 Agent">
               <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
             </button>
+            <button id="btn-launch-agent" class="btn btn-primary" type="button">
+              <svg class="ic" aria-hidden="true"><use href="#i-send"/></svg><span>傳送到聊天視窗</span>
+            </button>
           </div>
-          <button id="btn-launch-agent" class="btn btn-primary btn-block" type="button">
-            <svg class="ic" aria-hidden="true"><use href="#i-send"/></svg><span>傳送到聊天視窗</span>
-          </button>
           <div id="launch-agent-hint" class="hint">內容只會放進輸入框，不會自動送出，由你確認後按 Enter</div>
         </section>
       </section>

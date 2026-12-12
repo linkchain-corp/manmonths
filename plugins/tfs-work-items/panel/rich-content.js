@@ -174,6 +174,7 @@
   // ---------------------------------------------------------------- DOMPurify
   let purifier = null;
   let current = { base: '' };
+  let mentionNodes = new WeakSet();
   function getPurifier() {
     if (purifier) return purifier;
     const DP = root.DOMPurify;
@@ -182,6 +183,8 @@
     purifier.addHook('uponSanitizeAttribute', (node, data) => {
       const name = data.attrName;
       if (/^on/i.test(name)) { data.keepAttr = false; return; }
+      // TFS 的 @提及：<a href="#" data-vss-mention="...">@名字</a>。記下來，稍後改為不可點的提及標記（屬性本身仍會被移除）
+      if (name === 'data-vss-mention' && node.nodeName === 'A') { mentionNodes.add(node); return; }
       if (name === 'style') {
         const v = filterStyle(data.attrValue);
         if (v) data.attrValue = v; else data.keepAttr = false;
@@ -197,6 +200,7 @@
         const raw = node.getAttribute('href');
         node.removeAttribute('href');
         node.removeAttribute('target');
+        if (mentionNodes.has(node)) { node.setAttribute('class', 'rt-mention'); return; }
         const link = raw ? classifyLink(raw, current.base) : null;
         if (link) {
           node.setAttribute('data-rt-href', link.href);
@@ -255,6 +259,7 @@
       frag = p.sanitize(String(html || '').replace(/<base\b[^>]*>/gi, ''), CONFIG);
     } finally {
       current = { base: '' };
+      mentionNodes = new WeakSet();
     }
     const wrap = document.createElement('div');
     wrap.appendChild(frag);

@@ -238,29 +238,110 @@ test('關聯工項：批次取得目前這一層、無權限與已刪除的工�
   }
 });
 
-test('討論與留言：留言 API（分頁、編輯時間）；沒有留言 API 時改用更新紀錄並說明限制', async () => {
+test('討論與留言：新版留言 API（分頁、編輯時間）；不使用 5.0-preview.2（實際伺服器回傳舊格式且為空）', async () => {
   const d = detailItems();
-  const w = await boot({ items: d.items });
+  const calls = [];
+  const w = await boot({ items: d.items, mock: { onRequest: (req, url) => { if (/\/comments$/.test(url.pathname)) calls.push(url.searchParams.get('api-version')); } } });
   const p1 = await w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA', top: 2 });
   assert.equal(p1.source, 'comments');
+  assert.equal(p1.apiVersion, '7.1-preview.4');
   assert.equal(p1.totalCount, 3);
   assert.equal(p1.comments.length, 2);
   assert.equal(p1.comments[0].html, '<p>第三則</p>', '預設新到舊');
+  assert.equal(p1.comments[0].author, PEOPLE[3].displayName);
+  assert.ok(p1.comments[0].createdDate);
   assert.ok(p1.next?.continuationToken);
-  const p2 = await w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA', top: 2, continuationToken: p1.next.continuationToken });
+  const p2 = await w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA', top: 2, source: 'comments', apiVersion: p1.apiVersion, continuationToken: p1.next.continuationToken });
   assert.equal(p2.comments.length, 1);
   assert.equal(p2.next, null);
   const edited = [...p1.comments, ...p2.comments].find((c) => c.html.includes('已編輯'));
   assert.ok(edited.modifiedDate, '有編輯時間');
   assert.equal([...p1.comments, ...p2.comments].find((c) => c.html.includes('第一則')).modifiedDate, '', '沒有編輯過就不顯示編輯時間');
+  assert.ok(!calls.includes('5.0-preview.2'), `不應呼叫 5.0-preview.2：${calls}`);
+  // 第二筆工項：沿用已確認可用的版本，不重新探測
+  calls.length = 0;
+  await w.call('tfs.getComments', { id: d.task.id, project: 'ProjA' });
+  assert.deepEqual(calls, ['7.1-preview.4']);
+});
 
+test('討論與留言：v1.7.0 根因重現 — 5.0-preview.2 回傳 totalCount 但 comments 為空，新版格式判斷可辨識', async () => {
+  const d = detailItems();
+  const w = await boot({ items: d.items });
+  const base = w.settings.tfsUrl;
+  const raw = await (await fetch(`${base}/ProjA/_apis/wit/workItems/${d.bug.id}/comments?$top=50&order=desc&api-version=5.0-preview.2`)).json();
+  assert.equal(raw.totalCount, 3);
+  assert.equal(raw.comments.length, 0, '舊版本號：有數量但沒有留言（v1.7.0 顯示空白的原因）');
+  assert.equal(Detail.isModernCommentList(raw), false, '舊版格式不可當作新版留言清單');
+  const legacy = await (await fetch(`${base}/ProjA/_apis/wit/workItems/${d.bug.id}/comments?fromRevision=1&$top=50&api-version=5.0-preview.2`)).json();
+  assert.equal(Detail.isLegacyCommentList(legacy), true);
+  assert.equal(Detail.isModernCommentList(legacy), false);
+  const norm = Detail.normalizeLegacyComments(legacy);
+  assert.equal(norm.length, 3);
+  assert.equal(norm[0].author, '王小明');
+  assert.equal(norm[0].createdDate, '2026-12-01T01:00:00Z');
+  assert.match(norm[0].html, /第一則/);
+});
+
+test('討論與留言：只有舊版留言 API 的伺服器（新版本號回 400）改用舊版格式，留言者與時間正確', async () => {
+  const d = detailItems();
+  const w = await boot({ items: d.items, mock: { commentsApi: 'legacy' } });
+  const r = await w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA' });
+  assert.equal(r.source, 'legacy');
+  assert.equal(r.apiVersion, '5.0-preview.2');
+  assert.equal(r.comments.length, 3);
+  assert.deepEqual(r.comments.map((c) => c.author), ['王小明', ME.displayName, PEOPLE[3].displayName]);
+  assert.ok(r.comments.every((c) => c.createdDate && c.html));
+  assert.equal(r.editTime, false);
+  assert.match(r.note, /舊版留言 API/);
+});
+
+test('討論與留言：沒有留言 API 時改用更新紀錄並說明限制；權限、伺服器錯誤與網路錯誤不會變成「沒有討論」', async () => {
+  const d = detailItems();
   const old = await boot({ items: d.items, mock: { commentsApi: false } });
   const r = await old.call('tfs.getComments', { id: d.bug.id, project: 'ProjA' });
   assert.equal(r.source, 'updates');
   assert.equal(r.comments.length, 3);
   assert.equal(r.editTime, false);
-  assert.match(r.note, /沒有留言 API/);
+  assert.match(r.note, /沒有可用的留言 API/);
   await assert.rejects(old.call('tfs.getComments', { id: d.secret.id, project: 'ProjA' }), /403/);
+
+  const control = { commentsFail: 500 };
+  const w = await boot({ items: d.items, mock: { control } });
+  await assert.rejects(w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA' }), /HTTP 500/, '5xx 要回報錯誤，不可改用其他來源後顯示為空');
+  control.commentsFail = 0;
+  control.commentsOffline = true;
+  await assert.rejects(w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA' }));
+  control.commentsOffline = false;
+  const ok = await w.call('tfs.getComments', { id: d.bug.id, project: 'ProjA' });
+  assert.equal(ok.comments.length, 3, '恢復後重試可正常取得');
+  await assert.rejects(w.call('tfs.getComments', { id: d.secret.id, project: 'ProjA' }), /403/);
+});
+
+test('討論與留言：格式處理（HTML、Markdown 的 renderedText、只有 Markdown 原文、刪除的留言）', () => {
+  const res = {
+    totalCount: 4,
+    comments: [
+      { id: 1, format: 'html', text: '<p>HTML <a href="https://x.test">連結</a></p>', renderedText: '<p>處理過</p>', createdBy: { displayName: 'A' }, createdDate: '2026-01-01T00:00:00Z', modifiedDate: '2026-01-01T00:00:00Z', version: 1 },
+      { id: 2, format: 'markdown', text: '**粗體**', renderedText: '<p><strong>粗體</strong></p>', createdBy: { displayName: 'B' }, createdDate: '2026-01-02T00:00:00Z', modifiedDate: '2026-01-03T00:00:00Z', modifiedBy: { displayName: 'B' }, version: 2 },
+      { id: 3, format: 'markdown', text: '# 標題 <script>x</script>', createdBy: { displayName: 'C' }, createdDate: '2026-01-04T00:00:00Z' },
+      { id: 4, text: '<p>已刪除</p>', isDeleted: true, createdBy: { displayName: 'D' }, createdDate: '2026-01-05T00:00:00Z' },
+      { id: 5, format: 'html', text: '', renderedText: '<p>只有 rendered</p>', createdBy: { displayName: 'E' }, createdDate: '2026-01-06T00:00:00Z' }
+    ]
+  };
+  assert.equal(Detail.isModernCommentList(res), true);
+  const out = Detail.normalizeComments(res);
+  assert.equal(out.length, 4, '已刪除的留言不顯示');
+  assert.match(out[0].html, /HTML/);
+  assert.equal(out[1].html, '<p><strong>粗體</strong></p>', 'Markdown 使用伺服器轉好的 HTML');
+  assert.equal(out[1].modifiedDate, '2026-01-03T00:00:00Z');
+  assert.equal(out[1].modifiedBy, 'B');
+  assert.equal(out[1].version, 2);
+  assert.equal(out[2].html, '', 'Markdown 沒有 renderedText 時不當 HTML 解析');
+  assert.equal(out[2].plain, '# 標題 <script>x</script>');
+  assert.equal(out[3].html, '<p>只有 rendered</p>');
+  assert.equal(Detail.isModernCommentList({ comments: [{ revision: 2, text: 'x' }] }), false);
+  assert.equal(Detail.isModernCommentList({ totalCount: 1, fromRevisionCount: 0, count: 0, comments: [] }), false);
+  assert.equal(Detail.isModernCommentList(null), false);
 });
 
 // ---------------------------------------------------------------- 圖片與附件

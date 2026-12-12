@@ -225,3 +225,33 @@ test('設定頁區塊收合：預設全部展開，只保存字串清單；每�
   assert.ok(sections.length >= 5, `找到 ${sections.length} 個區塊`);
   for (const m of sections) assert.match(m[1], /id="[a-z-]+-section"/, `「${m[2]}」需要 id 才能記住收合狀態`);
 });
+
+// ---------------------------------------------------------------- v1.7.1
+test('版本資訊一致：orca-plugin.json、CHANGELOG、README、Worker 的 PLUGIN_VERSION', async () => {
+  const root = new URL('../', import.meta.url);
+  const manifest = JSON.parse(fs.readFileSync(new URL('orca-plugin.json', root), 'utf8'));
+  const changelog = fs.readFileSync(new URL('CHANGELOG.md', root), 'utf8');
+  const readme = fs.readFileSync(new URL('README.md', root), 'utf8');
+  const worker = fs.readFileSync(new URL('worker/index.mjs', root), 'utf8');
+  const v = manifest.version;
+  assert.match(v, /^\d+\.\d+\.\d+$/);
+  assert.equal(/^## (\d+\.\d+\.\d+)/m.exec(changelog)[1], v, 'CHANGELOG 最上面的版本');
+  assert.ok(readme.includes(`## ${v} 版本說明`), 'README 有這一版的說明');
+  assert.equal(/PLUGIN_VERSION = '([\d.]+)'/.exec(worker)[1], v, 'Worker 的版本常數');
+  assert.ok(!/Orca-TFS-WorkItems\/\d/.test(worker), 'User-Agent 不寫死版本');
+});
+
+test('頁籤式詳情：五個頁籤依序、每個頁籤有對應的內容容器，固定資訊區包含必要元素', () => {
+  const html = read('index.html');
+  const detail = read('detail-view.js');
+  const tabs = [...detail.matchAll(/\{ key: '(\w+)', label: '([^']+)'/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(tabs, [['desc', '描述'], ['comments', '討論'], ['attachments', '附件'], ['links', '連結'], ['other', '其他']]);
+  for (const [k] of tabs) assert.match(html, new RegExp(`id="dpanel-${k}" class="dpanel"[^>]*>[\\s\\S]*?class="dpanel-body"`), `缺少 dpanel-${k}`);
+  const fixed = html.slice(html.indexOf('class="detail-fixed"'), html.indexOf('id="detail-tabs"'));
+  for (const id of ['btn-close-detail', 'detail-badges', 'detail-title', 'detail-project', 'detail-assignee', 'btn-detail-refresh', 'btn-detail-open']) {
+    assert.ok(fixed.includes(`id="${id}"`), `固定資訊區缺少 ${id}`);
+  }
+  assert.ok(html.indexOf('id="detail-tabs"') < html.indexOf('id="detail-body"'), '頁籤列在內容區上方');
+  assert.ok(html.indexOf('id="detail-body"') < html.indexOf('class="detail-actions"'), '傳送給 Agent 在內容區下方（不在頁籤內）');
+  assert.ok(!/innerHTML\s*=\s*(?!['"`]{2})/.test(detail), 'detail-view.js 不使用 innerHTML 放內容');
+});

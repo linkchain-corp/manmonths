@@ -11,6 +11,8 @@ import { createCacheStore, defaultCacheDir, sha256 } from './cache-store.mjs';
 import * as Detail from './detail.mjs';
 import { createBlobStore } from './blob-store.mjs';
 
+// 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
+export const PLUGIN_VERSION = '1.7.1';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
@@ -682,7 +684,7 @@ function tfsRequestPat(config, relativePath, { method = 'GET', body = null, cont
     const headers = {
       Authorization: `Basic ${authToken}`,
       Accept: binary ? '*/*' : 'application/json',
-      'User-Agent': 'Orca-TFS-WorkItems/1.1.0'
+      'User-Agent': `Orca-TFS-WorkItems/${PLUGIN_VERSION}`
     };
 
     if (payload !== null) {
@@ -1753,9 +1755,55 @@ export default function activate(orca) {
     return { items: ids.filter((i) => found.has(i)).map((i) => found.get(i)), missing: ids.filter((i) => !found.has(i)) };
   });
 
-  // 討論與留言（唯讀）：
-  //   1. 留言 API（Azure DevOps Server 2019 起，5.0-preview.2）：留言者、時間、內容、編輯時間，以 continuationToken 分頁
-  //   2. 舊版伺服器沒有留言 API 時，改用工項更新紀錄（updates）中的「討論」（System.History）；這個來源沒有編輯時間
+  // 討論與留言（唯讀）。v1.7.1 修正：
+  //   v1.7.0 以 api-version=5.0-preview.2 呼叫留言 API，但 Azure DevOps Server（實測 2022）對這個版本號回應的是
+  //   「舊版依修訂版號」的格式（revision／revisedBy／revisedDate，以 fromRevision 分頁），且沒帶 fromRevision 時
+  //   回傳 totalCount 卻是空的 comments，造成「有討論數量、展開後空白」。
+  //   現在的順序：
+  //     1. 新版留言 API（7.1-preview.4 → 7.0-preview.3 → 6.0-preview.3 → 5.1-preview.3）：留言者、時間、內容、編輯紀錄、格式
+  //     2. 舊版留言 API（5.0-preview.2 → 4.1-preview.2，帶 fromRevision）：TFS 2018 等舊版伺服器
+  //     3. 工項更新紀錄（updates）中的 System.History：沒有任何留言 API 時
+  //   只有「這個版本不支援」（HTTP 400／404 或回傳格式不符）才往下一級；逾時、5xx、權限錯誤直接回報給面板（可重試），
+  //   不會把失敗當作「沒有討論」。可用的版本記在記憶體中，同一個 Collection 不再重複探測。
+  const COMMENT_MODERN = ['7.1-preview.4', '7.0-preview.3', '6.0-preview.3', '5.1-preview.3'];
+  const COMMENT_LEGACY = ['5.0-preview.2', '4.1-preview.2'];
+  const commentApiMemo = new Map(); // tfsUrl -> { kind: 'modern'|'legacy'|'updates', version }
+  const isUnsupported = (e) => /HTTP 40[04]/.test(e?.message || '') && !isForbidden(e);
+
+  async function modernComments(cfg, project, id, version, { top, order, continuationToken }) {
+    const q = new URLSearchParams({ $top: String(top), order, $expand: 'renderedText', 'api-version': version });
+    if (continuationToken) q.set('continuationToken', String(continuationToken).slice(0, 500));
+    const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workItems/${id}/comments?${q}`);
+    if (!Detail.isModernCommentList(res)) return null; // 回傳的是舊版格式或其他內容：視為這個版本不適用
+    return {
+      source: 'comments',
+      apiVersion: version,
+      comments: Detail.normalizeComments(res),
+      totalCount: Number.isFinite(Number(res.totalCount)) ? Number(res.totalCount) : null,
+      next: res.continuationToken ? { continuationToken: String(res.continuationToken) } : null,
+      editTime: true
+    };
+  }
+
+  async function legacyComments(cfg, project, id, version, { top, fromRevision }) {
+    const q = new URLSearchParams({ fromRevision: String(fromRevision || 1), $top: String(top), order: 'asc', 'api-version': version });
+    const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workItems/${id}/comments?${q}`);
+    if (!Detail.isLegacyCommentList(res)) return null;
+    const comments = Detail.normalizeLegacyComments(res);
+    const revs = (res.comments || []).map((c) => Number(c.revision)).filter(Number.isFinite);
+    const last = revs.length ? Math.max(...revs) : 0;
+    const more = comments.length >= top && Number(res.fromRevisionCount) > comments.length && last > 0;
+    return {
+      source: 'legacy',
+      apiVersion: version,
+      comments,
+      totalCount: Number.isFinite(Number(res.totalCount)) ? Number(res.totalCount) : null,
+      next: more ? { fromRevision: last + 1 } : null,
+      editTime: false,
+      note: '此 TFS 版本只有舊版留言 API：可顯示留言者、時間與內容，但無法顯示編輯紀錄。'
+    };
+  }
+
   handle('tfs.getComments', async (input = {}) => {
     const id = Number(input.id);
     if (!Number.isInteger(id) || id <= 0) throw makeError('缺少有效的工項 ID。', 'invalid_params');
@@ -1763,24 +1811,44 @@ export default function activate(orca) {
     const project = String(input.project || '').trim();
     const top = clampInt(input.top, 1, 200, 50);
     const order = input.order === 'asc' ? 'asc' : 'desc';
+    const memo = commentApiMemo.get(cfg.tfsUrl);
+    const remember = (kind, version) => commentApiMemo.set(cfg.tfsUrl, { kind, version });
+
+    // 後續分頁：沿用第一頁的來源與版本
+    if (input.source === 'comments' && input.apiVersion && project) {
+      const r = await modernComments(cfg, project, id, String(input.apiVersion), { top, order, continuationToken: input.continuationToken });
+      if (r) return r;
+      throw makeError('TFS 留言 API 回傳的格式不正確，請重新載入討論。');
+    }
+    if (input.source === 'legacy' && input.apiVersion && project) {
+      const r = await legacyComments(cfg, project, id, String(input.apiVersion), { top: 200, fromRevision: clampInt(input.fromRevision, 1, 1000000, 1) });
+      if (r) return r;
+      throw makeError('TFS 留言 API 回傳的格式不正確，請重新載入討論。');
+    }
+
     if (input.source !== 'updates' && project) {
-      try {
-        const q = new URLSearchParams({ $top: String(top), order, 'api-version': '5.0-preview.2' });
-        if (input.continuationToken) q.set('continuationToken', String(input.continuationToken).slice(0, 500));
-        const res = await tfsRequest(cfg, `${encodeURIComponent(project)}/_apis/wit/workItems/${id}/comments?${q}`);
-        if (res && Array.isArray(res.comments)) {
-          return {
-            source: 'comments',
-            comments: Detail.normalizeComments(res),
-            totalCount: Number.isFinite(Number(res.totalCount)) ? Number(res.totalCount) : null,
-            next: res.continuationToken ? { continuationToken: String(res.continuationToken) } : null,
-            editTime: true
-          };
+      const tried = [];
+      const modern = memo?.kind === 'modern' ? [memo.version, ...COMMENT_MODERN.filter((v) => v !== memo.version)] : memo?.kind ? [] : COMMENT_MODERN;
+      for (const v of modern) {
+        try {
+          const r = await modernComments(cfg, project, id, v, { top, order });
+          if (r) { remember('modern', v); return r; }
+          tried.push(`${v}：格式不符`);
+        } catch (e) {
+          if (!isUnsupported(e)) throw e; // 逾時、5xx、權限：交給面板顯示錯誤與重試
+          tried.push(`${v}：${/HTTP 404/.test(e.message) ? '404' : '400'}`);
         }
-      } catch (e) {
-        if (isAuthFailure(e) || isForbidden(e)) throw e;
-        // 404／400：伺服器沒有留言 API（或版本不支援）→ 改用更新紀錄
       }
+      const legacy = memo?.kind === 'legacy' ? [memo.version, ...COMMENT_LEGACY.filter((v) => v !== memo.version)] : memo?.kind === 'updates' ? [] : COMMENT_LEGACY;
+      for (const v of legacy) {
+        try {
+          const r = await legacyComments(cfg, project, id, v, { top: 200, fromRevision: 1 });
+          if (r) { remember('legacy', v); return r; }
+        } catch (e) {
+          if (!isUnsupported(e)) throw e;
+        }
+      }
+      remember('updates', '');
     }
     const skip = clampInt(input.skip, 0, 100000, 0);
     const PAGE = 200;
@@ -1789,11 +1857,14 @@ export default function activate(orca) {
     const count = Array.isArray(res?.value) ? res.value.length : 0;
     return {
       source: 'updates',
+      apiVersion: cfg.apiVersion,
       comments: list,
       totalCount: null,
       next: count >= PAGE ? { skip: skip + PAGE } : null,
       editTime: false,
-      note: '此 TFS 版本沒有留言 API，改由工項歷程中的「討論」紀錄顯示；無法顯示留言的編輯時間。'
+      note: input.source === 'updates'
+        ? '已改由工項歷程中的「討論」紀錄顯示；這個來源無法顯示留言的編輯紀錄。'
+        : '此 TFS 版本沒有可用的留言 API，改由工項歷程中的「討論」紀錄顯示；無法顯示留言的編輯紀錄。'
     };
   });
 

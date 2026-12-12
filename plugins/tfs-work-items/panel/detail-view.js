@@ -1,88 +1,236 @@
-// 第四階段：工項詳情的內容區（掛在 window.TfsDetail）。
+// 工項詳情的內容區（掛在 window.TfsDetail）。v1.7.1 起改為頁籤式：描述／討論／附件／連結／其他。
 //
-// 負責 #detail-body 內各區塊：說明／重現步驟／驗收條件／系統資訊等 HTML 欄位、其他欄位、附件、關聯、連結、討論與留言。
-// - 每個區塊可依標題展開／收合，狀態記在個人偏好（prefs.detailSections）；各區塊獨立載入，一個失敗不影響其他。
+// - 頁籤資料依工項分開保存（同一工項切換頁籤、或在瀏覽路徑中返回時重複使用，不重複呼叫 API）；
+//   工項的 rev 或修改時間改變（背景更新、重新整理）時，討論與關聯工項標示為過期，在頁籤開啟時於背景重新取得。
+// - 每個頁籤各自有載入中、錯誤與重試狀態；請求帶有序號，快速切換工項或頁籤時舊請求的結果不會覆蓋新資料。
+// - 切換到不同工項時回到「描述」頁籤；同一工項重新繪製（背景更新、主題切換）時保留目前頁籤與各頁籤的捲動位置。
 // - HTML 一律經 TfsRich（DOMPurify 白名單）清理後以 DOM 節點加入，不把原始 HTML 放進 innerHTML。
-// - 圖片延遲載入（接近可視範圍才下載，同時最多 3 張），失敗可重試；外部圖片不自動載入。
+// - 圖片延遲載入（接近可視範圍才下載，同時最多 3 張），失敗可重試；外部圖片不自動載入；隱藏頁籤內的圖片不下載。
 // - 附件只在使用者操作時下載；以 Orca 的儲存對話框存檔（同名檔案由系統對話框詢問是否取代，不會無聲覆蓋）。
 (function (root) {
   'use strict';
 
-  const SECTION_DEFAULTS = { rich: true, attachments: true, relations: true, links: false, fields: false, comments: false };
+  const TABS = [
+    { key: 'desc', label: '描述', icon: 'item' },
+    { key: 'comments', label: '討論', icon: 'comment' },
+    { key: 'attachments', label: '附件', icon: 'attach' },
+    { key: 'links', label: '連結', icon: 'link' },
+    { key: 'other', label: '其他', icon: 'info' }
+  ];
+  const TAB_KEYS = TABS.map((t) => t.key);
   const TEXT_PREVIEW_MAX = 1024 * 1024;
+  const STORE_MAX = 40;          // 記憶體中保留頁籤資料的工項數
+  const LEGACY_MAX_PAGES = 10;   // 舊版留言 API／歷程：最多讀取的頁數
   const KIND_ICON = { image: 'image', pdf: 'pdf', text: 'file-text', archive: 'archive', doc: 'file-text', sheet: 'file', slide: 'file', media: 'file', file: 'file' };
 
   function create(d) {
     const { icon, el, request, media, viewer } = d;
-    let state = null;          // 目前渲染的工項：{ id, item, root, imgs: [], observer, comments }
+    const scroller = d.scroller;   // 頁籤內容的捲動區（#detail-body）
+    let state = null;              // 目前顯示的工項：{ id, item, mode, root, observer, sigs, built, scroll, sig }
     let imgQueue = [];
     let imgActive = 0;
+    let activeTab = 'desc';
+    const store = new Map();       // 工項編號 → { revKey, comments, related }（頁籤資料，依工項隔離）
+    const tabs = {};
 
-    // ------------------------------------------------------------ 區塊（可收合）
-    function sectionOpen(key, defOpen) {
-      const v = d.getPrefs().detailSections || {};
-      return Object.prototype.hasOwnProperty.call(v, key) ? Boolean(v[key]) : defOpen;
-    }
-    function setSectionOpen(key, open) {
-      const prefs = d.getPrefs();
-      prefs.detailSections = { ...(prefs.detailSections || {}), [key]: Boolean(open) };
-      d.savePrefs();
-    }
-
-    /** 建立區塊；onFirstOpen 只在第一次展開時呼叫（延遲載入） */
-    function section(key, title, { iconName, count, defOpen = true, tools, onFirstOpen, cls = '' } = {}) {
-      const sec = el('section', `dsec${cls ? ` ${cls}` : ''}`);
-      sec.dataset.key = key;
-      const head = el('h3', 'dsec-head');
-      const btn = el('button', 'dsec-toggle');
-      btn.type = 'button';
-      const bodyId = `dsec-${key.replace(/[^\w-]/g, '_')}`;
-      btn.setAttribute('aria-controls', bodyId);
-      btn.appendChild(icon('chevron-right', 'chev'));
-      if (iconName) btn.appendChild(icon(iconName));
-      btn.appendChild(el('span', 'dsec-title', title));
-      const countEl = el('span', 'dsec-count', count === undefined || count === null ? '' : String(count));
-      if (count === undefined || count === null) countEl.classList.add('hidden');
-      btn.appendChild(countEl);
-      head.appendChild(btn);
-      const toolsEl = el('span', 'dsec-tools');
-      if (tools) toolsEl.appendChild(tools);
-      head.appendChild(toolsEl);
-      const body = el('div', 'dsec-body');
-      body.id = bodyId;
-      sec.append(head, body);
-      let opened = false;
-      const apply = (open) => {
-        sec.classList.toggle('is-collapsed', !open);
-        body.hidden = !open;
-        btn.setAttribute('aria-expanded', String(open));
-        btn.title = `${open ? '收合' : '展開'}「${title}」`;
-        toolsEl.classList.toggle('hidden', !open);
-        if (open && !opened) { opened = true; if (onFirstOpen) queueMicrotask(onFirstOpen); } // 等區塊建立完成後才載入
-      };
-      btn.addEventListener('click', () => {
-        const open = btn.getAttribute('aria-expanded') !== 'true';
-        setSectionOpen(key, open);
-        apply(open);
-        if (open) observeImages(body);
+    // ------------------------------------------------------------ 頁籤列
+    function setupTabs() {
+      const list = d.tabsEl;
+      list.setAttribute('role', 'tablist');
+      list.setAttribute('aria-label', '工項內容');
+      for (const t of TABS) {
+        const panel = d.panels[t.key];
+        const body = panel.querySelector('.dpanel-body') || panel;
+        const btn = el('button', 'dtab');
+        btn.type = 'button';
+        btn.id = `dtab-${t.key}`;
+        btn.dataset.tab = t.key;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-controls', panel.id);
+        btn.appendChild(icon(t.icon));
+        btn.appendChild(el('span', 'dtab-label', t.label));
+        const count = el('span', 'dtab-count hidden');
+        btn.appendChild(count);
+        btn.addEventListener('click', () => showTab(t.key));
+        list.appendChild(btn);
+        panel.setAttribute('role', 'tabpanel');
+        panel.setAttribute('aria-labelledby', btn.id);
+        panel.tabIndex = -1;
+        tabs[t.key] = { btn, count, panel, body };
+      }
+      list.addEventListener('keydown', (e) => {
+        const i = TAB_KEYS.indexOf(activeTab);
+        let next = -1;
+        if (e.key === 'ArrowRight') next = (i + 1) % TAB_KEYS.length;
+        else if (e.key === 'ArrowLeft') next = (i - 1 + TAB_KEYS.length) % TAB_KEYS.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = TAB_KEYS.length - 1;
+        if (next < 0) return;
+        e.preventDefault();
+        showTab(TAB_KEYS[next]);
+        tabs[TAB_KEYS[next]].btn.focus();
       });
-      apply(sectionOpen(key, defOpen));
-      return { sec, body, head, tools: toolsEl, setCount(n) { countEl.textContent = n === null || n === undefined ? '' : String(n); countEl.classList.toggle('hidden', n === null || n === undefined); }, isOpen: () => btn.getAttribute('aria-expanded') === 'true' };
+      applyTabUi();
     }
 
+    function setCount(key, n, { title = '' } = {}) {
+      const c = tabs[key].count;
+      const known = Number.isFinite(n);
+      c.textContent = known ? String(n) : '';
+      c.classList.toggle('hidden', !known);
+      c.classList.toggle('is-zero', known && n === 0);
+      const t = TABS.find((x) => x.key === key);
+      tabs[key].btn.title = known ? `${t.label}（${n}）${title ? `：${title}` : ''}` : t.label;
+    }
+
+    function updateCounts() {
+      const item = state && state.mode === 'item' ? state.item : null;
+      if (!item) { for (const k of ['comments', 'attachments', 'links']) setCount(k, NaN); return; }
+      setCount('attachments', (item.attachments || []).length);
+      setCount('links', linkTotal(item));
+      setCount('comments', commentCountOf(item));
+    }
+
+    function linkTotal(item) {
+      return (item.relations || []).reduce((n, g) => n + g.ids.length, 0) + (item.links || []).length + (item.artifacts || []).reduce((n, a) => n + a.count, 0);
+    }
+
+    /**
+     * 討論數量：工項欄位 System.CommentCount 與留言 API 的 totalCount 取較大者（兩者不一致時不可顯示較少的數量，
+     * 內容也會顯示「數量不一致」的警告而不是「沒有討論」）；兩者都還沒有時不顯示（不顯示錯誤的 0）。
+     */
+    function expectedComments(item) {
+      const c = entryOf(item.id).comments;
+      const known = [];
+      if (Number.isFinite(item.commentCount)) known.push(item.commentCount);
+      if (c.status === 'done' || c.items.length) {
+        if ((c.source === 'comments' || c.source === 'legacy') && Number.isFinite(c.totalCount)) known.push(c.totalCount);
+        else if (!c.next) known.push(c.items.length);
+      }
+      return known.length ? Math.max(...known) : NaN;
+    }
+    const commentCountOf = expectedComments;
+
+    function applyTabUi() {
+      for (const t of TABS) {
+        const on = t.key === activeTab;
+        const { btn, panel } = tabs[t.key];
+        btn.classList.toggle('is-active', on);
+        btn.setAttribute('aria-selected', String(on));
+        btn.tabIndex = on ? 0 : -1;
+        panel.hidden = !on;
+      }
+    }
+
+    /** 切換頁籤：不重新載入工項；只有該頁籤第一次開啟（或資料過期）時才載入它自己的資料 */
+    function showTab(key, { keepScroll = false } = {}) {
+      if (!tabs[key]) return;
+      const prev = activeTab;
+      if (state && prev !== key) state.scroll[prev] = scroller.scrollTop;
+      activeTab = key;
+      applyTabUi();
+      ensurePanel(key);
+      if (!keepScroll) scroller.scrollTop = state ? state.scroll[key] || 0 : 0;
+      if (prev !== key) {
+        const p = tabs[key].panel;
+        p.classList.remove('is-entering');
+        void p.offsetWidth; // 重新觸發淡入
+        p.classList.add('is-entering');
+        tabs[key].btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+      if (d.onTabChange) d.onTabChange(key);
+    }
+
+    function ensurePanel(key) {
+      if (!state || state.mode !== 'item') return;
+      if (!state.built[key]) buildPanel(key);
+      if (key === 'comments') {
+        const c = entryOf(state.id).comments;
+        if (c.status === 'idle' || (c.stale && c.status !== 'loading')) loadComments(state.item);
+      }
+      if (key === 'links') {
+        const r = entryOf(state.id).related;
+        if ((r.status === 'idle' || (r.stale && r.status !== 'loading')) && (state.item.relations || []).length) loadRelated(state.item);
+      }
+      observeImages(tabs[key].body);
+    }
+
+    function buildPanel(key, { keepScroll = true } = {}) {
+      const { body } = tabs[key];
+      const top = scroller.scrollTop;
+      body.textContent = '';
+      try {
+        ({ desc: descPanel, comments: commentsPanel, attachments: attachmentsPanel, links: linksPanel, other: otherPanel })[key](body, state.item);
+      } catch (e) {
+        body.appendChild(note(`此頁籤無法顯示：${e.message || e}`, 'is-error'));
+      }
+      state.built[key] = true;
+      if (key === activeTab) {
+        observeImages(body);
+        if (keepScroll) scroller.scrollTop = top;
+      }
+    }
+
+    // ------------------------------------------------------------ 依工項隔離的頁籤資料
+    function entryOf(id) {
+      let e = store.get(id);
+      if (e) { store.delete(id); store.set(id, e); return e; }
+      e = {
+        revKey: '',
+        comments: { status: 'idle', stale: false, items: [], source: '', apiVersion: '', next: null, totalCount: null, note: '', error: '', token: 0, loadingMore: false, order: '' },
+        related: { status: 'idle', stale: false, found: new Map(), missing: new Set(), error: '', token: 0 }
+      };
+      store.set(id, e);
+      while (store.size > STORE_MAX) store.delete(store.keys().next().value);
+      return e;
+    }
+
+    // ------------------------------------------------------------ 共用小元件
     function note(text, cls = '') {
       return el('div', `dnote${cls ? ` ${cls}` : ''}`, text);
     }
 
-    function retryRow(msg, onRetry) {
-      const box = el('div', 'dnote is-error');
+    function emptyState(iconName, text, sub = '') {
+      const box = el('div', 'dempty');
+      const ic = el('span', 'dempty-icon');
+      ic.appendChild(icon(iconName));
+      box.appendChild(ic);
+      box.appendChild(el('div', 'dempty-text', text));
+      if (sub) box.appendChild(el('div', 'dempty-sub', sub));
+      return box;
+    }
+
+    function retryRow(msg, onRetry, { label = '重新載入', extra } = {}) {
+      const box = el('div', 'dnote is-error dstate');
+      box.setAttribute('role', 'alert');
       box.appendChild(icon('alert'));
-      box.appendChild(el('span', '', msg));
-      const b = el('button', 'btn btn-sm', '重試');
+      box.appendChild(el('span', 'dstate-text', msg));
+      const actions = el('span', 'dstate-actions');
+      const b = el('button', 'btn btn-sm', label);
       b.type = 'button';
       b.addEventListener('click', onRetry);
-      box.appendChild(b);
+      actions.appendChild(b);
+      if (extra) actions.appendChild(extra);
+      box.appendChild(actions);
       return box;
+    }
+
+    function loadingRow(text) {
+      const n = note(text, 'is-loading');
+      n.setAttribute('role', 'status');
+      return n;
+    }
+
+    /** 錯誤訊息分類（權限不足、網路、逾時、伺服器錯誤），讓使用者知道原因 */
+    function errorText(prefix, e) {
+      const msg = String((e && e.message) || e || '未知錯誤');
+      let why = '';
+      if (/HTTP 401|驗證失敗/.test(msg)) why = '驗證失敗';
+      else if (/HTTP 403|權限/.test(msg)) why = '權限不足';
+      else if (/逾時|timeout/i.test(msg)) why = '連線逾時';
+      else if (/HTTP 5\d\d/.test(msg)) why = 'TFS 伺服器錯誤';
+      else if (/無法連線|ECONN|網路|socket|network/i.test(msg)) why = '網路錯誤';
+      return `${prefix}${why ? `（${why}）` : ''}：${msg}`;
     }
 
     // ------------------------------------------------------------ 圖片（延遲載入、重試、預覽）
@@ -241,48 +389,33 @@
       if (href) d.openExternal(href);
     }
 
-    // ------------------------------------------------------------ 其他欄位
-    function fieldsSection(item) {
-      const extra = item.extra || [];
-      if (!extra.length) return null;
-      const s = section('fields', '其他欄位', { iconName: 'info', count: extra.length, defOpen: SECTION_DEFAULTS.fields });
-      const dl = el('dl', 'dfields');
-      for (const f of extra) {
-        const row = el('div', 'dfield');
-        const dt = el('dt', '', f.name);
-        dt.title = f.ref || f.name;
-        let text = f.value;
-        if (f.kind === 'date' && text) text = d.formatDateTime(text);
-        if (f.kind === 'bool') text = text === true || text === 'true' ? '是' : '否';
-        const dd = el('dd', '', String(text ?? ''));
-        dd.title = String(text ?? '');
-        row.append(dt, dd);
-        dl.appendChild(row);
-      }
-      s.body.appendChild(dl);
-      return s.sec;
-    }
-
     // ------------------------------------------------------------ 附件
-    function attachmentsSection(item) {
+    function attachmentsPanel(body, item) {
       const atts = item.attachments || [];
-      if (!atts.length) return null;
+      if (!atts.length) { body.appendChild(emptyState('attach', '這筆工項沒有附件')); return; }
       const selected = new Set();
+      const bar = el('div', 'dpanel-bar');
+      const summary = el('span', 'dpanel-summary', `共 ${atts.length} 個附件`);
+      const imgCount = atts.filter((a) => a.valid && a.kind === 'image').length;
+      if (imgCount) summary.textContent += `（圖片 ${imgCount}）`;
+      bar.appendChild(summary);
       const tools = el('span', 'att-tools');
+      const selLabel = el('label', 'att-selall');
       const selAll = el('input');
       selAll.type = 'checkbox';
       selAll.className = 'att-check';
-      selAll.title = '全選';
       selAll.setAttribute('aria-label', '全選附件');
+      selLabel.append(selAll, el('span', '', '全選'));
       const batchBtn = el('button', 'btn btn-sm att-batch');
       batchBtn.type = 'button';
       batchBtn.appendChild(icon('download'));
       const batchLabel = el('span', '', '下載所選');
       batchBtn.appendChild(batchLabel);
       batchBtn.disabled = true;
-      if (atts.filter((a) => a.valid).length > 1) tools.append(selAll, batchBtn);
+      if (atts.filter((a) => a.valid).length > 1) tools.append(selLabel, batchBtn);
+      bar.appendChild(tools);
+      body.appendChild(bar);
 
-      const s = section('attachments', '附件', { iconName: 'attach', count: atts.length, defOpen: SECTION_DEFAULTS.attachments, tools });
       const list = el('ul', 'att-list');
       const rows = [];
       const refresh = () => {
@@ -308,8 +441,7 @@
         refresh();
       });
       batchBtn.addEventListener('click', () => batchDownload(atts, [...selected].sort((a, b) => a - b), rows, batchBtn, item));
-      s.body.appendChild(list);
-      return s.sec;
+      body.appendChild(list);
     }
 
     function attachmentRow(att, index, all, onSelect) {
@@ -324,6 +456,7 @@
       ic.appendChild(icon(KIND_ICON[att.kind] || 'file'));
       const main = el('div', 'att-main');
       const name = el('div', 'att-name', att.name);
+      if (att.valid && att.kind === 'image') { name.classList.add('is-previewable'); name.addEventListener('click', () => previewImageAttachment(att, all)); }
       name.title = att.comment ? `${att.name}\n${att.comment}` : att.name;
       const meta = el('div', 'att-meta');
       const parts = [];
@@ -482,53 +615,292 @@
       }
     }
 
-    // ------------------------------------------------------------ 關聯
-    function relationsSection(item) {
+    // ------------------------------------------------------------ 描述
+    function descPanel(body, item) {
+      const rich = item.rich || [];
+      if (!rich.length) { body.appendChild(emptyState('item', '這筆工項沒有描述內容', '說明、驗收條件、重現步驟等欄位都是空白的。')); return; }
+      for (const r of rich) {
+        const block = el('section', 'dblock');
+        block.dataset.ref = r.ref;
+        const h = el('h3', 'dblock-title');
+        h.appendChild(icon(r.ref === 'Microsoft.VSTS.TCM.ReproSteps' ? 'bug' : 'item'));
+        h.appendChild(el('span', '', r.name));
+        block.appendChild(h);
+        block.appendChild(richBlock(r.html, { truncated: r.truncated }));
+        body.appendChild(block);
+      }
+    }
+
+    // ------------------------------------------------------------ 討論（唯讀）
+    const commentOrder = () => (d.getPrefs().commentOrder === 'asc' ? 'asc' : 'desc');
+
+    /** 載入討論：more＝載入下一頁；source='updates'＝改從工項歷程讀取（留言 API 結果與數量不一致時由使用者選擇） */
+    async function loadComments(item, { more = false, source = '' } = {}) {
+      const id = item.id;
+      const c = entryOf(id).comments;
+      if (c.status === 'loading' || (more && c.loadingMore)) return;
+      const token = ++c.token;
+      if (more) c.loadingMore = true; else c.status = 'loading';
+      c.error = '';
+      refreshComments(id);
+      try {
+        const order = commentOrder();
+        const base = { id, project: item.projectName, top: 50, order };
+        let input = { ...base, ...(source === 'updates' ? { source: 'updates' } : {}) };
+        if (more && c.next) {
+          if (c.next.continuationToken) input = { ...base, source: 'comments', apiVersion: c.apiVersion, continuationToken: c.next.continuationToken };
+          else if (c.next.fromRevision) input = { ...base, source: 'legacy', apiVersion: c.apiVersion, fromRevision: c.next.fromRevision };
+          else if (c.next.skip !== undefined) input = { ...base, source: 'updates', skip: c.next.skip };
+        }
+        let res = await request('tfs.getComments', input);
+        if (c.token !== token) return;
+        let items = more ? c.items.concat(res.comments || []) : (res.comments || []);
+        let next = res.next || null;
+        // 舊版留言 API 與歷程沒有伺服器端排序：一次讀完（最多 10 頁）後在面板排序
+        for (let pages = 1; next && (res.source === 'legacy' || res.source === 'updates') && pages < LEGACY_MAX_PAGES; pages++) {
+          const nin = res.source === 'legacy'
+            ? { ...base, source: 'legacy', apiVersion: res.apiVersion, fromRevision: next.fromRevision }
+            : { ...base, source: 'updates', skip: next.skip };
+          const r2 = await request('tfs.getComments', nin);
+          if (c.token !== token) return;
+          items = items.concat(r2.comments || []);
+          next = r2.next || null;
+        }
+        Object.assign(c, {
+          status: 'done', stale: false, items, next, order,
+          source: res.source || '', apiVersion: res.apiVersion || '', note: res.note || '',
+          totalCount: Number.isFinite(res.totalCount) ? res.totalCount : (more ? c.totalCount : null)
+        });
+      } catch (e) {
+        if (c.token !== token) return;
+        c.error = errorText(more ? '無法載入更多討論' : '無法載入討論', e);
+        c.status = more || c.items.length ? 'done' : 'error';
+      } finally {
+        if (c.token === token) { c.loadingMore = false; refreshComments(id); }
+      }
+    }
+
+    /** 討論資料改變：只有目前顯示的是同一筆工項時才重繪（其他工項的結果保存在 store，切回時使用） */
+    function refreshComments(id) {
+      if (!state || state.id !== id || state.mode !== 'item') return;
+      updateCounts();
+      if (state.built.comments || activeTab === 'comments') buildPanel('comments');
+    }
+
+    function commentsPanel(body, item) {
+      const c = entryOf(item.id).comments;
+      const expected = Number.isFinite(expectedComments(item)) ? expectedComments(item) : null;
+
+      const bar = el('div', 'dpanel-bar');
+      const summary = el('span', 'dpanel-summary');
+      if (c.status === 'loading' && !c.items.length) summary.textContent = expected ? `共 ${expected} 則，載入中…` : '載入中…';
+      else if (c.items.length) summary.textContent = expected && expected > c.items.length ? `已載入 ${c.items.length} / ${expected} 則` : `共 ${c.items.length} 則`;
+      else summary.textContent = expected ? `共 ${expected} 則` : '';
+      bar.appendChild(summary);
+      const tools = el('span', 'dpanel-tools');
+      const sortBtn = el('button', 'btn btn-ghost btn-xs cm-sort', commentOrder() === 'asc' ? '舊→新' : '新→舊');
+      sortBtn.type = 'button';
+      sortBtn.title = `目前排序：${commentOrder() === 'asc' ? '由舊到新' : '由新到舊'}；按一下切換`;
+      sortBtn.disabled = c.status === 'loading';
+      sortBtn.addEventListener('click', () => {
+        const prefs = d.getPrefs();
+        prefs.commentOrder = commentOrder() === 'asc' ? 'desc' : 'asc';
+        d.savePrefs();
+        // 已全部載入：在面板重新排序，不再呼叫 API；新版留言 API 還有下一頁時才重新向 TFS 讀取
+        if (c.status === 'done' && !c.next) buildPanel('comments', { keepScroll: false });
+        else loadComments(item);
+      });
+      const reload = el('button', 'btn btn-ghost btn-xs btn-icon cm-reload');
+      reload.type = 'button';
+      reload.appendChild(icon('refresh'));
+      reload.title = '重新載入討論';
+      reload.setAttribute('aria-label', reload.title);
+      reload.disabled = c.status === 'loading';
+      if (c.status === 'loading') reload.classList.add('is-loading');
+      reload.addEventListener('click', () => loadComments(item));
+      tools.append(sortBtn, reload);
+      bar.appendChild(tools);
+      body.appendChild(bar);
+
+      if (c.note && c.items.length) body.appendChild(note(c.note, 'is-info cm-note'));
+
+      if (c.status === 'loading' && !c.items.length) { body.appendChild(loadingRow('載入討論中…')); return; }
+      if (c.status === 'error') { body.appendChild(retryRow(c.error, () => loadComments(item))); return; }
+      if (c.status === 'idle') return;
+      if (c.error) body.appendChild(retryRow(`${c.error}（目前顯示先前載入的內容）`, () => loadComments(item)));
+
+      if (!c.items.length) {
+        if (expected) {
+          // TFS 回報有討論，但沒有取得內容：不可顯示成「沒有討論」
+          const fallback = el('button', 'btn btn-sm', '改從工項歷程讀取');
+          fallback.type = 'button';
+          fallback.addEventListener('click', () => loadComments(item, { source: 'updates' }));
+          const box = retryRow(`TFS 回報這筆工項有 ${expected} 則討論，但${c.source === 'updates' ? '工項歷程中' : '留言 API'}沒有回傳內容。可能是 TFS 版本或權限設定不同，請重新載入${c.source === 'updates' ? '' : '，或改從工項歷程讀取'}。`,
+            () => loadComments(item), { extra: c.source === 'updates' ? null : fallback });
+          box.classList.remove('is-error');
+          box.classList.add('is-warn');
+          body.appendChild(box);
+        } else {
+          body.appendChild(emptyState('comment', '這筆工項目前沒有討論'));
+        }
+        return;
+      }
+
+      const list = el('ol', 'cm-list');
+      let items = c.items.slice();
+      // 新版留言 API 由伺服器排序；已全部載入或其他來源：依時間在面板排序
+      if (!(c.source === 'comments' && c.next && c.order === commentOrder())) {
+        items.sort((a, b) => String(a.createdDate).localeCompare(String(b.createdDate)));
+        if (commentOrder() === 'desc') items.reverse();
+      }
+      for (const cm of items) list.appendChild(commentEl(cm));
+      body.appendChild(list);
+
+      const foot = el('div', 'cm-foot');
+      if (c.loadingMore) foot.appendChild(loadingRow('載入更多討論中…'));
+      else if (c.next && c.source === 'comments') {
+        const b = el('button', 'btn btn-sm btn-block', expected ? `載入更多討論（還有 ${Math.max(0, expected - c.items.length)} 則）` : '載入更多討論');
+        b.type = 'button';
+        b.addEventListener('click', () => loadComments(item, { more: true }));
+        foot.appendChild(b);
+      } else if (c.next) {
+        foot.appendChild(note('討論紀錄過多，只顯示前段；完整內容請在瀏覽器開啟原始工項。', 'is-warn'));
+      }
+      if (foot.childNodes.length) body.appendChild(foot);
+    }
+
+    function avatarColor(name) {
+      let h = 0;
+      for (const ch of String(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+      return h % 8;
+    }
+
+    function commentEl(c) {
+      const li = el('li', 'cm');
+      const head = el('div', 'cm-head');
+      const who = String(c.author || '（未知）');
+      const av = el('span', `cm-avatar av-${avatarColor(who)}`, Array.from(who.replace(/[（(].*$/, '').trim() || who)[0] || '?');
+      av.setAttribute('aria-hidden', 'true');
+      head.appendChild(av);
+      const meta = el('div', 'cm-meta');
+      const whoEl = el('span', 'cm-who', who);
+      if (c.authorId) whoEl.title = c.authorId;
+      meta.appendChild(whoEl);
+      if (c.createdDate) {
+        const t = el('time', 'cm-time', d.relativeTime(c.createdDate));
+        t.dateTime = c.createdDate;
+        t.title = d.formatDateTime(c.createdDate);
+        meta.appendChild(t);
+      }
+      if (c.modifiedDate && c.createdDate && c.modifiedDate !== c.createdDate && new Date(c.modifiedDate) - new Date(c.createdDate) > 1000) {
+        const e = el('span', 'cm-edited', '已編輯');
+        e.title = `編輯時間：${d.formatDateTime(c.modifiedDate)}${c.modifiedBy ? `（${c.modifiedBy}）` : ''}${c.version > 1 ? `・第 ${c.version} 版` : ''}`;
+        meta.appendChild(e);
+      }
+      head.appendChild(meta);
+      li.appendChild(head);
+      if (c.html) li.appendChild(richBlock(c.html));
+      else if (c.plain) { const p = el('div', 'rt rt-plain', c.plain); li.appendChild(p); } // Markdown 原文：以純文字顯示，不解析
+      else li.appendChild(note('（這則留言沒有文字內容）', 'is-empty'));
+      return li;
+    }
+
+    // ------------------------------------------------------------ 連結（上層、下層、相關工項、超連結、其他成品連結）
+    async function loadRelated(item) {
+      const id = item.id;
+      const r = entryOf(id).related;
+      if (r.status === 'loading') return;
+      const token = ++r.token;
+      r.status = 'loading';
+      r.error = '';
+      refreshLinks(id);
+      const ids = [...new Set((item.relations || []).flatMap((g) => g.ids))];
+      const found = new Map();
+      const missing = new Set();
+      try {
+        for (let i = 0; i < ids.length; i += 100) { // 分批（每批 100 筆），避免單次回應過大
+          const res = await request('tfs.getRelatedItems', { ids: ids.slice(i, i + 100) });
+          if (r.token !== token) return;
+          for (const it of res.items || []) found.set(it.id, it);
+          for (const m of res.missing || []) missing.add(m);
+        }
+        Object.assign(r, { status: 'done', stale: false, found, missing });
+      } catch (e) {
+        if (r.token !== token) return;
+        r.error = errorText('無法載入關聯工項', e);
+        r.status = r.found.size ? 'done' : 'error';
+      } finally {
+        if (r.token === token) refreshLinks(id);
+      }
+    }
+
+    function refreshLinks(id) {
+      if (!state || state.id !== id || state.mode !== 'item') return;
+      if (state.built.links || activeTab === 'links') buildPanel('links');
+    }
+
+    function linksPanel(body, item) {
       const groups = item.relations || [];
-      if (!groups.length) return null;
-      const total = groups.reduce((n, g) => n + g.ids.length, 0);
-      const s = section('relations', '關聯工項', { iconName: 'tree', count: total, defOpen: SECTION_DEFAULTS.relations, onFirstOpen: () => load() });
-      const body = s.body;
-      async function load() {
-        const my = state;
-        body.textContent = '';
-        const groupEls = groups.map((g) => {
-          const box = el('div', 'rel-group');
-          box.appendChild(el('div', 'rel-label', `${g.label}（${g.ids.length}）`));
+      const links = item.links || [];
+      const arts = item.artifacts || [];
+      if (!groups.length && !links.length && !arts.length) {
+        body.appendChild(emptyState('link', '這筆工項沒有連結', '沒有上層、下層、相關工項，也沒有超連結或其他連結。'));
+        return;
+      }
+      const r = entryOf(item.id).related;
+      if (groups.length) {
+        if (r.status === 'error') body.appendChild(retryRow(r.error, () => loadRelated(item)));
+        else if (r.error) body.appendChild(retryRow(`${r.error}（目前顯示先前載入的內容）`, () => loadRelated(item)));
+        for (const g of groups) {
+          const box = el('section', 'rel-group');
+          box.dataset.key = g.key;
+          box.appendChild(el('h3', 'dblock-title rel-label', `${g.label}（${g.ids.length}）`));
           const ul = el('ul', 'rel-list');
-          for (const id of g.ids) {
-            const li = el('li', 'rel-row is-loading');
-            li.appendChild(el('span', 'rel-id', `#${id}`));
-            li.appendChild(el('span', 'rel-title', '載入中…'));
-            ul.appendChild(li);
+          for (const wid of g.ids) {
+            if (r.found.has(wid) || r.missing.has(wid)) ul.appendChild(relationRow(wid, r.found.get(wid), r.missing.has(wid)));
+            else {
+              const li = el('li', `rel-row${r.status === 'error' ? ' is-missing' : ' is-loading'}`);
+              li.appendChild(el('span', 'rel-id', `#${wid}`));
+              li.appendChild(el('span', 'rel-title', r.status === 'error' ? '無法取得資料' : '載入中…'));
+              if (r.status === 'error') {
+                const b = el('button', 'btn btn-ghost btn-xs', '在外掛內開啟');
+                b.type = 'button';
+                b.addEventListener('click', () => d.openWorkItem(wid));
+                li.appendChild(b);
+              }
+              ul.appendChild(li);
+            }
           }
           box.appendChild(ul);
           body.appendChild(box);
-          return { g, ul };
-        });
-        const ids = [...new Set(groups.flatMap((g) => g.ids))];
-        const found = new Map();
-        let missing = new Set();
-        try {
-          // 分批（每批 100 筆），避免單次回應過大
-          for (let i = 0; i < ids.length; i += 100) {
-            const res = await request('tfs.getRelatedItems', { ids: ids.slice(i, i + 100) });
-            if (state !== my) return;
-            for (const it of res.items || []) found.set(it.id, it);
-            for (const m of res.missing || []) missing.add(m);
-          }
-        } catch (e) {
-          if (state !== my) return;
-          body.textContent = '';
-          body.appendChild(retryRow(`無法載入關聯工項：${e.message || e}`, load));
-          return;
-        }
-        for (const { ul, g } of groupEls) {
-          ul.textContent = '';
-          g.ids.forEach((id) => ul.appendChild(relationRow(id, found.get(id), missing.has(id))));
         }
       }
-      return s.sec;
+      if (links.length) {
+        const box = el('section', 'rel-group');
+        box.appendChild(el('h3', 'dblock-title rel-label', `超連結（${links.length}）`));
+        const ul = el('ul', 'lnk-list');
+        for (const l of links) {
+          const li = el('li');
+          const b = el('button', 'lnk', l.comment || l.url);
+          b.type = 'button';
+          b.title = l.url;
+          b.addEventListener('click', () => d.openExternal(l.url));
+          li.appendChild(b);
+          if (l.comment) li.appendChild(el('span', 'lnk-url', l.url));
+          ul.appendChild(li);
+        }
+        box.appendChild(ul);
+        body.appendChild(box);
+      }
+      if (arts.length) {
+        const box = el('section', 'rel-group');
+        box.appendChild(el('h3', 'dblock-title rel-label', `其他連結（${arts.reduce((n, a) => n + a.count, 0)}）`));
+        const ul = el('ul', 'art-list');
+        for (const a of arts) ul.appendChild(el('li', '', `${a.label}：${a.count}`));
+        box.appendChild(ul);
+        box.appendChild(note('Commit、Pull Request、組建等連結請在瀏覽器開啟原始工項查看。'));
+        body.appendChild(box);
+      }
     }
 
     function relationRow(id, it, missing) {
@@ -550,8 +922,7 @@
       ty.title = it.type || '';
       btn.appendChild(ty);
       btn.appendChild(el('span', 'rel-id', `#${it.id}`));
-      const title = el('span', 'rel-title', it.title || '');
-      btn.appendChild(title);
+      btn.appendChild(el('span', 'rel-title', it.title || ''));
       btn.addEventListener('click', () => d.openWorkItem(it.id, it));
       li.appendChild(btn);
       const meta = el('div', 'rel-meta');
@@ -569,163 +940,49 @@
       return li;
     }
 
-    // ------------------------------------------------------------ 超連結與其他成品連結
-    function linksSection(item) {
-      const links = item.links || [];
-      const arts = item.artifacts || [];
-      if (!links.length && !arts.length) return null;
-      const s = section('links', '超連結與其他連結', { iconName: 'link', count: links.length + arts.reduce((n, a) => n + a.count, 0), defOpen: SECTION_DEFAULTS.links });
-      if (links.length) {
-        const ul = el('ul', 'lnk-list');
-        for (const l of links) {
-          const li = el('li');
-          const b = el('button', 'lnk', l.comment || l.url);
-          b.type = 'button';
-          b.title = l.url;
-          b.addEventListener('click', () => d.openExternal(l.url));
-          li.appendChild(b);
-          if (l.comment) li.appendChild(el('span', 'lnk-url', l.url));
-          ul.appendChild(li);
-        }
-        s.body.appendChild(ul);
+    // ------------------------------------------------------------ 其他（基本資訊由 panel.js 填入 #detail-info；這裡放其他欄位）
+    function otherPanel(body, item) {
+      const extra = item.extra || [];
+      if (!extra.length) return;
+      body.appendChild(el('h3', 'dblock-title', `其他欄位（${extra.length}）`));
+      const dl = el('dl', 'dfields');
+      for (const f of extra) {
+        const row = el('div', 'dfield');
+        const dt = el('dt', '', f.name);
+        dt.title = f.ref || f.name;
+        let text = f.value;
+        if (f.kind === 'date' && text) text = d.formatDateTime(text);
+        if (f.kind === 'bool') text = text === true || text === 'true' || text === '是' ? '是' : '否';
+        const dd = el('dd', '', String(text ?? ''));
+        dd.title = String(text ?? '');
+        row.append(dt, dd);
+        dl.appendChild(row);
       }
-      if (arts.length) {
-        const p = el('div', 'dnote');
-        p.textContent = `其他連結：${arts.map((a) => `${a.label} ${a.count}`).join('、')}（請在瀏覽器開啟原始工項查看）`;
-        s.body.appendChild(p);
-      }
-      return s.sec;
-    }
-
-    // ------------------------------------------------------------ 討論與留言（唯讀）
-    function commentsSection(item) {
-      const order = () => (d.getPrefs().commentOrder === 'asc' ? 'asc' : 'desc');
-      const sortBtn = el('button', 'btn btn-ghost btn-xs cm-sort');
-      sortBtn.type = 'button';
-      const sortLabel = () => { sortBtn.textContent = order() === 'asc' ? '舊→新' : '新→舊'; sortBtn.title = `目前排序：${order() === 'asc' ? '由舊到新' : '由新到舊'}；按一下切換`; };
-      sortLabel();
-      const s = section('comments', '討論', { iconName: 'comment', count: item.commentCount, defOpen: SECTION_DEFAULTS.comments, tools: sortBtn, onFirstOpen: () => reload() });
-      const listEl = el('ol', 'cm-list');
-      const foot = el('div', 'cm-foot');
-      const noteEl = el('div', 'dnote hidden');
-      s.body.append(noteEl, listEl, foot);
-      let cs = null; // { source, items, next, loading }
-
-      sortBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const prefs = d.getPrefs();
-        prefs.commentOrder = order() === 'asc' ? 'desc' : 'asc';
-        d.savePrefs();
-        sortLabel();
-        if (cs && cs.source === 'updates') renderList(); else reload();
-      });
-
-      async function reload() {
-        cs = { source: null, items: [], next: null, loading: false };
-        listEl.textContent = '';
-        foot.textContent = '';
-        await more();
-      }
-
-      async function more() {
-        if (!cs || cs.loading) return;
-        const my = state;
-        cs.loading = true;
-        foot.textContent = '';
-        foot.appendChild(note('載入討論中…'));
-        try {
-          const input = { id: item.id, project: item.projectName, top: 50, order: order() };
-          if (cs.next && cs.next.continuationToken) input.continuationToken = cs.next.continuationToken;
-          if (cs.next && cs.next.skip !== undefined) { input.skip = cs.next.skip; input.source = 'updates'; }
-          let res = await request('tfs.getComments', input);
-          if (state !== my) return;
-          cs.source = res.source;
-          cs.items = cs.items.concat(res.comments || []);
-          cs.next = res.next;
-          // 歷程來源沒有排序參數：一次讀完（最多 10 頁）後在面板排序
-          let pages = 1;
-          while (res.source === 'updates' && cs.next && pages < 10) {
-            res = await request('tfs.getComments', { id: item.id, source: 'updates', skip: cs.next.skip });
-            if (state !== my) return;
-            cs.items = cs.items.concat(res.comments || []);
-            cs.next = res.next;
-            pages++;
-          }
-          if (res.note) { noteEl.textContent = res.note; noteEl.classList.remove('hidden'); } else noteEl.classList.add('hidden');
-          if (res.totalCount !== null && res.totalCount !== undefined) s.setCount(res.totalCount);
-          else if (res.source === 'updates') s.setCount(cs.items.length);
-          renderList();
-        } catch (e) {
-          if (state !== my) return;
-          foot.textContent = '';
-          foot.appendChild(retryRow(`無法載入討論：${e.message || e}`, () => { cs.loading = false; more(); }));
-          return;
-        } finally {
-          if (cs) cs.loading = false;
-        }
-      }
-
-      function renderList() {
-        listEl.textContent = '';
-        let list = cs.items.slice();
-        if (cs.source === 'updates') {
-          list.sort((a, b) => String(a.createdDate).localeCompare(String(b.createdDate)));
-          if (order() === 'desc') list.reverse();
-        }
-        if (!list.length) listEl.appendChild(el('li', 'cm-empty', '尚無討論'));
-        for (const c of list) listEl.appendChild(commentEl(c));
-        foot.textContent = '';
-        if (cs.next && cs.source === 'comments') {
-          const b = el('button', 'btn btn-sm btn-block', '載入更多討論');
-          b.type = 'button';
-          b.addEventListener('click', more);
-          foot.appendChild(b);
-        } else if (cs.next) {
-          foot.appendChild(note('歷程紀錄過多，只顯示前 2000 筆更新中的討論；完整內容請在瀏覽器查看。', 'is-warn'));
-        }
-        observeImages(listEl);
-      }
-
-      function commentEl(c) {
-        const li = el('li', 'cm');
-        const head = el('div', 'cm-head');
-        const who = el('span', 'cm-who', c.author || '（未知）');
-        if (c.authorId) who.title = c.authorId;
-        head.appendChild(who);
-        if (c.createdDate) {
-          const t = el('time', 'cm-time', d.relativeTime(c.createdDate));
-          t.dateTime = c.createdDate;
-          t.title = d.formatDateTime(c.createdDate);
-          head.appendChild(t);
-        }
-        if (c.modifiedDate && c.createdDate && c.modifiedDate !== c.createdDate && new Date(c.modifiedDate) - new Date(c.createdDate) > 1000) {
-          const e = el('span', 'cm-edited', '已編輯');
-          e.title = `編輯時間：${d.formatDateTime(c.modifiedDate)}${c.modifiedBy ? `（${c.modifiedBy}）` : ''}`;
-          head.appendChild(e);
-        }
-        li.appendChild(head);
-        li.appendChild(richBlock(c.html || ''));
-        return li;
-      }
-      return s.sec;
+      body.appendChild(dl);
     }
 
     // ------------------------------------------------------------ 組合
-    function signature(item) {
-      return JSON.stringify([item.rev, item.changedDate, (item.rich || []).map((r) => [r.ref, r.html.length, r.html.slice(0, 200), r.html.slice(-200)]),
-        item.extra, item.relations, (item.attachments || []).map((a) => [a.url, a.name, a.size]), item.links, item.artifacts, item.commentCount]);
+    function panelSigs(item) {
+      const rich = (item.rich || []).map((r) => [r.ref, r.html.length, r.html.slice(0, 200), r.html.slice(-200)]);
+      return {
+        desc: JSON.stringify([item.type, rich]),
+        comments: JSON.stringify([item.projectName, item.commentCount]),
+        attachments: JSON.stringify((item.attachments || []).map((a) => [a.url, a.name, a.size, a.valid])),
+        links: JSON.stringify([item.relations, item.links, item.artifacts]),
+        other: JSON.stringify([item.extra])
+      };
     }
 
-    /** 繪製內容區；回傳是否重新繪製（內容相同時不動畫面，保留捲動與展開狀態） */
-    function render(container, item, { force = false } = {}) {
-      const sig = signature(item);
-      if (!force && state && state.id === item.id && state.sig === sig && state.root === container) return false;
-      const keepComments = state && state.id === item.id && state.root === container ? container.querySelector('.dsec[data-key="comments"]') : null;
+    function newState(id) {
       teardown();
       state = {
-        id: item.id,
-        sig,
-        root: container,
+        id,
+        item: null,
+        mode: 'message',
+        root: scroller,
+        sigs: {},
+        built: {},
+        scroll: {},
         observer: new IntersectionObserver((entries) => {
           for (const en of entries) {
             if (!en.isIntersecting) continue;
@@ -735,39 +992,70 @@
             imgQueue.push(() => loadBox(box));
           }
           pumpImages();
-        }, { root: d.scroller, rootMargin: '600px 0px' })
+        }, { root: scroller, rootMargin: '600px 0px' })
       };
-      container.textContent = '';
-      const rich = item.rich || [];
-      if (!rich.length) {
-        container.appendChild(note('（沒有說明或其他內容欄位）', 'is-empty'));
+      activeTab = 'desc';           // 切換到不同工項：回到「描述」
+      scroller.scrollTop = 0;
+      applyTabUi();
+    }
+
+    /**
+     * 繪製工項內容；回傳是否有變動（內容相同時不動畫面，保留頁籤、捲動位置與已載入的討論）。
+     * 同一工項的背景更新只重建內容有變的頁籤；rev 改變時討論與關聯工項標示為過期，開啟該頁籤時在背景重新取得。
+     */
+    function render(container, item, { force = false } = {}) {
+      const switched = !state || state.id !== item.id;
+      if (switched) newState(item.id);
+      const sigs = panelSigs(item);
+      const sig = JSON.stringify(sigs);
+      if (!force && !switched && state.mode === 'item' && state.sig === sig) return false;
+      const ent = entryOf(item.id);
+      const revKey = `${item.rev ?? ''}|${item.changedDate || ''}|${item.commentCount ?? ''}`;
+      if (ent.revKey && ent.revKey !== revKey) {
+        if (ent.comments.status !== 'idle') ent.comments.stale = true;
+        if (ent.related.status !== 'idle') ent.related.stale = true;
       }
-      for (const r of rich) {
-        const s = section(`rich:${r.ref}`, r.name, { iconName: r.ref === 'Microsoft.VSTS.TCM.ReproSteps' ? 'bug' : 'item', defOpen: SECTION_DEFAULTS.rich, cls: 'is-rich' });
-        s.body.appendChild(richBlock(r.html, { truncated: r.truncated }));
-        container.appendChild(s.sec);
+      ent.revKey = revKey;
+      const wasMessage = state.mode !== 'item';
+      state.item = item;
+      state.mode = 'item';
+      state.sig = sig;
+      for (const k of TAB_KEYS) {
+        if (force || wasMessage || state.sigs[k] !== sigs[k]) { state.sigs[k] = sigs[k]; state.built[k] = false; }
       }
-      for (const make of [attachmentsSection, relationsSection, linksSection, fieldsSection]) {
-        try {
-          const sec = make(item);
-          if (sec) container.appendChild(sec);
-        } catch (e) {
-          container.appendChild(note(`此區塊無法顯示：${e.message || e}`, 'is-error'));
-        }
-      }
-      // 背景更新時保留已讀取的討論（不重新載入、不跳動）
-      if (keepComments && keepComments.querySelector('.cm')) container.appendChild(keepComments);
-      else container.appendChild(commentsSection(item));
-      observeImages(container);
+      updateCounts();
+      // 非目前頁籤：清空，等切換時再建立（延遲載入）
+      for (const k of TAB_KEYS) if (k !== activeTab && !state.built[k]) tabs[k].body.textContent = '';
+      ensurePanel(activeTab);
       return true;
     }
 
-    /** 只有錯誤或提示訊息（無權限、已刪除、驗證失敗） */
-    function renderMessage(container, text, { kind = 'error', retry } = {}) {
-      teardown();
-      container.textContent = '';
-      if (retry) container.appendChild(retryRow(text, retry));
-      else container.appendChild(note(text, `is-${kind}`));
+    /** 只有錯誤或提示訊息（載入中、無權限、已刪除、驗證失敗）；opts.id 為另一筆工項時回到描述頁籤 */
+    function renderMessage(container, text, { kind = 'error', retry, id } = {}) {
+      if (id && (!state || state.id !== id)) newState(id);
+      else if (!state) newState(0);
+      state.mode = 'message';
+      state.item = null;
+      state.sig = '';
+      state.built = {};
+      state.sigs = {};
+      imgQueue = [];
+      for (const k of TAB_KEYS) {
+        const body = tabs[k].body;
+        body.textContent = '';
+        if (retry) body.appendChild(retryRow(text, retry, { label: '重試' }));
+        else body.appendChild(kind === 'loading' ? loadingRow(text) : note(text, `is-${kind}`));
+      }
+      updateCounts();
+    }
+
+    /** 重新整理：目前工項的討論與關聯工項標示為過期；正在看的頁籤立即重新取得（保留目前內容直到新資料回來） */
+    function invalidate(id) {
+      const e = store.get(id);
+      if (!e) return;
+      if (e.comments.status !== 'idle') e.comments.stale = true;
+      if (e.related.status !== 'idle') e.related.stale = true;
+      if (state && state.id === id && state.mode === 'item') ensurePanel(activeTab);
     }
 
     function teardown() {
@@ -781,14 +1069,29 @@
       container.addEventListener('keydown', onRichActivate);
     }
 
+    /** 離開詳情：釋放圖片與預覽；頁籤資料保留在記憶體（再次開啟同一工項時重複使用） */
     function clear() {
       teardown();
       viewer.close();
       media.clear();
+      for (const k of TAB_KEYS) tabs[k].body.textContent = '';
     }
 
-    return { render, renderMessage, attach, clear, teardown, current: () => (state ? state.id : 0) };
+    /** 身分改變或登出：清除所有工項的頁籤資料 */
+    function forget() {
+      for (const e of store.values()) { e.comments.token++; e.related.token++; }
+      store.clear();
+    }
+
+    setupTabs();
+
+    return {
+      render, renderMessage, attach, clear, teardown, forget, invalidate, showTab,
+      current: () => (state ? state.id : 0),
+      activeTab: () => activeTab,
+      scrollState: () => (state ? { ...state.scroll, [activeTab]: scroller.scrollTop } : {})
+    };
   }
 
-  root.TfsDetail = { create, SECTION_DEFAULTS };
+  root.TfsDetail = { create, TABS };
 })(typeof window !== 'undefined' ? window : globalThis);

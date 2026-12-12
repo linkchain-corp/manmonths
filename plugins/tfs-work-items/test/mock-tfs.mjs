@@ -218,6 +218,8 @@ function itemFields(it) {
     ...(it.reproSteps ? { 'Microsoft.VSTS.TCM.ReproSteps': it.reproSteps } : {}),
     ...(it.acceptance ? { 'Microsoft.VSTS.Common.AcceptanceCriteria': it.acceptance } : {}),
     ...(it.systemInfo ? { 'Microsoft.VSTS.TCM.SystemInfo': it.systemInfo } : {}),
+    // 討論數量（實際 TFS 一律有這個欄位）；commentCount 可覆寫，模擬數量與實際內容不一致
+    ...(it.commentCount !== undefined ? { 'System.CommentCount': it.commentCount } : it.comments ? { 'System.CommentCount': it.comments.filter((c) => !c.isDeleted).length } : {}),
     ...(it.fields || {})
   };
 }
@@ -423,15 +425,40 @@ export async function startMockTfs({
     const cm = /^\/([^/]+)\/_apis\/wit\/workItems\/(\d+)\/comments$/.exec(p);
     if (cm) {
       if (!commentsApi) return json(404, { message: 'mock：此版本沒有留言 API' });
+      if (control.commentsFail) return json(control.commentsFail, { message: `mock：留言 API 失敗 (${control.commentsFail})` });
+      if (control.commentsOffline) { req.socket.destroy(); return; }
       const it = items.find((i) => i.id === Number(cm[2]));
       if (!it) return json(404, { message: 'TF401232: 找不到工項' });
       if (it.forbidden) return json(403, { message: 'TF237088: 沒有權限讀取工項' });
-      const all = [...(it.comments || [])].sort((a, b) => (url.searchParams.get('order') === 'asc' ? 1 : -1) * (Date.parse(a.createdDate) - Date.parse(b.createdDate)));
+      // 依 api-version 回傳不同格式（依實際 Azure DevOps Server 2022 的回應整理，見 CHANGELOG v1.7.1）：
+      //   4.x／5.0-preview.x：舊版「依修訂版號」格式（revision、revisedBy、revisedDate），以 fromRevision 分頁；
+      //     5.0-preview.2 不帶 fromRevision 時回傳 totalCount 但 comments 為空（v1.7.0 討論空白的根因）
+      //   5.1-preview.3 以上：新版格式（id、createdBy、modifiedDate、format、renderedText），以 continuationToken 分頁
+      //   commentsApi：'legacy' 模擬只有舊版留言 API 的伺服器（TFS 2018），新版版本號回 400
+      const ver = String(url.searchParams.get('api-version') || '');
+      const major = parseFloat(ver) || 0;
+      const modern = major >= 5.1;
+      if (modern && commentsApi === 'legacy') return json(400, { message: `The requested REST API version of ${ver} is out of range for this server.` });
       const top = Number(url.searchParams.get('$top')) || 200;
+      if (!modern) {
+        const asc = [...(it.comments || [])].filter((c) => !c.isDeleted).sort((a, b) => Date.parse(a.createdDate) - Date.parse(b.createdDate));
+        const all = asc.map((c, i) => ({
+          revision: i + 2, text: c.text, renderedText: c.text, format: c.format || 'html', revisedBy: c.createdBy, revisedDate: c.createdDate,
+          url: `${COLLECTION}/_apis/wit/workItems/${it.id}/comments/${i + 2}`
+        }));
+        const fromParam = url.searchParams.get('fromRevision');
+        if (fromParam === null && ver.startsWith('5.0')) return json(200, { totalCount: all.length, fromRevisionCount: 0, count: 0, comments: [] });
+        const from = Number(fromParam) || 1;
+        let list = all.filter((c) => c.revision >= from);
+        if (url.searchParams.get('order') === 'desc') list = list.reverse();
+        const page = list.slice(0, top);
+        return json(200, { totalCount: all.length, fromRevisionCount: list.length, count: page.length, comments: page });
+      }
+      const all = [...(it.comments || [])].sort((a, b) => (url.searchParams.get('order') === 'asc' ? 1 : -1) * (Date.parse(a.createdDate) - Date.parse(b.createdDate)));
       const start = Number(url.searchParams.get('continuationToken')) || 0;
-      const page = all.slice(start, start + top);
+      const page = all.slice(start, start + top).map((c) => ({ workItemId: it.id, version: 1, format: 'html', ...c }));
       return json(200, {
-        totalCount: all.length, count: page.length, comments: page,
+        totalCount: all.filter((c) => !c.isDeleted).length, count: page.length, comments: page,
         ...(start + top < all.length ? { continuationToken: String(start + top) } : {})
       });
     }

@@ -377,19 +377,68 @@ export function sniffImage(buf) {
 }
 
 // ---------------------------------------------------------------- 留言
-/** 留言 API（Azure DevOps Server 2019+）回傳的留言 */
+// 留言內容的選擇：
+//   format=html（或沒有 format）：text 是原始 HTML；renderedText 是伺服器處理過的 HTML（提及等），text 空白時才用
+//   format=markdown（Azure DevOps Server 2022 起可用 Markdown 留言）：text 是 Markdown 原文，renderedText 才是 HTML；
+//     沒有 renderedText 時把 Markdown 原文以純文字交給面板（不當成 HTML 解析）
+function commentBody(c) {
+  const format = String(c?.format || '').toLowerCase() === 'markdown' ? 'markdown' : 'html';
+  const text = typeof c?.text === 'string' ? c.text : '';
+  const rendered = typeof c?.renderedText === 'string' ? c.renderedText : '';
+  if (format === 'markdown') {
+    if (rendered.trim()) return { format, html: rendered.slice(0, MAX_RICH_CHARS), plain: '' };
+    return { format, html: '', plain: text.slice(0, MAX_RICH_CHARS) };
+  }
+  return { format, html: (text.trim() ? text : rendered).slice(0, MAX_RICH_CHARS), plain: '' };
+}
+
+/** 新版留言 API（5.1-preview.3 起）的回應：comments 為陣列，且每筆都有 id 與 createdDate（舊版格式是 revision／revisedDate） */
+export function isModernCommentList(res) {
+  if (!res || typeof res !== 'object' || !Array.isArray(res.comments)) return false;
+  if ('fromRevisionCount' in res) return false; // 舊版「依修訂版號」格式
+  return res.comments.every((c) => c && typeof c === 'object' && c.id !== undefined && ('createdDate' in c || 'createdBy' in c));
+}
+
+/** 舊版留言 API（4.x、5.0-preview.2）的回應：comments 每筆都有 revision */
+export function isLegacyCommentList(res) {
+  if (!res || typeof res !== 'object' || !Array.isArray(res.comments)) return false;
+  return res.comments.every((c) => c && typeof c === 'object' && c.revision !== undefined);
+}
+
+/** 新版留言 API 回傳的留言（含編輯紀錄：modifiedDate、modifiedBy、version） */
 export function normalizeComments(res) {
   const list = Array.isArray(res?.comments) ? res.comments : [];
   return list
     .filter((c) => c && !c.isDeleted)
+    .map((c) => {
+      const edited = Boolean(c.modifiedDate && c.createdDate && c.modifiedDate !== c.createdDate);
+      return {
+        id: String(c.id ?? ''),
+        author: identityName(c.createdBy) || '（未知）',
+        authorId: String(c.createdBy?.uniqueName || ''),
+        createdDate: String(c.createdDate || ''),
+        modifiedDate: edited ? String(c.modifiedDate) : '',
+        modifiedBy: edited ? identityName(c.modifiedBy) : '',
+        version: Number.isFinite(Number(c.version)) ? Number(c.version) : null,
+        ...commentBody(c)
+      };
+    });
+}
+
+/** 舊版留言 API（依修訂版號）回傳的留言：沒有編輯紀錄 */
+export function normalizeLegacyComments(res) {
+  const list = Array.isArray(res?.comments) ? res.comments : [];
+  return list
+    .filter((c) => c && !c.isDeleted)
     .map((c) => ({
-      id: String(c.id ?? ''),
-      author: identityName(c.createdBy) || '（未知）',
-      authorId: String(c.createdBy?.uniqueName || ''),
-      createdDate: String(c.createdDate || ''),
-      modifiedDate: c.modifiedDate && c.modifiedDate !== c.createdDate ? String(c.modifiedDate) : '',
-      modifiedBy: c.modifiedDate && c.modifiedDate !== c.createdDate ? identityName(c.modifiedBy) : '',
-      html: String(c.text || c.renderedText || '').slice(0, MAX_RICH_CHARS)
+      id: `rev-${c.revision}`,
+      author: identityName(c.revisedBy) || String(c.revisedBy?.name || '') || '（未知）',
+      authorId: String(c.revisedBy?.uniqueName || ''),
+      createdDate: String(c.revisedDate || ''),
+      modifiedDate: '',
+      modifiedBy: '',
+      version: null,
+      ...commentBody(c)
     }));
 }
 
@@ -408,7 +457,10 @@ export function commentsFromUpdates(res) {
       createdDate: String(u.fields?.['System.ChangedDate']?.newValue || u.revisedDate || ''),
       modifiedDate: '',
       modifiedBy: '',
-      html: html.slice(0, MAX_RICH_CHARS)
+      version: null,
+      format: 'html',
+      html: html.slice(0, MAX_RICH_CHARS),
+      plain: ''
     });
   }
   return out;

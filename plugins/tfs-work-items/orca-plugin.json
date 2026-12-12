@@ -4,8 +4,8 @@
   "id": "tfs-work-items",
   "publisher": "linkchain-corp",
   "name": "Azure DevOps",
-  "version": "1.7.0",
-  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（安全的 HTML、圖片預覽、附件下載、關聯與討論）、新增（Task / Bug）與一鍵派工給 Orca Agent。",
+  "version": "1.7.1",
+  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug）與一鍵派工給 Orca Agent。",
   "icon": "assets/icon.png",
   "author": {
     "name": "人月",
