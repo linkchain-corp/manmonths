@@ -2667,7 +2667,7 @@ test('v0.7.3 共用審核 Skill：狀態與計數、搜尋、批次確認摘要�
  const SN='收到 TFS PR Browser 的正式審核任務時，必須遵循 tfspr-review Skill。'
  const STATES={not_installed:'未安裝',current:'已是最新版本',update_available:'可更新',newer_local:'本機版本較新',modified:'內容已被修改',corrupt:'安裝損毀',conflict:'同名 Skill 衝突',unknown:'無法確認',bot_unavailable:'Bot 不存在或不可用'}
  const long='效能與架構審核（夜間排程，只看 release 分支的大型 PR，名稱很長很長很長）'
- const bots=[{id:G(500),name:'PR 審核',agent:'claude',state:'current',installedVersion:'1.0.0',availableVersion:'1.0.0',message:''},{id:G(501),name:'資安審核',agent:'codex',state:'update_available',installedVersion:'0.9.0',availableVersion:'1.0.0',legacy:true,message:''},{id:G(502),name:long,agent:'claude',state:'not_installed',installedVersion:null,availableVersion:'1.0.0',message:''},{id:G(503),name:'邏輯審核',agent:'codex',state:'conflict',installedVersion:null,availableVersion:'1.0.0',message:'不是外掛安裝的'},{id:G(504),name:'已刪除',agent:'claude',state:'bot_unavailable',installedVersion:null,availableVersion:'1.0.0',message:'找不到資料夾'}]
+ const bots=[{id:G(500),name:'PR 審核',agent:'claude',state:'current',installedVersion:'1.0.0',availableVersion:'1.0.0',message:'',access:{claude:{state:'available',via:'link',message:'.claude/skills 連結到 skills'},codex:{state:'missing',via:'',message:'.agents/skills 不存在'}}},{id:G(501),name:'資安審核',agent:'codex',state:'update_available',installedVersion:'0.9.0',availableVersion:'1.0.0',legacy:true,message:''},{id:G(502),name:long,agent:'claude',state:'not_installed',installedVersion:null,availableVersion:'1.0.0',message:''},{id:G(503),name:'邏輯審核',agent:'codex',state:'conflict',installedVersion:null,availableVersion:'1.0.0',message:'不是外掛安裝的'},{id:G(504),name:'已刪除',agent:'claude',state:'bot_unavailable',installedVersion:null,availableVersion:'1.0.0',message:'找不到資料夾'}]
  const calls:any[]=[]
  const t=await setup({introDismissed:true,skills:(name,input)=>{
   calls.push({name,input})
@@ -2679,7 +2679,9 @@ test('v0.7.3 共用審核 Skill：狀態與計數、搜尋、批次確認摘要�
  try{
   await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
   // The dispatch card already reads the states (the global Bot's Skill), without opening the Skill card.
-  assert.match(t.by('commSkill').textContent,/已安裝 1\.0\.0（送審要求遵循 Skill）/)
+  // Acceptance fix: installed AND reachable by this Bot's agent (Claude through .claude/skills); never "loaded".
+  assert.match(t.by('commSkill').textContent,/已安裝 1\.0\.0，Claude 可讀取/)
+  assert.ok(!/已載入/.test(t.by('commSkill').textContent))
   assert.equal(t.by('skillCard').tagName,'DETAILS')
   assert.equal(t.by('skillVersion').textContent,'1.0.0');assert.match(t.by('skillProtocol').textContent,/schemaVersion 2/)
   const counts=t.by('skillCounts').textContent;assert.match(counts,/最新1/);assert.match(counts,/可更新1/);assert.match(counts,/未安裝1/);assert.match(counts,/需處理1/);assert.match(counts,/不可用1/)
@@ -2688,6 +2690,11 @@ test('v0.7.3 共用審核 Skill：狀態與計數、搜尋、批次確認摘要�
   const rowOf=(n:string)=>rows().find(r=>r.querySelector('.skname').textContent===n)
   assert.equal(rowOf(long).querySelector('.skname').title,long,'long names keep a tooltip')
   assert.match(rowOf('資安審核').textContent,/舊版 tfspr-review-relay（保留）/)
+  // Installed and per-agent availability are shown apart; Codex has no link here, and only new chats load the Skill.
+  const acc=rowOf('PR 審核').querySelector('.skaccess');assert.ok(acc,'agent availability line')
+  assert.match(acc.textContent,/Claude（本 Bot）：可讀取（連結）/);assert.match(acc.textContent,/Codex：缺少 skills 連結/);assert.match(acc.textContent,/新開的 Chat 才會載入/)
+  assert.equal(acc.querySelector('.skagent').dataset.ok,'1')
+  assert.match(t.by('skillCard').textContent,/兩者都不代表 AI 已載入/)
   // Only installable / updatable Bots can be selected.
   assert.equal(JSON.stringify(rows().map(r=>r.querySelector('input[type=checkbox]').disabled)),JSON.stringify([true,false,false,true,true]))
   // Search.
@@ -2747,6 +2754,20 @@ test('v0.7.3 共用審核 Skill：收不到 skills.apply 的回應時不說「�
   assert.equal(t.by('skillResultsTitle').textContent,'執行結果不明')
   assert.match(t.by('skillResultList').textContent,/操作可能已完成/);assert.ok(!/未執行/.test(t.by('skillResultList').textContent))
   assert.ok(lists>before,'states read again');assert.equal(t.by('skillList').querySelector('.skrow').dataset.state,'current')
+ }finally{t.close()}
+})
+
+test('v0.7.3 驗收補修：已安裝但本 Bot 的 Agent 讀不到（連結缺少或複本過期）時，通訊卡片說明會用完整審核內容，不宣稱可用',async()=>{
+ const t=await setup({introDismissed:true,skills:name=>{
+  if(name==='skills.list')return {ok:true,official:{name:'tfspr-review',version:'1.0.0',schemaVersion:2},states:{current:'已是最新版本'},bots:[{id:G(500),name:'PR 審核',agent:'claude',state:'current',installedVersion:'1.0.0',availableVersion:'1.0.0',message:'',access:{claude:{state:'stale',via:'copy',message:'.claude/skills 的複本與官方版本不同'},codex:{state:'available',via:'link',message:''}}}],soulSnippet:'x'}
+ }})
+ try{
+  await t.complete();await t.tick(0);t.by('botChip').click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('commSkill').textContent,/已安裝 1\.0\.0，但本 Bot 的 Agent讀不到或無法確認（送審使用完整審核內容）/)
+  t.by('skillCard').open=true
+  const acc=t.by('skillList').querySelector('.skaccess') as any
+  assert.match(acc.textContent,/Claude（本 Bot）：讀到的不是官方版本/);assert.equal(acc.querySelector('.skagent').dataset.ok,'0')
+  assert.equal(acc.querySelector('.skagent').title,'.claude/skills 的複本與官方版本不同')
  }finally{t.close()}
 })
 

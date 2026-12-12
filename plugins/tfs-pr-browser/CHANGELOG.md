@@ -18,6 +18,15 @@
 
 測試：完整回歸 438 項，438 通過、0 失敗、0 略過（v0.7.2 為 405 項）；新增 `skill-v073.test.ts`（29 項）、`panel-dom.test.ts` 的 Skill 卡片與可收合卡片（4 項），更新 `cli-acceptance.test.ts`（SHA 驗證）、`setup-v071.test.ts`。Mock Host 截圖 44 張（深色／淺色 × 760／400px），無水平溢出。真實 Agent：在 Bot Home 結構的複本中實際安裝後，Claude Code 與 Codex 都從自己的 skills 清單載入 `tfspr-review`（`evidence/v073/live/`）；真實 Orca 只做唯讀狀態檢查，未修改任何既有 Bot。未驗證項目見設計文件 §12。
 
+驗收補修（同一版號 0.7.3）：
+- Skill 的「已安裝」「Agent 可讀取」「實際載入」「實際使用」分開判斷。審核內容只在實際會讀它的 Agent 經由自己的資料夾（Claude：`.claude/skills`；Codex：`.agents/skills`，連結或複本）讀得到官方版本時才用精簡內容：直接派送看 Bot 的 Agent；Home Chat 主控因審核 Chat 的 Agent 由 Home Chat 決定，Claude 與 Codex 都要讀得到。連結缺少、複本未同步或過期、連結指向他處、Agent 未知或無法確認時一律使用完整內容。檔案存在不再被當成 Agent 可用。
+- Home Chat 交辦訊息不再要求遵循 Skill（已開啟的 Home Chat 可能沒有載入新安裝或更新的 Skill），步驟全部寫在訊息中；精簡審核內容另註明讀不到 Skill 時照本訊息格式完成並在 limitations 註明。
+- 「共用審核 Skill」卡片每個 Bot 顯示 Claude／Codex 是否可讀取（連結或複本）與「新開的 Chat 才會載入」，並說明已安裝與 Agent 可讀取都不代表 AI 已載入；「通訊與派送」依已儲存的派送方式說明送審會用精簡或完整內容；任務診斷資訊顯示判斷依據。
+- Skill 操作與審核任務的競態：同一 Bot 的 Skill 安裝或更新進行中，新的審核任務在排隊中等待（不占名額、不計重試），結束後才讀取 Skill 狀態；已有進行中或排隊中的任務時不更新；鎖在成功、失敗、例外與中斷時都會釋放；不影響其他 Bot。
+- 安裝中斷復原：journal 改為原子寫入（暫存檔 fsync 後改名），記錄安裝前是否已有資料夾與備份位置；復原前重新驗證 Bot、Bot Home、路徑格式與連結；journal 損毀、路徑不安全或復原失敗時停止該 Bot 的安裝與更新、不覆寫 journal，並回報 journal 與備份位置；原本的 Skill 找不到時不猜測、不刪除。
+- 測試：完整回歸 451 項，451 通過、0 失敗、0 略過；新增 `skill-v073-acceptance.test.ts`（12 項：Agent 可讀取判斷、brief 選擇、Home brief、引擎等待與競態、鎖釋放、journal 原子寫入、journal 損毀、每個步驟中斷後由新 Worker 復原、復原失敗、重新驗證）與 `panel-dom` 1 項，更新 4 項既有測試。
+- 真實 Orca 驗收結果與未驗證項目見 `docs/v0.7.3-共用審核Skill.md` §13、`evidence/v073-acceptance/`。
+
 ## 0.7.2（2026-12-12）
 
 送審通訊改為 Worker → Orca CLI → Bot Chat → 結果追蹤與驗證 → SQLite，新任務不再使用 Relay terminal。資料中心（Manifest v2）、SQLite／WAL／交易、自適應 Gzip、Queue／Ledger／Outbox、搬移／備份／還原均沿用。詳細設計見 `docs/v0.7.2-通訊架構.md`。

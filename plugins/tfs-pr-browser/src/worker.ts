@@ -259,7 +259,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   const officialSkill = () => official ??= loadOfficial()
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
     dispatcher: botDispatcher, settings: store, cli: orcaCli, log: m => orca.log(m),
-    skillOf: (bot, home) => { try { return skillUseFor(bot.id, home, officialSkill()) } catch { return { state: 'fallback', status: 'unknown' } } },
+    // The brief relies on the Skill only when the agent(s) that will read it in a new chat reach the current files.
+    skillOf: (bot, home, mode) => { try { return skillUseFor(bot.id, home, officialSkill(), { agent: bot.agent, mode }) } catch { return { state: 'fallback', status: 'unknown' } } },
+    // A Bot's new tasks wait while its Skill is installed or updated (the manager refuses updates while tasks run).
+    skillBusy: botId => skills.isBusy(botId),
     // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })

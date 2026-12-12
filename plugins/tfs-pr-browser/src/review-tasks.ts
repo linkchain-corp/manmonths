@@ -83,7 +83,13 @@ export type TaskDeps = {
   /** A reason no send may start now (data center switching), or ''. */
   paused: () => string
   /** v0.7.3: the official Skill in this Bot's home (read from disk at preflight); absent = brief as in v0.7.2. */
-  skillOf?: (bot: { id: string; name: string }, homePath: string) => SkillUse | Promise<SkillUse>
+  skillOf?: (bot: { id: string; name: string; agent?: string }, homePath: string, mode: 'direct' | 'home') => SkillUse | Promise<SkillUse>
+  /**
+   * Acceptance fix: true while this Bot's Skill is being installed or updated. A task of that Bot waits in `queued`
+   * (no slot held, nothing counted) and reads the Skill only after the operation ended; other Bots are not affected.
+   * The Skill manager in turn refuses to update a Bot with active tasks (queued ones included).
+   */
+  skillBusy?: (botId: string) => boolean
   briefDir: string
   now?: () => number
   log?: (m: string) => void
@@ -110,6 +116,8 @@ export const TIMING = {
   sendCheckMs: 8000, delegationGraceMs: 15 * 60000, resultGraceMs: 3 * 3600000, trackLimitMs: 24 * 3600000, slowWatchMs: 10 * 60000,
   attentionWatchMs: 24 * 3600000, watchMs: 15000, preflightAttempts: 3, launchAttempts: 5, verifyAttempts: 3, verifyMs: 2000,
   sendAttempts: 3, sendCheckAttempts: 4, delegationCheckAttempts: 5, errorLimit: 12, shaAttempts: 4, dispatchSlots: 2, keepDays: 7, keepMax: 300,
+  /** A queued task looks again this often while its Bot's Skill is being installed or updated. */
+  skillWaitMs: 1000,
 }
 export const ATTENTION_TEXT: Record<string, string> = {
   target_changed: '排隊期間派送目標或設定已變更，未送出；請確認後重新送審。',
@@ -365,6 +373,7 @@ export function createTaskEngine(deps: TaskDeps) {
   /** Before the first side effect: the target and settings must still be the ones the task was queued with. */
   async function queued(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
+    if (skillBusy(t.botId)) return T.skillWaitMs
     if (!(await claimSlot(t.requestId))) return 1000
     try {
       const caps = await deps.cli.capabilities()
@@ -387,7 +396,10 @@ export function createTaskEngine(deps: TaskDeps) {
         if (!ok) { await fail(t, 'model_unavailable', 'Model「' + a.model + '」' + (a.effort ? '或 Effort「' + a.effort + '」' : '') + '目前不可用，未送出；請到審核 Bot 設定重新選擇。'); return null }
       }
       // v0.7.3: which brief this task gets is decided once, here, and kept with the task (resends and checks reuse it).
-      const skill = await skillUse(target)
+      // A Skill operation of this Bot that started during the checks above: wait for it (the slot is released below).
+      if (skillBusy(t.botId)) return T.skillWaitMs
+      const skill = await skillUse(target, t.mode)
+      if (skillBusy(t.botId)) return T.skillWaitMs
       if (t.mode === 'home') {
         if (!target.homeChatId) { await fail(t, 'home_chat_missing', 'Bot「' + target.bot.name + '」沒有唯一的 Home Chat，無法以 Home Chat 主控方式交辦，未送出。'); return null }
         const file = writeBrief({ ...t, ...(skill ? { skill } : {}) })
@@ -401,11 +413,12 @@ export function createTaskEngine(deps: TaskDeps) {
     } finally { preflight.delete(t.requestId) }
   }
   /** The Skill state for the brief; anything that cannot be read is a fallback (the complete v0.7.2 rules). */
-  async function skillUse(target: { bot: { id: string; name: string }; homePath?: string }): Promise<SkillUse | undefined> {
+  const skillBusy = (botId: string) => { try { return !!deps.skillBusy?.(botId) } catch { return false } }
+  async function skillUse(target: { bot: { id: string; name: string; agent?: string }; homePath?: string }, mode: 'direct' | 'home'): Promise<SkillUse | undefined> {
     // No Skill source at all (an engine built without one): the v0.7.2 brief, unchanged.
     if (!deps.skillOf) return undefined
     if (!target.homePath) return { state: 'fallback', status: 'unknown' }
-    try { const s = await deps.skillOf(target.bot, target.homePath); return s && (s.state === 'installed' || s.state === 'fallback') ? s : { state: 'fallback', status: 'unknown' } } catch { return { state: 'fallback', status: 'unknown' } }
+    try { const s = await deps.skillOf(target.bot, target.homePath, mode); return s && (s.state === 'installed' || s.state === 'fallback') ? s : { state: 'fallback', status: 'unknown' } } catch { return { state: 'fallback', status: 'unknown' } }
   }
   function writeBrief(t: CliTask) {
     mkdirSync(deps.briefDir, { recursive: true })

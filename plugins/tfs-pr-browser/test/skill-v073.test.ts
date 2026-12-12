@@ -271,7 +271,7 @@ test('an install interrupted mid-swap (worker gone) is rolled back the next time
     const home = w.bots[0].home, dir = w.dirOf(0)
     plant(dir, { version: '0.9.0', text: '原本\n' })
     // As the worker left it: the old copy moved aside, the new one half way in, the journal says "swapping".
-    const old = join(home, '.tfspr-skill-old-1'), staging = join(home, '.tfspr-skill-new-1')
+    const old = join(home, '.tfspr-skill-old-1700000000000-0badc0de'), staging = join(home, '.tfspr-skill-new-1700000000000-0badc0de')
     renameSync(dir, old); mkdirSync(dir); writeFileSync(join(dir, 'SKILL.md'), '寫到一半')
     mkdirSync(staging)
     mkdirSync(join(w.root, 'work', 'skill-ops'), { recursive: true })
@@ -284,8 +284,11 @@ test('an install interrupted mid-swap (worker gone) is rolled back the next time
     // A journal pointing outside the Bot home is ignored (never deletes there).
     const outside = join(w.root, 'outside'); mkdirSync(outside)
     writeFileSync(join(w.root, 'work', 'skill-ops', w.bots[0].id + '.json'), JSON.stringify({ botId: w.bots[0].id, home, staging: outside, old: outside, phase: 'staging' }))
-    await w.manager.status(w.bots[0].id)
+    // Acceptance fix: it is not silently ignored either — the Bot shows 無法確認 and the journal is kept for a person.
+    const st = await w.manager.status(w.bots[0].id)
     assert.equal(existsSync(outside), true)
+    assert.equal(st.status.state, 'unknown'); assert.equal(st.status.recovery?.code, 'journal_corrupt')
+    assert.equal(existsSync(join(w.root, 'work', 'skill-ops', w.bots[0].id + '.json')), true)
   } finally { w.done() }
 })
 
@@ -404,12 +407,14 @@ test('brief: names tfspr-review in both modes, keeps every validated rule, and n
     assert.ok(b.length < 12000)
   }
   assert.ok(installed.includes('本 Bot 已安裝 1.0.0') && installed.includes('其餘欄位與格式依 tfspr-review Skill'))
-  assert.ok(fallback.includes('尚未安裝最新版或無法確認') && fallback.includes('category 為簡短分類'), 'fallback keeps the full v0.7.2 rules')
+  assert.ok(fallback.includes('尚未安裝最新版、審核 chat 的 Agent 不一定讀得到，或無法確認') && fallback.includes('category 為簡短分類'), 'fallback keeps the full v0.7.2 rules')
   assert.ok(fallback.includes('reviewType'))
   // A brief is matched exactly against itself (Home Chat forwarding check), whatever the mode.
   for (const b of [none, installed, fallback]) assert.equal(briefState([{ kind: 'message', role: 'user', text: b }], brief().requestId, b), 'exact')
   const home = homeBrief(brief({ state: 'installed', version: '1.0.0' }), { briefFile: 'C:/x/brief.md', homeWorktreeId: 'folder:abc', agent: 'claude' })
-  assert.ok(home.includes('Home Chat 交辦規則') && home.includes('[TFSPR-DELEGATED]') && home.includes('不使用舊版 tfspr-review-relay'))
+  // Acceptance fix: Home Chat is already open and may not have loaded the Skill: its brief never depends on it.
+  assert.ok(home.includes('不需要另外載入 Skill') && home.includes('[TFSPR-DELEGATED]') && home.includes('不使用舊版 tfspr-review-relay'))
+  assert.ok(!home.includes('必須遵循'))
   assert.ok(!homeBrief(brief(), { briefFile: 'C:/x/brief.md', homeWorktreeId: 'folder:abc', agent: 'claude' }).includes('tfspr-review'))
 })
 
@@ -417,9 +422,12 @@ test('skillUseFor: installed only with the current official files in a home whos
   const w = world(['brief 測試'])
   try {
     const b = w.bots[0]
-    assert.deepEqual(skillUseFor(b.id, b.home, official), { state: 'fallback', status: 'not_installed' })
+    assert.deepEqual(skillUseFor(b.id, b.home, official, { agent: 'claude', mode: 'direct' }), { state: 'fallback', status: 'not_installed' })
     plant(w.dirOf(0))
-    assert.deepEqual(skillUseFor(b.id, b.home, official), { state: 'installed', version: VERSION, status: 'current' })
+    // Installed is not enough: the agent must reach the files through its own folder (acceptance fix).
+    assert.equal(skillUseFor(b.id, b.home, official, { agent: 'claude', mode: 'direct' }).status, 'agent_unreachable')
+    mkdirSync(join(b.home, '.claude')); symlinkSync(join(b.home, 'skills'), join(b.home, '.claude', 'skills'), 'junction')
+    assert.deepEqual(skillUseFor(b.id, b.home, official, { agent: 'claude', mode: 'direct' }), { state: 'installed', version: VERSION, status: 'current', agents: 'claude:link' })
     assert.equal(skillUseFor(randomUUID(), b.home, official).status, 'bot_unavailable')
     writeFileSync(join(w.dirOf(0), 'SKILL.md'), '改過')
     assert.equal(skillUseFor(b.id, b.home, official).state, 'fallback')

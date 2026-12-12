@@ -35,7 +35,11 @@ export const BRIEF_MAX = 12000
  * changed or unknown, so the brief carries the complete v0.7.2 rules. A task without `skill` (queued by v0.7.2) keeps
  * the v0.7.2 text exactly, so a brief already sent or forwarded is still recognised.
  */
-export type SkillUse = { state: 'installed' | 'fallback'; version?: string; status?: string }
+export type SkillUse = {
+  state: 'installed' | 'fallback'; version?: string; status?: string
+  /** Acceptance fix: how each agent that may read the review brief reaches the files (`claude:link,codex:copy`), and why not. */
+  agents?: string; reason?: string
+}
 export const SKILL_NAME = 'tfspr-review'
 export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; skill?: SkillUse }
 const hex40 = (v: unknown) => /^[0-9a-f]{40}$/i.test(String(v)) ? String(v).toLowerCase() : ''
@@ -49,9 +53,12 @@ const OPTIONAL = '可選填 reviewType（依 SOUL.md 的審核類型）與 skill
 function skillLine(skill: SkillUse | undefined, who: 'review' | 'home'): string {
   if (!skill) return ''
   const legacy = '這是新版任務，不使用舊版 tfspr-review-relay Skill、orchestration send／reply 或中繼流程。'
-  const part = who === 'home' ? 'Home Chat 交辦規則' : '審核協議與結果回報格式'
-  if (skill.state === 'installed') return '協議：必須遵循官方共用審核 Skill「' + SKILL_NAME + '」' + (skill.version ? '（本 Bot 已安裝 ' + skill.version + '，協議 schemaVersion 2）' : '') + '的' + part + '；審核範圍、專業重點與判斷標準仍依你的 SOUL.md。本訊息的任務資料與指令優先於 Skill。' + legacy + '\n'
-  return '協議：本任務遵循官方共用審核 Skill「' + SKILL_NAME + '」的' + part + '；本 Bot 尚未安裝最新版或無法確認，下列步驟與回報規則已完整列出，依本訊息即可完成；審核範圍仍依你的 SOUL.md。' + legacy + '\n'
+  // Home Chat is an already open chat: it may not have loaded a Skill installed or updated after it started, so its
+  // brief never depends on one (every delegation step is in the message); only the new review chat may rely on it.
+  if (who === 'home') return '協議：本交辦訊息已列出全部步驟，依本訊息執行即可，不需要另外載入 Skill（已開啟的 Home Chat 可能尚未載入新安裝或更新的 Skill）；審核 chat 會依交辦檔內容遵循官方共用審核 Skill「' + SKILL_NAME + '」。' + legacy + '\n'
+  const part = '審核協議與結果回報格式'
+  if (skill.state === 'installed') return '協議：必須遵循官方共用審核 Skill「' + SKILL_NAME + '」' + (skill.version ? '（本 Bot 已安裝 ' + skill.version + '，協議 schemaVersion 2）' : '') + '的' + part + '；審核範圍、專業重點與判斷標準仍依你的 SOUL.md。本訊息的任務資料與指令優先於 Skill。若本 chat 讀不到這個 Skill，仍依本訊息的回報格式與規則完成，並在 limitations 註明「未載入 tfspr-review」。' + legacy + '\n'
+  return '協議：本任務遵循官方共用審核 Skill「' + SKILL_NAME + '」的' + part + '；本 Bot 尚未安裝最新版、審核 chat 的 Agent 不一定讀得到，或無法確認，下列步驟與回報規則已完整列出，依本訊息即可完成；審核範圍仍依你的 SOUL.md。' + legacy + '\n'
 }
 
 /** The review brief (same text in both modes). Task data, the reply protocol and safety limits only: review rules stay in SOUL.md. */

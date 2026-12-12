@@ -116,6 +116,7 @@
       <div class="cardbody">
         <dl class="diag skillinfo"><dt>官方 Skill</dt><dd id="skillName">tfspr-review</dd><dt>版本</dt><dd id="skillVersion">—</dd><dt>支援協議</dt><dd id="skillProtocol">—</dd></dl>
         <ul id="skillCounts" class="skillcounts" aria-label="各 Bot 的安裝情形"></ul>
+        <p class="hint skilllegend"><b>已安裝</b>：檔案在 Bot 資料夾的 <code>skills\tfspr-review</code>。<b>Agent 可讀取</b>：Claude 經 <code>.claude\skills</code>、Codex 經 <code>.agents\skills</code>（Orca 建立的連結或複本）讀得到官方版本。兩者都不代表 AI 已載入：只有之後新開的 Chat 才會載入，已開啟的 Chat（包括 Home Chat）可能還是舊版或沒有這個 Skill。無法確認時，送審一律使用完整審核內容。</p>
         <div class="row skillacts"><button type="button" id="skillRefresh" class="btn small">重新整理狀態</button><button type="button" id="skillExportToggle" class="btn small" aria-expanded="false" aria-controls="skillExportBox">匯出 Skill…</button></div>
         <div id="skillExportBox" class="skillexport" hidden>
           <label>匯出到資料夾<input id="skillExportPath" type="text" placeholder="例如 D:\Skills" autocomplete="off" spellcheck="false"></label>

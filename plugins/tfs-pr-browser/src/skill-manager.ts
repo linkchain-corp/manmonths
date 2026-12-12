@@ -34,6 +34,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/
 const SAFE_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,80}){0,3}$/
 const MAX_FILE = 512 * 1024
+/** The steps an install journal records, in order (recover() refuses any other value). */
+const JOURNAL_PHASES = ['staging', 'moving', 'swapping', 'verified']
 
 export type SkillFile = { path: string; sha256: string; bytes: number }
 export type SkillManifest = {
@@ -105,6 +107,24 @@ export type SkillStatus = {
   legacy: boolean
   /** How Orca exposes the Bot's skills to each agent: link (to skills/), copy, missing, other. */
   exposure: { claude: string; agents: string }
+  /**
+   * Whether each supported agent reaches the current official files through the folder it reads (`.claude/skills` for
+   * Claude Code, `.agents/skills` for Codex), checked through the link or in the copy, file by file. Installed (files in
+   * `skills/`) is not the same as reachable by an agent, and neither proves that a chat loaded the Skill.
+   */
+  access?: Record<AgentName, AgentAccess>
+  /** An interrupted install that could not be finished or rolled back: every operation on this Bot stays stopped. */
+  recovery?: RecoveryProblem
+}
+export type RecoveryProblem = { code: string; message: string; journal: string; backup?: string }
+export type AgentName = 'claude' | 'codex'
+export const AGENTS: AgentName[] = ['claude', 'codex']
+/** The folder each agent reads a Bot's Skills from (Orca links or copies `<Bot Home>/skills` there). */
+export const AGENT_SKILL_DIRS: Record<AgentName, string[]> = { claude: ['.claude', 'skills'], codex: ['.agents', 'skills'] }
+export type AgentAccessState = 'available' | 'missing' | 'not_synced' | 'stale' | 'other' | 'unknown'
+export type AgentAccess = { state: AgentAccessState; via: 'link' | 'copy' | ''; message: string }
+export const ACCESS_TEXT: Record<AgentAccessState, string> = {
+  available: '可讀取', missing: '缺少 skills 連結', not_synced: '複本尚未同步', stale: '讀到的內容與官方不同', other: '連結指向其他位置', unknown: '無法確認',
 }
 
 /**
@@ -112,12 +132,13 @@ export type SkillStatus = {
  * Never throws: anything unreadable is `unknown`.
  */
 export function inspectHome(home: string, official: SkillPackage): SkillStatus {
-  const base = { availableVersion: official.manifest.version, installedVersion: null as string | null, schemaVersion: null as number | null, managed: false, files: [] as FileCheck[], legacy: false, exposure: { claude: 'missing', agents: 'missing' } }
-  const out = (state: SkillState, message = STATE_TEXT[state], extra: Partial<SkillStatus> = {}): SkillStatus => ({ ...base, state, message, ...extra })
+  const base = { availableVersion: official.manifest.version, installedVersion: null as string | null, schemaVersion: null as number | null, managed: false, files: [] as FileCheck[], legacy: false, exposure: { claude: 'missing', agents: 'missing' }, access: undefined as Record<AgentName, AgentAccess> | undefined }
+  const out =(state: SkillState, message = STATE_TEXT[state], extra: Partial<SkillStatus> = {}): SkillStatus => ({ ...base, state, message, ...extra })
   try {
     const skills = path.join(home, 'skills'), dir = path.join(skills, SKILL_NAME)
     base.legacy = !!lstat(path.join(skills, LEGACY_SKILL))?.isDirectory()
     base.exposure = { claude: exposure(home, ['.claude', 'skills'], skills), agents: exposure(home, ['.agents', 'skills'], skills) }
+    base.access = { claude: agentAccess(home, 'claude', official), codex: agentAccess(home, 'codex', official) }
     const root = lstat(skills)
     if (root && (root.isSymbolicLink() || !root.isDirectory())) return out('unknown', 'Bot 的 skills 不是一般資料夾（可能是連結），外掛不會寫入。')
     const st = lstat(dir)
@@ -162,6 +183,38 @@ function exposure(home: string, parts: string[], skills: string): string {
   if (!st) return 'missing'
   if (st.isSymbolicLink()) { try { return samePath(fs.realpathSync(p), fs.realpathSync(skills)) ? 'link' : 'other' } catch { return 'other' } }
   return st.isDirectory() ? (lstat(path.join(p, SKILL_NAME)) ? 'copy' : 'directory') : 'other'
+}
+/**
+ * Whether `agent` reaches the current official Skill through its own folder: a link to this Bot's `skills` (followed and
+ * checked file by file), or a copy Orca keeps where it cannot link (its `tfspr-review` checked the same way). The
+ * plugin only reads these folders; Orca creates and syncs them. Never throws.
+ */
+export function agentAccess(home: string, agent: AgentName, pkg: SkillPackage): AgentAccess {
+  const rel = AGENT_SKILL_DIRS[agent].join('/')
+  const res = (state: AgentAccessState, via: AgentAccess['via'], message: string): AgentAccess => ({ state, via, message })
+  try {
+    const p = path.join(home, ...AGENT_SKILL_DIRS[agent]), st = lstat(p), skills = path.join(home, 'skills')
+    if (!st) return res('missing', '', rel + ' 不存在（Orca 會在同步 Bot 時建立，時機未確認）。')
+    if (st.isSymbolicLink()) {
+      let real: string
+      try { real = fs.realpathSync(p) } catch { return res('other', 'link', rel + ' 是失效的連結。') }
+      if (!lstat(skills) || !samePath(real, fs.realpathSync(skills))) return res('other', 'link', rel + ' 沒有指向這個 Bot 的 skills。')
+      return filesMatch(path.join(p, SKILL_NAME), pkg) ? res('available', 'link', rel + ' 連結到 skills，讀得到官方版本。') : res('stale', 'link', '經由 ' + rel + ' 讀到的 ' + SKILL_NAME + ' 不是官方版本。')
+    }
+    if (!st.isDirectory()) return res('other', '', rel + ' 不是資料夾或連結。')
+    const inner = path.join(p, SKILL_NAME)
+    if (!lstat(inner)) return res('not_synced', 'copy', rel + ' 是複本，尚未包含 ' + SKILL_NAME + '（Orca 尚未同步）。')
+    return filesMatch(inner, pkg) ? res('available', 'copy', rel + ' 的複本與官方版本相同。') : res('stale', 'copy', rel + ' 的複本與官方版本不同（可能尚未同步新版）。')
+  } catch (e: any) { return res('unknown', '', '無法讀取 ' + rel + '（' + String(e?.code || 'read_failed') + '）。') }
+}
+/** Every official file is in `dir` (links followed by the OS, as the agent would) with the official content. */
+function filesMatch(dir: string, pkg: SkillPackage): boolean {
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false
+  for (const f of pkg.files) {
+    const p = path.join(dir, ...f.path.split('/')), st = fs.statSync(p, { throwIfNoEntry: false })
+    if (!st?.isFile() || st.size > MAX_FILE || fileHash(fs.readFileSync(p)) !== f.sha256) return false
+  }
+  return true
 }
 const samePath = (a: string, b: string) => path.resolve(a).replace(/[\\/]+$/, '').toLowerCase() === path.resolve(b).replace(/[\\/]+$/, '').toLowerCase()
 /** True when `child` is `parent` itself or inside it (after resolving `..`). */
@@ -252,32 +305,74 @@ export function createSkillManager(deps: SkillDeps) {
   }
 
   /**
-   * Finishes or rolls back an interrupted swap of this Bot (the journal is written before every step). Verified → the
-   * old copy is dropped. Anything earlier → the new copy is removed and the old one put back; a fresh install that
-   * stopped half-way leaves nothing behind.
+   * Finishes or rolls back an interrupted swap of this Bot (the journal is written atomically before every step).
+   *
+   * - The journal must parse, name this Bot, this (already re-verified) Bot home and paths of the plugin's own naming
+   *   directly inside it; `skills`, the target and the side folders must be plain folders, never links. Anything else
+   *   stops: nothing is touched and the journal stays exactly as it is.
+   * - Verified → the old copy is dropped. Anything earlier → the new copy is removed and the old one put back; a fresh
+   *   install that stopped half-way leaves nothing behind. An unverified target is removed only when the journal says
+   *   there was nothing before (`hadTarget: false`); an original that can be found nowhere is never "recovered" by
+   *   guessing.
+   * - Any failure keeps the journal (never overwritten by a later operation: apply() stops first) and reports it with
+   *   the backup location.
    */
-  function recover(botId: string, home: string, pkg: SkillPackage) {
-    const file = journalOf(botId), j = readJson(file)
-    if (!isObj(j)) return
+  function recover(botId: string, home: string, pkg: SkillPackage): { ok: true; did: string } | ({ ok: false } & RecoveryProblem) {
+    const file = journalOf(botId)
+    if (!lstat(file)) return { ok: true, did: '' }
     const target = path.join(home, 'skills', SKILL_NAME)
-    if (!samePath(String(j.home || ''), home)) { log('[TFSPR skill] 略過不屬於此 Bot 資料夾的復原紀錄'); return }
-    const staging = typeof j.staging === 'string' && inside(home, j.staging) && path.basename(j.staging).startsWith('.tfspr-skill-new-') ? j.staging : ''
-    const old = typeof j.old === 'string' && inside(home, j.old) && path.basename(j.old).startsWith('.tfspr-skill-old-') ? j.old : ''
+    let j: any, backup = ''
+    const stop = (code: string, why: string) => {
+      const message = '上次中斷的 Skill 安裝無法自動復原（' + why + '）。已停止這個 Bot 的 Skill 安裝與更新；復原紀錄保留在 ' + file + (backup ? '，原內容的備份在 ' + backup : '') + '。請確認 ' + target + ' 的內容後再移除復原紀錄。'
+      log('[TFSPR skill] 無法復原中斷的 Skill 安裝（' + code + '）')
+      return { ok: false as const, code, message, journal: file, ...(backup ? { backup } : {}) }
+    }
+    try { j = JSON.parse(normalText(fs.readFileSync(file))) } catch (e: any) { return stop('journal_corrupt', e instanceof SyntaxError ? '復原紀錄損毀，無法解析' : '無法讀取復原紀錄：' + String(e?.code || e?.message)) }
+    if (!isObj(j)) return stop('journal_corrupt', '復原紀錄格式錯誤')
+    backup = typeof j.backup === 'string' && path.isAbsolute(j.backup) && inside(backupDir, j.backup) ? j.backup : ''
+    if (String(j.botId || '').toLowerCase() !== botId.toLowerCase()) return stop('journal_corrupt', '復原紀錄不屬於這個 Bot')
+    if (!JOURNAL_PHASES.includes(j.phase)) return stop('journal_corrupt', '復原紀錄的步驟不明')
+    if (typeof j.home !== 'string' || !samePath(j.home, home)) return stop('recovery_unsafe', '復原紀錄記載的 Bot 資料夾與目前不同')
+    const side = (v: unknown, kind: 'new' | 'old') => typeof v === 'string' && path.isAbsolute(v) && samePath(path.dirname(v), home) && new RegExp('^\\.tfspr-skill-' + kind + '-\\d{1,16}-[0-9a-f]{8}$').test(path.basename(v)) ? v : null
+    const staging = side(j.staging, 'new'), old = side(j.old, 'old')
+    if (!staging || !old) return stop('journal_corrupt', '復原紀錄的暫存路徑不是外掛的格式')
+    // Re-verified on disk: plain folders only, never a link to somewhere else.
+    const root = lstat(path.join(home, 'skills'))
+    if (root && (root.isSymbolicLink() || !root.isDirectory())) return stop('recovery_unsafe', 'Bot 的 skills 不是一般資料夾')
+    for (const p of [target, staging, old]) { const st = lstat(p); if (st && (st.isSymbolicLink() || !st.isDirectory())) return stop('recovery_unsafe', path.basename(p) + ' 不是一般資料夾') }
+    const hadTarget = j.hadTarget !== false
     try {
-      if (j.phase === 'verified') { if (old && lstat(old) && lstat(target)) fs.rmSync(old, { recursive: true, force: true }) }
-      else if (old && lstat(old)) { if (lstat(target)) fs.rmSync(target, { recursive: true, force: true }); renameRetry(old, target) }
-      else if (j.phase === 'swapping' && lstat(target) && !verifyDir(target, pkg)) fs.rmSync(target, { recursive: true, force: true })
-      if (staging && lstat(staging)) fs.rmSync(staging, { recursive: true, force: true })
+      fault('recover')
+      if (j.phase === 'verified') {
+        if (lstat(old)) {
+          if (verifyDir(target, pkg)) fs.rmSync(old, { recursive: true, force: true })
+          else { if (lstat(target)) fs.rmSync(target, { recursive: true, force: true }); renameRetry(old, target) }
+        }
+      } else if (lstat(old)) {
+        // The original was moved aside: whatever is at the target now is the new, unverified copy.
+        if (lstat(target)) fs.rmSync(target, { recursive: true, force: true })
+        renameRetry(old, target)
+      } else if (lstat(target)) {
+        // No original aside: either it was never moved (hadTarget) or this was a fresh install.
+        if (!hadTarget && j.phase === 'swapping' && !verifyDir(target, pkg)) fs.rmSync(target, { recursive: true, force: true })
+      } else if (hadTarget && j.phase !== 'staging') return stop('recovery_failed', '找不到原本的 Skill，也找不到移開的舊資料夾')
+      if (lstat(staging)) fs.rmSync(staging, { recursive: true, force: true })
+      if (hadTarget && !lstat(target)) return stop('recovery_failed', '復原後仍找不到原本的 Skill')
       fs.rmSync(file, { force: true })
       log('[TFSPR skill] 已處理中斷的 Skill 安裝（' + String(j.phase) + '）')
-    } catch (e: any) { log('[TFSPR skill] 無法處理中斷的 Skill 安裝：' + String(e?.code || e?.message)) }
+      return { ok: true, did: String(j.phase) }
+    } catch (e: any) { return stop('recovery_failed', String(e?.code || e?.message || 'error')) }
   }
 
   async function status(botId: string): Promise<{ bot?: SkillBot; status: SkillStatus; home?: string }> {
     const pkg = official()
     const r = await resolve(botId)
     if (!r.ok) return { bot: r.bot, status: { state: 'bot_unavailable', message: r.message, installedVersion: null, availableVersion: pkg.manifest.version, schemaVersion: null, managed: false, files: [], legacy: false, exposure: { claude: 'missing', agents: 'missing' } } }
-    if (!locks.has(r.bot.id.toLowerCase())) recover(r.bot.id, r.home, pkg)
+    // An operation of this Bot owns its journal while it runs; a read never recovers underneath it.
+    if (!locks.has(r.bot.id.toLowerCase())) {
+      const rec = recover(r.bot.id, r.home, pkg)
+      if (!rec.ok) { const { ok: _ok, ...problem } = rec; return { bot: r.bot, status: { ...inspectHome(r.home, pkg), state: 'unknown', message: problem.message, recovery: problem }, home: r.home } }
+    }
     return { bot: r.bot, status: inspectHome(r.home, pkg), home: r.home }
   }
   /** Every Bot Orca lists with its Skill state (read again from each home). */
@@ -313,7 +408,10 @@ export function createSkillManager(deps: SkillDeps) {
       const r = await resolve(id)
       if (!r.ok) return result({ ok: false, code: r.code, message: r.message + '未變更。' }, r.bot?.name)
       const name = r.bot.name, home = r.home
-      recover(id, home, pkg)
+      // An interrupted earlier operation is finished or rolled back first; when that fails nothing more is done here
+      // (the journal and the backup stay as they are for the person).
+      const rec = recover(id, home, pkg)
+      if (!rec.ok) return result({ ok: false, code: rec.code, message: rec.message, backup: rec.backup }, name)
       const before = inspectHome(home, pkg)
       if (o.expect && o.expect !== before.state) return result({ ok: false, code: 'state_changed', message: 'Skill 狀態已變更（現在是「' + STATE_TEXT[before.state] + '」），請重新整理後再操作。未變更。', before: before.state }, name)
       const plan = planFor(before.state)
@@ -334,13 +432,21 @@ export function createSkillManager(deps: SkillDeps) {
     const tag = now() + '-' + randomBytes(4).toString('hex')
     const staging = path.join(home, '.tfspr-skill-new-' + tag), old = path.join(home, '.tfspr-skill-old-' + tag)
     const journal = journalOf(botId)
-    const writeJournal = (phase: string) => { fs.mkdirSync(journalDir, { recursive: true }); writeDurable(journal, JSON.stringify({ botId, botName, home, staging, old, phase, at: new Date(now()).toISOString(), version: pkg.manifest.version }), 'w') }
-    let backup = '', swapped = false, movedOld = false
+    const root = lstat(skills)
+    if (root && (root.isSymbolicLink() || !root.isDirectory())) return { ok: false, code: 'path_invalid', message: 'Bot 的 skills 不是一般資料夾（可能是連結），未變更。' }
+    const cur = lstat(target)
+    if (cur && (cur.isSymbolicLink() || !cur.isDirectory())) return { ok: false, code: 'path_invalid', message: '已有的 ' + SKILL_NAME + ' 不是一般資料夾（可能是連結到其他位置），外掛不會變更；請手動處理。' }
+    // A journal of another operation is never overwritten (recover() handles or reports it before this point).
+    if (lstat(journal)) return { ok: false, code: 'journal_exists', message: '這個 Bot 還有未處理的 Skill 復原紀錄（' + journal + '），未變更。' }
+    const hadTarget = !!cur
+    let backup = '', swapped = false, movedOld = false, ownJournal = false
+    /** Atomic: a complete journal replaces the previous one by rename, so a crash leaves the old or the new record. */
+    const writeJournal = (phase: string) => {
+      fs.mkdirSync(journalDir, { recursive: true })
+      writeAtomic(journal, JSON.stringify({ v: 2, botId, botName, home, staging, old, hadTarget, ...(backup ? { backup } : {}), phase, at: new Date(now()).toISOString(), version: pkg.manifest.version }))
+      ownJournal = true
+    }
     try {
-      const root = lstat(skills)
-      if (root && (root.isSymbolicLink() || !root.isDirectory())) return { ok: false, code: 'path_invalid', message: 'Bot 的 skills 不是一般資料夾（可能是連結），未變更。' }
-      const cur = lstat(target)
-      if (cur && (cur.isSymbolicLink() || !cur.isDirectory())) return { ok: false, code: 'path_invalid', message: '已有的 ' + SKILL_NAME + ' 不是一般資料夾（可能是連結到其他位置），外掛不會變更；請手動處理。' }
       // 1. Stage the release next to the target (same volume, so the swap is a rename) and verify it.
       writeJournal('staging')
       fs.mkdirSync(staging)
@@ -373,6 +479,9 @@ export function createSkillManager(deps: SkillDeps) {
       log('[TFSPR skill] ' + botName + '：已安裝 ' + SKILL_NAME + ' ' + pkg.manifest.version)
       return { ok: true, code: before.state === 'not_installed' ? 'installed' : 'updated', message: (before.state === 'not_installed' ? '已安裝 ' : '已更新為 ') + pkg.manifest.version + (backup ? '；原內容已備份。' : '。') + '已開啟的 Chat 需要開新 Chat 才會載入新版。', after: 'current', backup: backup || undefined }
     } catch (e: any) {
+      // Tests: the worker is gone at this point (no rollback runs); the next read recovers from the journal.
+      if (e?.simulatedCrash) throw e
+      if (!ownJournal) return { ok: false, code: String(e?.code || 'journal_failed'), message: '無法寫入安裝紀錄（' + String(e?.message || e?.code).slice(0, 200) + '），未變更。' }
       // Roll back: the new copy out, the old one back.
       let restored = true
       try {
@@ -384,7 +493,7 @@ export function createSkillManager(deps: SkillDeps) {
       if (restored) try { fs.rmSync(journal, { force: true }) } catch {}
       const code = String(e?.code || 'install_failed')
       log('[TFSPR skill] ' + botName + '：安裝失敗（' + code + '），' + (restored ? '已恢復原狀' : '未能完全恢復'))
-      return { ok: false, code: restored ? code : 'rollback_incomplete', message: '安裝失敗（' + String(e?.message || code).slice(0, 200) + '）。' + (restored ? (before.state === 'not_installed' ? '未留下任何檔案。' : '已恢復原本的 Skill。') : '未能完全恢復，原內容的備份在 ' + (backup || '（無）') + '；下次讀取這個 Bot 時會再嘗試復原。'), backup: backup || undefined, after: inspectHome(home, pkg).state }
+      return { ok: false, code: restored ? code : 'rollback_incomplete', message: '安裝失敗（' + String(e?.message || code).slice(0, 200) + '）。' + (restored ? (before.state === 'not_installed' ? '未留下任何檔案。' : '已恢復原本的 Skill。') : '未能完全恢復，原內容的備份在 ' + (backup || '（無，這是全新安裝）') + '；復原紀錄保留在 ' + journal + '，下次讀取這個 Bot 時會再嘗試復原，完成前不會再安裝或更新。'), backup: backup || undefined, after: inspectHome(home, pkg).state }
     }
   }
   function verifyDir(dir: string, pkg: SkillPackage): boolean {
@@ -454,7 +563,9 @@ export function createSkillManager(deps: SkillDeps) {
       return { ok: false, message: '匯出失敗（' + String(e?.message || e?.code) + '），未留下檔案。' }
     }
   }
-  return { resolve, status, list, apply, applyMany, diff, exportPackage, officialInfo, recover, get busyBots() { return [...locks] } }
+  /** True while an install or update of this Bot's Skill runs (new review tasks of this Bot wait for it). */
+  const isBusy = (botId: string) => locks.has(String(botId || '').toLowerCase())
+  return { resolve, status, list, apply, applyMany, diff, exportPackage, officialInfo, recover, isBusy, get busyBots() { return [...locks] } }
 }
 export type SkillManager = ReturnType<typeof createSkillManager>
 
@@ -463,6 +574,14 @@ export function manualNotes(pkg: SkillPackage) {
 }
 
 /** Writes a file and flushes it before returning. */
+/**
+ * Replaces `file` atomically: the complete content is written and flushed to a new file in the same folder, then renamed
+ * over the old one. A crash leaves either the previous or the new content, never a torn mix.
+ */
+export function writeAtomic(file: string, data: string) {
+  const tmp = file + '.' + process.pid + '-' + randomBytes(4).toString('hex') + '.tmp'
+  try { writeDurable(tmp, data); renameRetry(tmp, file) } catch (e) { try { fs.rmSync(tmp, { force: true }) } catch {} throw e }
+}
 export function writeDurable(file: string, data: string | Buffer, flag = 'wx') {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const fd = fs.openSync(file, flag)
@@ -498,16 +617,37 @@ function sameTree(a: string, b: string): boolean {
 }
 
 /**
- * The Skill state a review brief is chosen by (task engine preflight): `installed` only when the Bot home (its bot.json
- * names this Bot) holds the current official files. That proves the files are there, never that the AI loaded them.
+ * What the brief may rely on (task engine preflight). Four things are kept apart:
+ * - installed: the current official files are in `<Bot Home>/skills/tfspr-review` (bot.json names this Bot);
+ * - reachable: the agent that will read the brief finds those same files through its own folder (`.claude/skills`
+ *   or `.agents/skills`: a link to `skills`, or an up-to-date copy);
+ * - loaded: only a chat that starts after this check can have loaded them (Orca and the agents read Skills when a
+ *   session starts); an already open chat — Home Chat above all — may still hold an older list or none;
+ * - used: only the Bot's optional `skill` field says so, and it is recorded, never trusted.
+ *
+ * `installed` (the short brief) is returned only when the first two hold for every agent that may read the review
+ * brief, in a chat started after this check:
+ * - direct: the worker launches a new chat with the Bot's own agent → that agent must reach the files;
+ * - home: Home Chat (already open) only forwards the brief, which carries every delegation step itself; the review chat
+ *   it opens is new, but its agent is chosen by Home Chat from SOUL.md → every supported agent must reach the files.
+ * Anything else, an unknown or unsupported agent, or anything unreadable → `fallback` (the complete rules).
  */
-export function skillUseFor(botId: string, homePath: string, pkg: SkillPackage): { state: 'installed' | 'fallback'; version?: string; status: SkillState } {
+export function skillUseFor(botId: string, homePath: string, pkg: SkillPackage, o: { agent?: string; mode?: 'direct' | 'home' } = {}): { state: 'installed' | 'fallback'; version?: string; status: SkillState | 'agent_unreachable' | 'agent_unknown'; agents?: string; reason?: string } {
   try {
     const home = fs.realpathSync(homePath)
     const own = readJson(path.join(home, 'bot.json'))
     if (!isObj(own) || String(own.id || '').toLowerCase() !== String(botId).toLowerCase()) return { state: 'fallback', status: 'bot_unavailable' }
     const s = inspectHome(home, pkg)
-    return s.state === 'current' ? { state: 'installed', version: s.installedVersion || pkg.manifest.version, status: s.state } : { state: 'fallback', status: s.state, ...(s.installedVersion ? { version: s.installedVersion } : {}) }
+    if (s.state !== 'current') return { state: 'fallback', status: s.state, ...(s.installedVersion ? { version: s.installedVersion } : {}) }
+    const version = s.installedVersion || pkg.manifest.version
+    const agent = String(o.agent || '').toLowerCase()
+    if (!(AGENTS as string[]).includes(agent)) return { state: 'fallback', status: 'agent_unknown', version, reason: agent ? 'Agent「' + agent + '」的 Skill 載入方式未經確認' : '無法確認審核 Chat 使用的 Agent' }
+    const need: AgentName[] = o.mode === 'home' ? [agent as AgentName, ...AGENTS.filter(a => a !== agent)] : [agent as AgentName]
+    const access = s.access || { claude: agentAccess(home, 'claude', pkg), codex: agentAccess(home, 'codex', pkg) }
+    const missing = need.filter(a => access[a].state !== 'available')
+    const agents = need.map(a => a + ':' + (access[a].state === 'available' ? access[a].via : access[a].state)).join(',')
+    if (missing.length) return { state: 'fallback', status: 'agent_unreachable', version, agents, reason: missing.map(a => access[a].message).join(' ') + (o.mode === 'home' && missing.some(a => a !== agent) ? '（Home Chat 可能改用其他 Agent 開審核 Chat）' : '') }
+    return { state: 'installed', version, status: 'current', agents }
   } catch { return { state: 'fallback', status: 'unknown' } }
 }
 /** The short SOUL.md addition the settings offer to copy (the plugin never writes a SOUL.md). */

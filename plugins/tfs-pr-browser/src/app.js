@@ -1195,7 +1195,7 @@ function cliTaskLine(row,entry,box,head,bot,hint){
   add('Bot ID',entry.botId);add('Home 工作區',entry.homeWorktreeId);add('建立 Chat 防重編號',entry.operationId);add('審核 Chat',entry.chatId);add('Orca 請求 ID',entry.orcaRequestId)
   add('Home Chat',entry.homeChatId);add('Home Chat 請求 ID',entry.homeRequestId);add('送出狀態',entry.sendState);add('設定版本',snap.rev)
   // v0.7.3: the shared Skill as found when the task left the queue (files present ≠ loaded by the AI), and what the Bot reported.
-  if(entry.skill)add('共用 Skill',entry.skill.state==='installed'?'已安裝 '+(entry.skill.version||'')+'（審核內容要求遵循 tfspr-review）':'未使用（'+(entry.skill.status||'無法確認')+'；審核內容含完整回報規則）')
+  if(entry.skill)add('共用 Skill',entry.skill.state==='installed'?'已安裝 '+(entry.skill.version||'')+'，Agent 可讀取'+(entry.skill.agents?'（'+entry.skill.agents+'）':'')+'；精簡審核內容（是否實際載入以 Bot 回報為準）':'完整審核內容（'+(entry.skill.reason||{agent_unreachable:'Agent 讀不到 Skill',agent_unknown:'Agent 未確認'}[entry.skill.status]||entry.skill.status||'無法確認')+'）')
   add('Bot 回報',[entry.skillReported,entry.reviewType&&'審核類型 '+entry.reviewType].filter(Boolean).join(' · '))
   if(entry.lastWait)add('最後等待結果',entry.lastWait.status+(entry.lastWait.outcome?' / '+entry.lastWait.outcome:'')+' · '+fullTime(entry.lastWait.at))
   if(entry.lastError)add('最後錯誤',entry.lastError.code+'：'+entry.lastError.message+' · '+fullTime(entry.lastError.at))
@@ -2341,6 +2341,7 @@ function paintComm(){
   const mode=commChoice().mode
   fillModelSelects()
   $('commModelRow').hidden=mode!=='direct';$('commModelHint').hidden=mode!=='direct'
+  try{paintCommSkill()}catch{}  // the Skill part of the script may not be initialised yet on the first paint
   const bot=bots.find(b=>b.id===botId)
   $('commAgent').textContent=!botId?'尚未選擇全域預設 Bot':commModels?.ok?commModels.agent+'（Bot「'+(bot?.name||'')+'」）':commModels?.error?'無法讀取：'+commModels.error.message:'讀取中…'
   $('commCurrent').textContent=cfg?modeText(cfg.mode)+(cfg.mode==='direct'?' · Model '+(cfg.model||'Orca 預設')+(cfg.effort?' · Effort '+cfg.effort:''):'')+' · 設定版本 '+cfg.rev+(cfg.origin==='upgrade'?'（升級自舊版，沿用 Home Chat 主控）':''):'—'
@@ -2417,6 +2418,20 @@ function paintSkills(){
   if(!shown.length)list.append(node('li',rows.length?'沒有符合「'+$('skillFilter').value.trim()+'」的 Bot。':d?.ok?'Orca 沒有任何 Bot。':'—','muted'))
   paintSkillBatch()
 }
+/** Installed ≠ reachable by an agent ≠ loaded: what each agent finds through its own folder (only for installed copies). */
+const SKILL_AGENTS=[['claude','Claude'],['codex','Codex']]
+function skillAccessLine(b){
+  if(!b.access||!['current','update_available','newer_local','modified'].includes(b.state))return null
+  const own=String(b.agent||'').toLowerCase(),order=[...SKILL_AGENTS].sort((x,y)=>(y[0]===own)-(x[0]===own))
+  const line=node('div',undefined,'skline skaccess')
+  for(const [k,label] of order){const a=b.access[k];if(!a)continue
+    const ok=a.state==='available'&&b.state==='current'
+    const s=node('span',label+(k===own?'（本 Bot）':'')+'：'+(a.state==='available'?(b.state==='current'?'可讀取':'讀得到已安裝版本')+(a.via==='copy'?'（複本）':'（連結）'):(skillAccessText[a.state]||a.state)),'skagent')
+    s.dataset.ok=ok?'1':'0';s.title=a.message||'';line.append(s)}
+  line.append(node('span','新開的 Chat 才會載入','muted'))
+  return line
+}
+const skillAccessText={missing:'缺少 skills 連結',not_synced:'複本尚未同步',stale:'讀到的不是官方版本',other:'連結指向其他位置',unknown:'無法確認'}
 function skillRow(b){
   const li=node('li',undefined,'skrow');li.dataset.state=b.state;const tone=SKILL_TONE[b.state]||'none';if(tone==='warn'||tone==='bad')li.dataset.tone=tone
   const head=node('div',undefined,'skhead')
@@ -2428,6 +2443,7 @@ function skillRow(b){
   if(b.paused)line.append(node('span','已暫停'))
   if(b.legacy)line.append(node('span','有舊版 tfspr-review-relay（保留）'))
   main.append(name,line)
+  const acc=skillAccessLine(b);if(acc)main.append(acc)
   const ctl=node('div',undefined,'skctl')
   const act=SKILL_NEED.includes(b.state)?(b.state==='not_installed'?'安裝':'更新'):SKILL_CONFIRM.includes(b.state)?(skillOpen.has(b.id)?'收合':'檢視差異…'):b.state==='current'?'最新':''
   if(act){
@@ -2469,7 +2485,11 @@ function paintSkillBatch(){
 /** The global Bot's Skill in the dispatch card: whether briefs rely on the Skill or carry the complete rules. */
 function paintCommSkill(){
   const r=skillRows().find(b=>b.id===botId)
-  $('commSkill').textContent=!botId?'—':!skillData?'讀取中…':!r?'無法確認':r.state==='current'?'已安裝 '+r.installedVersion+'（送審要求遵循 Skill）':skillText(r.state)+'（送審使用不依賴 Skill 的完整審核內容，照常運作）'
+  // The saved dispatch mode decides the brief (not an unsaved choice on screen).
+  const mode=dispatchCfg?.mode||'direct',own=String(r?.agent||'').toLowerCase()
+  const need=mode==='home'?['claude','codex']:[own],reach=r?.access&&need.every(k=>r.access[k]?.state==='available')
+  // Mirrors skillUseFor(): the short brief only when every agent that may read it in a new chat reaches the current files.
+  $('commSkill').textContent=!botId?'—':!skillData?'讀取中…':!r?'無法確認':r.state!=='current'?skillText(r.state)+'（送審使用不依賴 Skill 的完整審核內容，照常運作）':reach?'已安裝 '+r.installedVersion+'，'+(mode==='home'?'Claude 與 Codex':own==='codex'?'Codex':'Claude')+' 可讀取（新開的審核 Chat 依 Skill 回報；Home Chat 交辦不依賴 Skill）':'已安裝 '+r.installedVersion+'，但'+(mode==='home'?'審核 Chat 可能使用的 Agent':'本 Bot 的 Agent')+'讀不到或無法確認（送審使用完整審核內容）'
 }
 $('skillCard').addEventListener('toggle',()=>{if($('skillCard').open&&!skillData)loadSkills()})
 $('skillRefresh').onclick=()=>{$('skillResults').hidden=true;loadSkills()}
@@ -2492,7 +2512,7 @@ async function runSkillOps(items,label){
   try{r=await bridge.request('skills.apply',{items},{timeoutMs:600000})}catch(e){r={ok:false,results:[],error:{message:e.message}}}
   skillBusy=false
   const names=new Map(skillRows().map(b=>[b.id,b.name]))
-  const list=(r.results||[]).map(x=>{const li=node('li',(names.get(x.botId)||x.botName||x.botId)+'：'+x.message,x.ok?'ok':['bot_busy','needs_confirmation','already_current','state_changed','busy_op'].includes(x.code)?'skip':'bad');return li})
+  const list=(r.results||[]).map(x=>{const li=node('li',(names.get(x.botId)||x.botName||x.botId)+'：'+x.message,x.ok?'ok':['bot_busy','needs_confirmation','already_current','state_changed','busy_op','journal_exists'].includes(x.code)?'skip':'bad');return li})
   const unknown=!r.ok&&!list.length&&!r.error?.code
   if(!r.ok&&!list.length)list.push(node('li',unknown?'沒有收到執行結果（'+(r.error?.message||'未知錯誤')+'），操作可能已完成；下方已重新讀取各 Bot 的實際狀態，請以它為準。':'未執行：'+(r.error?.message||'未知錯誤'),unknown?'skip':'bad'))
   $('skillResultList').replaceChildren(...list);$('skillResultsTitle').textContent=unknown?'執行結果不明':'執行結果：成功 '+(r.succeeded||0)+'、未變更 '+(r.unchanged||0)+'、失敗或略過 '+(r.failed||0);$('skillResults').hidden=false
