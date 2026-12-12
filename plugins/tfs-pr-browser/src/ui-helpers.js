@@ -408,7 +408,8 @@ export function reviewSummary(entry,row,digest=null,now=Date.now()){
     s=task.key==='attention'||task.key==='failed'?{...c,note:entry.taskNote||c.note,reason:String(entry.taskCode||'')}:{...c}
   }
   // Completed (validated and saved) but the saved result is not read yet: never "已送達".
-  else if(task&&task.key==='completed'&&phase!=='completed'&&phase!=='failed')s={key:'delivered',label:'審核完成',icon:'bot',note:'結果已驗證並存入審核歷程；結論讀取中。'}
+  // (v0.8.0: also when the task's own phase is final: a CLI task's result is in the history only, never in reply text.)
+  else if(task&&task.key==='completed'&&!(rec&&['completed','failed'].includes(rec.botState)))s={key:'delivered',label:'審核完成',icon:'bot',note:'結果已驗證並存入審核歷程；結論讀取中。'}
   s={...base,...s}
   // An earlier valid result is shown apart (never as this task's result) while this task has none of its own.
   const lv=d?.lastValid
@@ -659,20 +660,64 @@ export function resolveRoute(routing,projectId,repoId,globalId){
   if(ROUTE_GUID.test(projectBotId))return {botId:projectBotId,source:'project',projectBotId,repoBotId:''}
   return ROUTE_GUID.test(g)?{botId:g,source:'global',projectBotId:'',repoBotId:''}:{botId:'',source:'none',projectBotId:'',repoBotId:''}
 }
+/** v0.8.0 review types (same keys and labels as the worker's bot-profiles.ts). */
+export const REVIEW_TYPES={comprehensive:'綜合 PR 審核',security:'資安審核',logic:'程式邏輯審核',performance:'效能審核',architecture:'架構與維護性審核',testing:'測試品質審核',custom:'自訂類型'}
+export const REVIEW_SHORT={comprehensive:'綜合',security:'資安',logic:'邏輯',performance:'效能',architecture:'架構',testing:'測試',custom:'自訂'}
 /**
- * What a route means for display and sending. `bots`: Orca's Bot list ([{id,name,paused}]); `globalId`: the global default,
- * which is the only Bot the relay sends to in this version. `sendable` is false when the route names another Bot, so the
- * panel never shows one Bot and sends to another; `state`: ok, missing (no such Bot), paused, unread (list not read), none.
+ * What a route means for display and sending (v0.8.0). `bots`: Orca's Bot list ([{id,name,paused}]); `globalId`: the
+ * global default; `profiles`: the associated Bots ([{botId,label,short,...}]), or undefined when not read (then an
+ * association is not checked). `state`: ok, missing (no such Bot), paused, unlinked (not associated), unread (list not
+ * read), none. A level whose Bot has a problem is reported as such: the worker never sends to another level instead.
  */
-export function routeInfo(route,bots,globalId,botsKnown=true){
-  const lc=v=>String(v??'').toLowerCase(),bot=(bots||[]).find(b=>lc(b.id)===route.botId)
-  const state=!route.botId?'none':!botsKnown?'unread':!bot?'missing':bot.paused?'paused':'ok'
-  const name=bot?bot.name:route.botId?(botsKnown?'找不到的 Bot':'Bot')+'（'+route.botId.slice(0,8)+'…）':'未設定'
-  const other=(route.source==='repo'||route.source==='project')&&route.botId!==lc(globalId)
-  const sendable=state==='ok'&&!other
+export function routeInfo(route,bots,globalId,botsKnown=true,profiles){
+  const lc=v=>String(v??'').toLowerCase(),bot=(bots||[]).find(b=>lc(b.id)===route.botId),profile=Array.isArray(profiles)?profiles.find(p=>lc(p.botId)===route.botId)||null:null
+  const state=!route.botId?'none':!botsKnown?'unread':!bot?'missing':bot.paused?'paused':Array.isArray(profiles)&&!profile?'unlinked':'ok'
+  const name=bot?bot.name:route.botId?(profile?.name||(botsKnown?'找不到的 Bot':'Bot'))+'（'+route.botId.slice(0,8)+'…）':'未設定'
+  const sendable=state==='ok'
   const sourceText=ROUTE_SOURCE[route.source]
-  const problem=state==='missing'?'Bot 不存在（可能已刪除）':state==='paused'?'Bot 已暫停':state==='none'?'尚未設定審核 Bot':''
-  const reason=other?'此 PR 的'+(route.source==='repo'?'存放庫':'專案')+'指定由「'+name+'」審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。可先用「複製審核訊息」。':problem
-  return {botId:route.botId,source:route.source,sourceText,name,state,other,sendable,problem,reason,
-    title:'預計審核 Bot：'+name+'（'+sourceText+'）'+(problem?'\n⚠ '+problem:'')+(other?'\n尚未支援派送：目前只送給全域預設 Bot':'')}
+  const level=route.source==='repo'?'存放庫指定的':route.source==='project'?'專案指定的':'全域預設'
+  const problem=state==='missing'?'Bot 不存在（可能已刪除）':state==='paused'?'Bot 已暫停':state==='unlinked'?'Bot 沒有關聯到外掛':state==='none'?'沒有預設審核 Bot':''
+  const fix=route.source==='repo'||route.source==='project'?'請恢復繼承或改指定其他 Bot；不會改送其他 Bot。':'請到「設定 → 審核 Bot」重新選擇。'
+  const reason=state==='none'?'沒有預設審核 Bot（全域、專案與存放庫都沒有指定）；可從送審按鈕旁的選單選擇本次要送的 Bot。':problem?level+' Bot「'+name+'」'+problem.replace(/^Bot /,'')+'；'+fix:''
+  const type=profile?profile.label||'':'',short=profile?profile.short||'':''
+  return {botId:route.botId,source:route.source,sourceText,name,state,other:false,sendable,problem,reason,profile,type,short,
+    title:'預計審核 Bot：'+name+'（'+sourceText+'）'+(type?'\n審核類型：'+type:'')+(problem?'\n⚠ '+problem:'')}
+}
+
+// ---- v0.8.0 shared Skill guide ---------------------------------------------------------------------------------
+// One decision for every place that shows one Bot's tfspr-review (first-run setup, linking a Bot, the send reminder):
+// what to say and which single action fits. `info` is the worker's skills.status answer. Pure; the panel draws it.
+export const SKILL_PURPOSE='共用審核 Skill（tfspr-review）提供送審協議與結構化回報格式，讓送審內容可以精簡；審核範圍與判斷仍依 Bot 的 SOUL.md。不安裝也能送審：外掛會改送包含完整協議的審核內容，結果同樣經外掛驗證並存入同一份審核歷程。'
+const AGENT_LABEL={claude:'Claude',codex:'Codex'}
+const ACCESS_SHORT={missing:'缺少 skills 連結',not_synced:'複本尚未同步',stale:'讀到的不是官方版本',other:'連結指向其他位置',unknown:'無法確認'}
+/** What the Bot's own agent reaches: {ok, text}; null when nothing is installed to reach. */
+export function skillReach(info){
+  const st=info?.status,agent=String(info?.agent||'').toLowerCase(),acc=st?.access
+  if(!st||!acc||!['current','update_available'].includes(st.state))return null
+  const a=acc[agent]
+  if(!a)return {ok:false,text:'無法確認 Agent'+(agent?'「'+agent+'」':'')+'是否讀得到；送審使用完整審核內容。'}
+  if(a.state==='available')return {ok:st.state==='current',text:(AGENT_LABEL[agent]||agent)+' 可讀取（'+(a.via==='copy'?'複本':'連結')+'）'+(st.state==='current'?'；新開的審核 Chat 會依 Skill 回報。':'，但讀到的是舊版；送審使用完整審核內容。')}
+  return {ok:false,text:(AGENT_LABEL[agent]||agent)+' 目前讀不到（'+(ACCESS_SHORT[a.state]||a.state)+'）。Orca 同步 Bot 的 Skills 後才可讀取；在此之前送審使用完整審核內容，照常運作。'}
+}
+/**
+ * {tone, title, detail, reach, action, quiet}: tone ok | warn | bad | busy | none; action null or {kind: install | update |
+ * repair | conflict, label, confirm, disabled, why}; quiet: installed, current and readable (nothing to ask the person).
+ */
+export function skillGuideOf(info){
+  if(!info)return {tone:'busy',title:'正在檢查 Skill…',detail:'',reach:null,action:null,quiet:false}
+  if(info.ok===false)return {tone:'bad',title:'無法檢查 Skill',detail:info.error?.message||'未知錯誤',reach:null,action:null,quiet:false}
+  const st=info.status||{},avail=info.official?.version||st.availableVersion||'',busy=Number(info.busy)||0
+  const blocked=info.installing?'這個 Bot 的 Skill 正在安裝或更新，請稍候。':busy>0?'這個 Bot 還有 '+busy+' 個進行中的審核，等審核結束後再安裝或更新（不會強制中斷）。':busy<0?'無法確認這個 Bot 是否有進行中的審核，請稍後再試。':''
+  const act=(kind,label,confirm=false)=>({kind,label,confirm,disabled:!!blocked&&kind!=='conflict',why:kind==='conflict'?'':blocked})
+  const reach=skillReach(info)
+  if(st.recovery)return {tone:'bad',title:'上次安裝中斷，需要人工確認',detail:st.message||'',reach:null,action:null,quiet:false}
+  switch(st.state){
+    case 'not_installed':return {tone:'warn',title:'尚未安裝共用審核 Skill',detail:SKILL_PURPOSE,reach:null,action:act('install','安裝 Skill '+avail),quiet:false}
+    case 'current':return {tone:reach&&reach.ok?'ok':'warn',title:'已安裝 '+(st.installedVersion||avail)+'（最新版本，檔案完整）',detail:'',reach,action:null,quiet:!!(reach&&reach.ok)}
+    case 'update_available':return {tone:'warn',title:'已安裝 '+st.installedVersion+'，可更新到 '+(st.availableVersion||avail),detail:'更新前會先備份原內容，失敗時恢復原狀。更新前送審照常進行。',reach,action:act('update','更新到 '+(st.availableVersion||avail)),quiet:false}
+    case 'corrupt':return {tone:'bad',title:'Skill 安裝損毀',detail:(st.message||'')+' 修復會以官方版本重新安裝（原內容先備份）。修復前送審使用完整審核內容。',reach:null,action:act('repair','修復 Skill',true),quiet:false}
+    case 'modified':case 'conflict':case 'newer_local':return {tone:'bad',title:st.state==='modified'?'Skill 內容已被修改':st.state==='conflict'?'已有同名 Skill（不是外掛安裝）':'本機 Skill 版本較新',detail:(st.message||'')+' 外掛不會直接覆蓋；請到「設定 → 共用審核 Skill」檢視差異後再決定。在此之前送審使用完整審核內容。',reach:null,action:act('conflict','檢視差異…'),quiet:false}
+    case 'bot_unavailable':return {tone:'bad',title:'無法確認這個 Bot 的 Skill',detail:st.message||'',reach:null,action:null,quiet:false}
+    default:return {tone:'warn',title:'無法確認 Skill 狀態',detail:(st.message||'')+' 送審使用完整審核內容。',reach:null,action:null,quiet:false}
+  }
 }

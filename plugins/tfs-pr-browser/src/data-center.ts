@@ -50,6 +50,10 @@ export const SETTING_FILES = {
   'botRouting.v1': { file: 'bots.json', field: 'routing' },
   /** v0.7.2 dispatch mode (Home Chat / direct), optional Model and Effort, and its revision. */
   'dispatchSettings.v1': { file: 'bots.json', field: 'dispatch' },
+  /** v0.8.0 associated Bots: review type and dispatch settings per Bot (the v0.7.x `dispatch` stays as the global Bot's mirror). */
+  'botProfiles.v1': { file: 'bots.json', field: 'profiles' },
+  /** v0.8.0 the answer to each Bot's first-send Skill reminder (installed / skip), so it is asked once per Bot. */
+  'skillPrompts.v1': { file: 'bots.json', field: 'skillPrompts' },
 } as const
 export type SettingKey = keyof typeof SETTING_FILES
 /** Keys the panel itself reads and writes through the worker. */

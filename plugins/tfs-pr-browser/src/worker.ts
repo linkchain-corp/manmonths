@@ -22,7 +22,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.7.3'
+export const VERSION = '0.8.0'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -175,7 +175,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ready
     if (!dataCenter.ready) throw new Error('資料中心目前無法使用（' + (dataCenter.error?.message || '未知原因') + '），無法匯出設定。')
     const get = async (key: string) => { try { return await store.get(key) } catch { return null } }
-    const text = buildExport(VERSION, getBase(), { prefs: await get(KEYS.prefs), repoColors: await get(KEYS.repoColors), layout: await get(KEYS.layout), dispatchBot: await get(KEYS.bot), botRouting: await get(KEYS.routing), repositoryLinks: await get(KEYS.links), onboarding: await get(KEYS.onboarding) })
+    const text = buildExport(VERSION, getBase(), { prefs: await get(KEYS.prefs), repoColors: await get(KEYS.repoColors), layout: await get(KEYS.layout), dispatchBot: await get(KEYS.bot), botProfiles: await get(KEYS.profiles), botRouting: await get(KEYS.routing), repositoryLinks: await get(KEYS.links), onboarding: await get(KEYS.onboarding) })
     if (input?.copy === false) return { text, copied: false, reason: '' }
     const copy = await writeSettingsExport(text)
     return { text, ...copy }
@@ -191,7 +191,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const scopes = d.layout ? Object.values(d.layout) : []
     // Bot IDs belong to one Orca install: those this Orca does not have are counted (they show as 「Bot 不存在」).
     let known: Set<string> | null = null
-    if (d.botRouting || d.dispatchBot) try { known = new Set((await botDispatcher.bots()).map(b => b.id.toLowerCase())) } catch {}
+    if (d.botRouting || d.dispatchBot || d.botProfiles) try { known = new Set((await botDispatcher.bots()).map(b => b.id.toLowerCase())) } catch {}
     let routingInfo: Record<string, unknown> | null = null
     if (d.botRouting) {
       await routing.load(true)
@@ -206,6 +206,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       repoColors: d.repoColors ? { repos: Object.values(d.repoColors).reduce((n: number, v: any) => n + (v && typeof v === 'object' ? Object.keys(v).length : 0), 0) } : null,
       layout: d.layout ? { collections: scopes.length, aliases: scopes.reduce((n, l) => n + Object.keys(l.aliases).length, 0), ordered: scopes.reduce((n, l) => n + (l.projects.length ? 1 : 0) + Object.keys(l.repos).length, 0) } : null,
       dispatchBot: d.dispatchBot ? { found: known ? known.has(d.dispatchBot) : null } : null,
+      botProfiles: d.botProfiles ? { total: Object.keys(d.botProfiles).length, unknownBots: known ? Object.keys(d.botProfiles).filter(id => !known!.has(id)).length : null } : null,
       botRouting: routingInfo,
       repositoryLinks: d.repositoryLinks ? { total: d.repositoryLinks.length, ...links } : null,
       onboarding: d.onboarding ? {} : null,
@@ -224,12 +225,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     await step('connection', async () => { if (!d.connection || d.connection === getBase()) return false; await saveConnection(d.connection); return true })
     await step('layout', async () => d.layout ? layout.importScopes(d.layout, mergeScopes) : 0)
     // A Bot ID this Orca does not have is not written: the global default stays as it is (never another Bot).
+    // v0.8.0: associated Bots first (only those this Orca lists; the others are to be re-associated), then the global default.
+    let listed: Awaited<ReturnType<typeof orcaCli.bots>> | null = null
+    const botsHere = async () => listed ??= await orcaCli.bots()
+    await step('botProfiles', async () => {
+      if (!d.botProfiles) return false
+      let bots
+      try { bots = await botsHere() } catch { throw new Error('無法讀取 Orca 的 Bot 清單，未匯入已關聯 Bot') }
+      return dispatcher.importProfiles(d.botProfiles, bots)
+    })
     await step('dispatchBot', async () => {
       if (!d.dispatchBot) return false
-      let have: boolean
-      try { have = (await botDispatcher.bots()).some(b => b.id.toLowerCase() === d.dispatchBot) } catch { throw new Error('無法讀取 Orca 的 Bot 清單，未變更全域預設 Bot') }
-      if (!have) throw new Error('這台電腦的 Orca 沒有這個 Bot，未變更全域預設 Bot')
-      await store.set(KEYS.bot, d.dispatchBot); return true
+      let bots
+      try { bots = await botsHere() } catch { throw new Error('無法讀取 Orca 的 Bot 清單，未變更全域預設 Bot') }
+      await dispatcher.importGlobal(d.dispatchBot, bots); return true
     })
     await step('botRouting', async () => d.botRouting ? routing.importScopes(d.botRouting.scopes) : 0)
     await step('repositoryLinks', async () => { if (!d.repositoryLinks) return { imported: 0, skipped: 0 }; const r = await associations.importLinks(d.repositoryLinks, mergeLinks); engine.clearCaches(); return r })
@@ -263,11 +272,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     skillOf: (bot, home, mode) => { try { return skillUseFor(bot.id, home, officialSkill(), { agent: bot.agent, mode }) } catch { return { state: 'fallback', status: 'unknown' } } },
     // A Bot's new tasks wait while its Skill is installed or updated (the manager refuses updates while tasks run).
     skillBusy: botId => skills.isBusy(botId),
-    // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
+    // v0.8.0 first-send reminder: the same manager as the settings (state read from the Bot home, install with its lock,
+    // backup and journal; refused while the Bot has running reviews).
+    skillGate: { status: async botId => (await skills.status(botId)).status, install: async botId => { wtCache = null; return skills.apply(botId, { expect: 'not_installed' }) }, busy: botId => skillTasks(botId) },
+    // v0.8.0: repository > project > global; each level's Bot is checked by the dispatcher (never another Bot instead).
+    routing,
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   stopTasks = () => dispatcher.engine.stop()
   let wtCache: { at: number; value: ReturnType<typeof orcaCli.worktrees> } | null = null
+  /** Review tasks of one Bot that may still run (an install or update of its Skill waits for them). */
+  const skillTasks = async (botId: string) => (await dispatcher.engine.active()).filter(t => String(t.botId).toLowerCase() === botId && (t.task !== 'needs_attention' || t.watch)).length
   const skills = createSkillManager({
     bots: () => orcaCli.bots(),
     // The Bot Home as Orca lists it: exactly one local, unarchived botHome workspace with this Bot's name.
@@ -280,12 +295,27 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (homes.length !== 1) return { ok: false as const, code: homes.length ? 'home_ambiguous' : 'home_missing', message: homes.length ? '這個 Bot 有多個 Home 工作區，無法確認 Bot 資料夾。' : w.truncated ? 'Orca 工作區清單過長，找不到這個 Bot 的資料夾。' : 'Orca 沒有列出這個 Bot 的本機資料夾（Bot Home）。' }
       return { ok: true as const, path: String(homes[0].path) }
     },
-    busy: async botId => (await dispatcher.engine.active()).filter(t => String(t.botId).toLowerCase() === botId && (t.task !== 'needs_attention' || t.watch)).length,
+    busy: botId => skillTasks(botId),
     workDir: cliWorkDir(), official: officialSkill, log: m => orca.log(m),
   })
   // Orca accepts only strict JSON from a handler: fields left `undefined` (e.g. no backup) would make it reject the whole
   // answer, so every Skill answer goes through one JSON round trip.
   const plain = <T,>(v: T): T => JSON.parse(JSON.stringify(v ?? null))
+  /**
+   * v0.8.0 one Bot's Skill as the shared Skill guide shows it (first-run setup, linking a Bot, the send reminder): the state
+   * read from its home now (version, integrity, what each agent reaches), its running reviews (an install waits for them)
+   * and whether an install of it runs right now. Read only.
+   */
+  orca.panels.handle('skills.status', async (input: any) => {
+    const id = String(input?.botId ?? '').toLowerCase()
+    try {
+      if (input?.fresh === true) wtCache = null
+      const r = await skills.status(id)
+      let busy = 0
+      try { busy = await skillTasks(id) } catch { busy = -1 }
+      return plain({ ok: true, botId: id, name: r.bot?.name || '', agent: r.bot?.agent || '', status: r.status, busy, installing: skills.isBusy(id), official: skills.officialInfo(), states: STATE_TEXT })
+    } catch (e) { return plain({ ...skillError(e), botId: id, states: STATE_TEXT }) }
+  })
   const skillError = (e: unknown) => ({ ok: false, error: { code: String((e as any)?.code || 'skills_failed'), message: String((e as any)?.message || e).slice(0, 300) } })
   orca.panels.handle('skills.list', async () => { try { return plain({ ok: true, ...(await skills.list()), states: STATE_TEXT, soulSnippet: SOUL_SNIPPET }) } catch (e) { let info = null; try { info = skills.officialInfo() } catch {} return plain({ ...skillError(e), official: info, bots: [], states: STATE_TEXT, soulSnippet: SOUL_SNIPPET }) } })
   orca.panels.handle('skills.apply', async (input: any) => {

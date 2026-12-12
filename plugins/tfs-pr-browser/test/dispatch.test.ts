@@ -394,7 +394,9 @@ function dispatchHarness(over: any = {}) {
   const until = async (id: string, pred: (t: any) => boolean) => { for (let i = 0; i < 2000; i++) { const t = await task(id); if (t && pred(t)) return t; await new Promise(r => setTimeout(r, 2)) } throw new Error('task did not get there: ' + JSON.stringify(await task(id))) }
   /** The review chat a task's brief went to. */
   const chatOf = (id: string) => [...fo.chats.values()].find(c => !c.home && c.entries.some(e => e.role === 'user' && e.text.includes('[TFSPR-REQ:' + id + ']')))
-  return { handlers, store, row, rows, fresh, state, dispatcher, send, api, fo, task, until, chatOf, tick: (ms: number) => { now += ms }, done: () => { api.engine.stop(); if (historyRoot) rmSync(historyRoot, { recursive: true, force: true }) } }
+  /** v0.8.0: the Bot answers a direct-mode brief with a final result; resolves once the task is finished. */
+  const finish = async (id: string) => { const r = [...fo.reqs.values()].find((x: any) => x.text.includes('[TFSPR-REQ:' + id + ']')); assert.ok(r, 'brief of ' + id); fo.answer(r!, finalLine(id, 42)); return until(id, t => ['completed', 'failed', 'cancelled'].includes(t.task)) }
+  return { handlers, store, row, rows, fresh, state, dispatcher, send, api, fo, task, until, chatOf, finish, tick: (ms: number) => { now += ms }, done: () => { api.engine.stop(); if (historyRoot) rmSync(historyRoot, { recursive: true, force: true }) } }
 }
 
 test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats, in-flight is busy', async () => {
@@ -456,18 +458,29 @@ test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats,
   } finally { h.done() }
 })
 
-test('different Bots review independently and switching back retains each Bot confirmation history', async () => {
+test('different Bots review the same PR one at a time (v0.8.0); switching back retains each Bot confirmation history', async () => {
   const other = '2d5a1c33-8389-4795-8428-20ca32bbaab7'
   const h = dispatchHarness({ chats: async () => [] })
   try {
     h.fo.bots[0].name = '原 Bot'; h.fo.homes[0].bot = '原 Bot'
     h.fo.bots[1].name = '同事 Bot'; h.fo.homes[1].bot = '同事 Bot'
-    assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'accepted')
+    const a = await h.send({ key: h.row.key, botId: BOT }, BOT)
+    assert.equal(a.state, 'accepted')
     assert.equal(h.state.queued[0].reviewKind, 'initial')
     h.tick(1000)
-    assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
-    assert.equal(h.state.queued[1].reviewKind, 'initial')
+    // v0.8.0: one PR never runs on two Bots at once; choosing another Bot does not bypass that. Nothing is queued.
+    const busy = await h.send({ key: h.row.key, botId: other }, other)
+    assert.equal(busy.state, 'busy'); assert.equal(busy.error.code, 'pr_busy'); assert.match(busy.error.message, /原 Bot/)
+    assert.equal(h.state.queued.length, 1)
+    await h.finish(a.entry.requestId)
+    // The other Bot never reviewed it: whether to continue that review is the person's choice (same review type).
+    const ask = await h.send({ key: h.row.key, botId: other }, other)
+    assert.equal(ask.state, 'confirm'); assert.deepEqual(ask.choices.map((c: any) => c.basis), [a.entry.requestId, 'none'])
+    const b = await h.send({ key: h.row.key, botId: other, basis: 'none' }, other)
+    assert.equal(b.state, 'accepted')
+    assert.equal(h.state.queued[1].reviewKind, 'initial'); assert.equal(h.state.queued[1].basis, undefined)
     assert.equal(h.state.queued[1].snapshot.agent, 'codex') // the Bot's own agent
+    await h.finish(b.entry.requestId)
     const original = await h.send({ key: h.row.key, botId: BOT }, BOT)
     assert.equal(original.state, 'confirm')
     assert.equal(original.reasons[0].includes('原 Bot'), true)
@@ -480,6 +493,8 @@ test('different Bots review independently and switching back retains each Bot co
     assert.equal((await h.send({ key: h.row.key, botId: BOT, confirm: true }, BOT)).state, 'accepted')
     assert.equal(h.state.queued[2].reviewKind, 'repeat')
     assert.equal(h.state.queued[2].botId, BOT)
+    // Its own last review is the basis (never the other Bot's).
+    assert.equal(h.state.queued[2].basis.requestId, a.entry.requestId)
     // Each chat sits in its own Bot's Home workspace.
     assert.equal(h.chatOf(h.state.queued[1].requestId)!.worktreeId, h.fo.homes[1].worktreeId)
     assert.equal(h.chatOf(h.state.queued[2].requestId)!.worktreeId, h.fo.homes[0].worktreeId)
@@ -615,8 +630,11 @@ test('legacy dispatch records only warn for their own Bot', async () => {
     const old = { prKey: h.row.key, botId: BOT, botName: '舊 Bot', state: 'accepted', at: '2026-12-04T09:00:00Z', updatedAt: '2026-12-04T09:00:00Z', sha: h.row.sourceCommit, requestId: 'old' }
     h.store.set('dispatchLedger', { [h.row.key]: old })
     assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
-    assert.equal((await h.send({ key: h.row.key, botId: other }, other)).state, 'accepted')
-    assert.equal((await h.send({ key: h.row.key, botId: BOT }, BOT)).state, 'confirm')
+    const sent = await h.send({ key: h.row.key, botId: other }, other)
+    assert.equal(sent.state, 'accepted')
+    await h.finish(sent.entry.requestId)
+    const again = await h.send({ key: h.row.key, botId: BOT }, BOT)
+    assert.equal(again.state, 'confirm'); assert.equal(again.reasons.some((r: string) => r.includes('舊 Bot')), true)
   } finally { h.done() }
 })
 
@@ -1008,14 +1026,17 @@ test('worker: a completed review of this exact version by this Bot asks first; s
   const root = mkdtempSync(join(tmpdir(), 'tfspr-repeat-'))
   try {
     const history = createReviewHistory(join(root, 'review-history'))
-    const base = { prId: 42, prKey: 'c|p|r|42', prUrl: URL42, botName: 'PR 審核', sha: SRC, targetSha: TGT, state: 'accepted', at: '2026-12-04T08:00:00.000Z', updatedAt: '2026-12-04T08:00:00.000Z' }
+    const base = { prId: 42, prKey: 'c|p|r|42', prUrl: URL42, botName: 'PR 審核', sha: SRC, targetSha: TGT, state: 'accepted', at: '2026-12-04T08:00:00.000Z', updatedAt: '2026-12-04T08:00:00.000Z', comm: 2, snapshot: { reviewType: 'comprehensive', reviewLabel: '綜合 PR 審核' } } // v0.8.0 records carry their scope; only a review of the Bot's current scope counts as the same version
     const done = (requestId: string, botId: string, review: any, phase = 'completed', at = base.at) => history.ingest({ ...base, at, updatedAt: at, requestId, botId, messageId: 'msg_' + requestId.slice(0, 7), replies: [{ id: 'r' + requestId, requestId, phase, schemaVersion: 2, at: '2026-12-04T09:00:00.000Z' }], reports: [{ replyId: 'r' + requestId, requestId, phase, receivedAt: '2026-12-04T09:00:00.000Z', ...(phase === 'failed' ? { failureReason: '草稿' } : { review }) }] })
     const OTHER = '2d5a1c33-8389-4795-8428-20ca32bbaab7'
     done(ID(1), OTHER, v2review()) // another Bot reviewed this version
     done(ID(2), BOT, null, 'failed') // this Bot failed on it
     const h = dispatchHarness({ history, chats: async () => [] })
     h.fresh.targetCommit = TGT
-    const first = await h.send({ key: h.row.key, botId: BOT })
+    // v0.8.0: another Bot reviewed this version: the person chooses (never taken as this Bot's review).
+    const ask0 = await h.send({ key: h.row.key, botId: BOT })
+    assert.equal(ask0.state, 'confirm'); assert.equal(ask0.choices.some((c: any) => c.basis === 'none'), true)
+    const first = await h.send({ key: h.row.key, botId: BOT, basis: 'none' })
     assert.equal(first.state, 'accepted'); assert.equal(h.state.queued[0].reviewCheck, 'none'); assert.equal(h.state.queued[0].reviewKind, 'initial')
     // This Bot completed the same Source/Target: asks, naming the result; confirming allows the re-review.
     done(ID(3), BOT, v2review({ conclusion: 'passed', issues: [] }), 'completed', '2026-12-04T08:30:00.000Z')
@@ -1158,7 +1179,7 @@ test('v0.7.2 dispatch settings: new installs send directly, upgrades keep Home C
   try {
     fresh.store.delete('dispatchSettings.v1')
     const s = await fresh.handlers.get('bot.settings')!({})
-    assert.equal(s.mode, 'direct'); assert.equal(s.origin, 'new'); assert.equal(s.rev, 1); assert.equal(s.model, '')
+    assert.equal(s.mode, 'direct'); assert.equal((fresh.store.get('dispatchSettings.v1') as any).origin, 'new'); assert.equal(s.rev, 1); assert.equal(s.model, '')
     // Written once: a later first send does not turn it into an "upgrade".
     await fresh.send({ key: fresh.row.key, botId: BOT }, BOT)
     assert.equal((await fresh.handlers.get('bot.settings')!({})).mode, 'direct')
@@ -1168,7 +1189,7 @@ test('v0.7.2 dispatch settings: new installs send directly, upgrades keep Home C
     old.store.delete('dispatchSettings.v1')
     old.store.set('dispatchBot', BOT) // v0.7.1 saved a global Bot
     const s = await old.handlers.get('bot.settings')!({})
-    assert.equal(s.mode, 'home'); assert.equal(s.origin, 'upgrade')
+    assert.equal(s.mode, 'home'); assert.equal((old.store.get('dispatchSettings.v1') as any).origin, 'upgrade'); assert.equal(s.origin, 'migrated')
   } finally { old.done() }
   // An unreadable or malformed settings value is reported, never replaced by a default.
   const bad = dispatchHarness()
@@ -1280,9 +1301,9 @@ test('v0.7.2 bot list: an unreadable global Bot setting is reported, never cover
     const reg = new Map<string, any>()
     const api: any = registerBotDispatch(orcaApi, { findRow: () => h.row, fetchFresh: async () => ({ ...h.row }) }, { dispatcher: h.dispatcher, cli: h.fo.cli, autoStart: false, settings: { get: async () => { throw new Error('EIO: bots.json') }, set: async () => {} } })
     const list = await reg.get('bot.list')({})
-    assert.equal(list.ok, true); assert.equal(list.selected, ''); assert.equal(list.settingsError, true); assert.match(list.issue, /無法讀取全域預設 Bot 設定/)
+    assert.equal(list.ok, true); assert.equal(list.selected, ''); assert.equal(list.settingsError, true); assert.match(list.issue, /無法讀取審核 Bot 設定/)
     const sent = await reg.get('dispatch.send')({ key: h.row.key, botId: BOT })
-    assert.equal(sent.error.code, 'bot_global_unknown'); assert.equal(h.fo.count('launch'), 0)
+    assert.equal(sent.error.code, 'target_unknown'); assert.equal(h.fo.count('launch'), 0)
     api.engine.stop()
   } finally { h.done() }
 })

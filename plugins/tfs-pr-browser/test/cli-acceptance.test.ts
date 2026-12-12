@@ -253,7 +253,11 @@ test('protocol: [TFSPR-DELEGATED] needs schemaVersion 2, this request ID, two di
   assert.equal(findDelegation([brief, say(D({ ...ok, childRequestId: child }))], id).invalid, 'delegation_ids_identical')
   assert.equal(findDelegation([brief, say(D(ok)), say(D({ ...ok, childSessionId: randomUUID() }))], id).invalid, 'delegation_conflict')
   assert.equal(findDelegation([brief, say('> ' + D(ok))], id).found, null) // quoted
-  assert.equal(findDelegation([brief, say('交辦結果如下：\n' + D(ok))], id).found, null) // not the first line
+  // v0.8.0: a sentence for the person first (Orca's notification shows it), the report as the last line.
+  assert.deepEqual(findDelegation([brief, say('已建立 PR #42 的審核 chat，交給「資安長」審核中。\n' + D(ok) + '\n')], id).found, { childSessionId: child, childRequestId: req })
+  assert.equal(findDelegation([brief, say('交辦結果如下：\n' + D(ok) + '\n之後還有文字')], id).found, null) // neither first nor last line
+  assert.equal(findDelegation([brief, say('交辦結果如下：\n```\n' + D(ok) + '\n```')], id).found, null) // in a code block
+  assert.equal(findDelegation([brief, say('交辦結果如下：\n> ' + D(ok))], id).found, null) // quoted last line
   const other = findDelegation([brief, say(D({ ...ok, requestId: randomUUID() }))], id)
   assert.equal(other.found, null); assert.equal(other.foreign, 1)
   assert.equal(findDelegation([say(D(ok)), brief], id).found, null) // a report older than this task's brief

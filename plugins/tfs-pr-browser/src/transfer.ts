@@ -1,6 +1,7 @@
 import { GUID, lower, parseBase } from './core'
 import { layoutStoreOf, LAYOUT_KEY, type Layout } from './layout'
 import { ROUTING_KEY, routingOf, overLimit, routingCounts, type Routing } from './bot-routing'
+import { PROFILES_KEY, PROFILE_LIMIT, profilesOf, type BotProfile } from './bot-profiles'
 
 /**
  * v0.5.4 settings export / import (JSON text the user copies and pastes).
@@ -14,8 +15,8 @@ import { ROUTING_KEY, routingOf, overLimit, routingCounts, type Routing } from '
 export const EXPORT_FORMAT = 'orca-tfs-pr-settings'
 export const EXPORT_VERSION = 1
 export const IMPORT_MAX_CHARS = 1_000_000
-export const KEYS = { prefs: 'prefs', repoColors: 'repoColors.v3', layout: LAYOUT_KEY, bot: 'dispatchBot', links: 'repositoryLinks.v1', onboarding: 'onboarding.v1.dismissed', routing: ROUTING_KEY } as const
-export const PARTS = ['connection', 'prefs', 'repoColors', 'layout', 'dispatchBot', 'botRouting', 'repositoryLinks', 'onboarding'] as const
+export const KEYS = { prefs: 'prefs', repoColors: 'repoColors.v3', layout: LAYOUT_KEY, bot: 'dispatchBot', links: 'repositoryLinks.v1', onboarding: 'onboarding.v1.dismissed', routing: ROUTING_KEY, profiles: PROFILES_KEY } as const
+export const PARTS = ['connection', 'prefs', 'repoColors', 'layout', 'dispatchBot', 'botProfiles', 'botRouting', 'repositoryLinks', 'onboarding'] as const
 export type Part = typeof PARTS[number]
 export type Link = { projectId: string; hostId: string | null; collection: string; tfsProjectId: string; repoId: string; source: 'manual' | 'auto' | 'none' }
 export type ImportData = {
@@ -26,6 +27,8 @@ export type ImportData = {
   dispatchBot?: string
   /** v0.7.1: project / repository default Bots per collection (IDs only), and how many malformed entries were left out. */
   botRouting?: { scopes: Record<string, Routing>; skipped: number }
+  /** v0.8.0: associated Bots with their review type and dispatch settings (IDs only; matched by ID on import, never by name). */
+  botProfiles?: Record<string, BotProfile>
   repositoryLinks?: Link[]
   onboarding?: boolean
 }
@@ -71,7 +74,7 @@ export function routingPartOf(raw: unknown, strict: boolean): { scopes: Record<s
 }
 
 /** The export document. `values`: the stored values by part (null/absent parts are left out). */
-export function buildExport(version: string, base: string, values: { prefs?: unknown; repoColors?: unknown; layout?: unknown; dispatchBot?: unknown; botRouting?: unknown; repositoryLinks?: unknown; onboarding?: unknown }, now = new Date()): string {
+export function buildExport(version: string, base: string, values: { prefs?: unknown; repoColors?: unknown; layout?: unknown; dispatchBot?: unknown; botProfiles?: unknown; botRouting?: unknown; repositoryLinks?: unknown; onboarding?: unknown }, now = new Date()): string {
   const doc: Record<string, unknown> = { format: EXPORT_FORMAT, version: EXPORT_VERSION, plugin: version, exportedAt: now.toISOString() }
   if (base) doc.connection = { tfsCollectionUrl: base }
   if (isObj(values.prefs)) doc.prefs = values.prefs
@@ -81,6 +84,9 @@ export function buildExport(version: string, base: string, values: { prefs?: unk
   if (typeof values.dispatchBot === 'string' && UUID.test(values.dispatchBot)) doc.dispatchBot = values.dispatchBot
   const routing = isObj(values.botRouting) ? routingPartOf(values.botRouting, false) : null
   if (routing && typeof routing === 'object' && Object.keys(routing.scopes).length) doc.botRouting = { version: 1, scopes: routing.scopes }
+  // Only what the person set (review type, dispatch mode, Model / Effort, the name when linked); never a Skill state.
+  const profiles = profilesOf(values.botProfiles)
+  if (profiles && Object.keys(profiles.bots).length) doc.botProfiles = { version: 1, bots: Object.fromEntries(Object.values(profiles.bots).map(p => [p.botId, { name: p.name, reviewType: p.reviewType, ...(p.reviewType === 'custom' ? { customType: p.customType } : {}), mode: p.mode, model: p.model, effort: p.effort }])) }
   const links = linksOf(values.repositoryLinks)
   if (links.length) doc.repositoryLinks = links
   if (values.onboarding === true) doc.onboardingDismissed = true
@@ -115,6 +121,13 @@ export function parseExport(text: unknown): Parsed {
     const r = routingPartOf(doc.botRouting, true)
     if (typeof r === 'string') return { ok: false, error: r }
     if (Object.keys(r.scopes).length) data.botRouting = r
+  }
+  // Absent in exports before v0.8.0: associated Bots are then left as they are.
+  if (doc.botProfiles !== undefined) {
+    if (!isObj(doc.botProfiles) || (doc.botProfiles.version !== undefined && doc.botProfiles.version !== 1) || !isObj(doc.botProfiles.bots)) return { ok: false, error: '已關聯 Bot 的設定格式不正確。' }
+    if (Object.keys(doc.botProfiles.bots).length > PROFILE_LIMIT) return { ok: false, error: '已關聯 Bot 超過 ' + PROFILE_LIMIT + ' 個，無法匯入。' }
+    const p = profilesOf({ bots: Object.fromEntries(Object.entries(doc.botProfiles.bots).map(([k, v]: [string, any]) => [k, { ...(isObj(v) ? v : {}), origin: 'import' }])) })
+    if (p && Object.keys(p.bots).length) data.botProfiles = p.bots
   }
   if (doc.repositoryLinks !== undefined) {
     if (!Array.isArray(doc.repositoryLinks)) return { ok: false, error: 'Orca 專案關聯格式不正確。' }

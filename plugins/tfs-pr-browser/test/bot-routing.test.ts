@@ -7,7 +7,7 @@ import { BotRoutingStore, resolveRoute as workerRoute, routingOf, ROUTING_KEY, R
 import { resolveRoute as panelRoute, routeInfo } from '../src/ui-helpers.js'
 import { registerBotDispatch } from '../src/bot-dispatch'
 import { createReviewHistory } from '../src/review-history'
-import { fakeOrca } from './fake-orca'
+import { fakeOrca, finalLine } from './fake-orca'
 import { DataCenter } from '../src/data-center'
 import { setBase } from '../src/core'
 
@@ -72,24 +72,30 @@ test('v0.7.1 routing store: set, restore inheritance, per collection, survives a
   await assert.rejects(broken.set(BASE, { level: 'project', projectId: P1, botId: SEC }), /EACCES/)
 })
 
-test('v0.7.1 routing: renaming a Bot keeps the choice (IDs only); missing, paused and other Bots are reported, never sent to', () => {
+test('v0.8.0 panel routing: renaming a Bot keeps the choice (IDs only); a level whose Bot is missing, paused or not associated is reported, never replaced', () => {
   const r = routingOf({ projects: { [P1]: SEC, [P2]: G(599) } })
   const bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
-  const a = routeInfo(panelRoute(r, P1, R11, GLOBAL), bots, GLOBAL)
-  assert.equal(a.name, '資安審核'); assert.equal(a.sourceText, '專案指定'); assert.equal(a.other, true); assert.equal(a.sendable, false)
-  assert.match(a.reason, /尚未支援派送/)
-  const renamed = routeInfo(panelRoute(r, P1, R11, GLOBAL), [bots[0], { id: SEC, name: '資安審核（新名稱）', paused: false }], GLOBAL)
+  const profiles = [{ botId: GLOBAL, label: '綜合 PR 審核', short: '綜合' }, { botId: SEC, label: '資安審核', short: '資安' }]
+  const a = routeInfo(panelRoute(r, P1, R11, GLOBAL), bots, GLOBAL, true, profiles)
+  assert.equal(a.name, '資安審核'); assert.equal(a.sourceText, '專案指定'); assert.equal(a.other, false); assert.equal(a.sendable, true)
+  assert.equal(a.type, '資安審核'); assert.equal(a.short, '資安'); assert.match(a.title, /審核類型：資安審核/)
+  // Named by the project but not associated (e.g. imported from another computer): not sendable, and never the global Bot.
+  const unlinked = routeInfo(panelRoute(r, P1, R11, GLOBAL), bots, GLOBAL, true, profiles.slice(0, 1))
+  assert.equal(unlinked.state, 'unlinked'); assert.equal(unlinked.sendable, false); assert.equal(unlinked.botId, SEC); assert.match(unlinked.reason, /專案指定的 Bot「資安審核」沒有關聯到外掛.*不會改送其他 Bot/)
+  const renamed = routeInfo(panelRoute(r, P1, R11, GLOBAL), [bots[0], { id: SEC, name: '資安審核（新名稱）', paused: false }], GLOBAL, true, profiles)
   assert.equal(renamed.name, '資安審核（新名稱）'); assert.equal(renamed.botId, SEC)
-  const missing = routeInfo(panelRoute(r, P2, R21, GLOBAL), bots, GLOBAL)
+  const missing = routeInfo(panelRoute(r, P2, R21, GLOBAL), bots, GLOBAL, true, profiles)
   assert.equal(missing.state, 'missing'); assert.match(missing.problem, /不存在/); assert.equal(missing.sendable, false)
-  const paused = routeInfo(panelRoute(r, P1, R11, GLOBAL), [bots[0], { id: SEC, name: '資安審核', paused: true }], GLOBAL)
-  assert.equal(paused.state, 'paused'); assert.equal(paused.sendable, false)
-  // The project names the same Bot as the global default: sendable (it is the Bot the relay sends to).
-  const same = routeInfo(panelRoute(routingOf({ projects: { [P1]: GLOBAL } }), P1, R11, GLOBAL), bots, GLOBAL)
-  assert.equal(same.other, false); assert.equal(same.sendable, true); assert.equal(same.source, 'project')
+  const paused = routeInfo(panelRoute(r, P1, R11, GLOBAL), [bots[0], { id: SEC, name: '資安審核', paused: true }], GLOBAL, true, profiles)
+  assert.equal(paused.state, 'paused'); assert.equal(paused.sendable, false); assert.match(paused.reason, /已暫停/)
+  const same = routeInfo(panelRoute(routingOf({ projects: { [P1]: GLOBAL } }), P1, R11, GLOBAL), bots, GLOBAL, true, profiles)
+  assert.equal(same.sendable, true); assert.equal(same.source, 'project')
   // Inheriting the global default (every single-Bot user): sendable, exactly as before.
-  const plain = routeInfo(panelRoute({ projects: {}, repos: {} }, P1, R11, GLOBAL), bots, GLOBAL)
+  const plain = routeInfo(panelRoute({ projects: {}, repos: {} }, P1, R11, GLOBAL), bots, GLOBAL, true, profiles)
   assert.deepEqual([plain.source, plain.sendable, plain.name], ['global', true, 'PR 審核'])
+  // No default at any level: said so (a Bot can still be chosen for one request).
+  const none = routeInfo(panelRoute({ projects: {}, repos: {} }, P1, R11, ''), bots, '', true, profiles)
+  assert.equal(none.state, 'none'); assert.equal(none.sendable, false); assert.match(none.reason, /選單選擇本次要送的 Bot/)
   // Bot list not read yet: no false "missing".
   assert.equal(routeInfo(panelRoute(r, P1, R11, GLOBAL), [], GLOBAL, false).state, 'unread')
 })
@@ -131,45 +137,83 @@ function dispatchRig() {
   const api: any = registerBotDispatch(orca, { findRow: k => k === row.key ? row : undefined, fetchFresh: async () => ({ ...row }) }, {
     dispatcher, cli, settings: dcSettings, sleep: async () => { await new Promise(r => setTimeout(r, 5)) }, resultWaitMs: 500000, autoStart: false, briefDir: join(root, 'briefs'),
     taskTiming: { waitSeconds: 1, pollMs: 1, readFirstMs: 1, readMaxMs: 5, errorBaseMs: 1, errorMaxMs: 5, sendCheckMs: 1, verifyMs: 1, watchMs: 2 },
-    route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(BASE, pr.projectId, pr.repoId, globalId) : null } })
+    routing, route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(BASE, pr.projectId, pr.repoId, globalId) : null } })
   const enqueue = api.engine.enqueue
-  api.engine.enqueue = async (t: any) => { queued.push(t); return enqueue(t) }
-  const send = (botId: string) => handlers.get('dispatch.send')!({ key: row.key, botId, confirm: true })
-  return { handlers, settings, routing, row, queued, st, send, select: (id: string) => handlers.get('bot.select')!({ botId: id }) }
+  api.engine.enqueue = async (t: any, o?: any) => { queued.push(t); return enqueue(t, o) }
+  const send = (botId: string, extra: any = {}) => handlers.get('dispatch.send')!({ key: row.key, botId, confirm: true, ...extra })
+  /** The Bot answers the brief of this task with a final result; resolves once the task is finished. */
+  const finish = async (id: string) => {
+    const r = [...fo.reqs.values()].find((x: any) => x.text.includes('[TFSPR-REQ:' + id + ']'))
+    assert.ok(r, 'brief of ' + id); fo.answer(r!, finalLine(id, 42))
+    for (let i = 0; i < 2000; i++) { const t = await api.engine.get(id); if (t && ['completed', 'failed', 'cancelled'].includes(t.task)) return t; await new Promise(res => setTimeout(res, 2)) }
+    throw new Error('task did not finish')
+  }
+  const link = (botId: string, o: any = {}) => handlers.get('bot.link')!({ botId, ...o })
+  return { handlers, settings, routing, row, queued, st, send, api, fo, finish, link, select: (id: string) => handlers.get('bot.select')!({ botId: id }) }
 }
 
-test('v0.7.1 dispatch: a PR whose project or repository names another Bot is refused by the worker, nothing is queued', async () => {
+test('v0.8.0 dispatch: repository > project > global, each Bot with its own settings; an unassociated or broken level is refused, never replaced', async () => {
   const w = dispatchRig()
   await w.select(GLOBAL)
+  const at = (o: any = {}) => w.api.targetNow({ projectId: P1, repoId: R11 }, o.manual)
+  assert.equal((await at()).snapshot.routeSource, 'global')
   await w.routing.set(BASE, { level: 'project', projectId: P1, botId: SEC })
-  const refused = await w.send(GLOBAL)
-  assert.equal(refused.state, 'error'); assert.equal(refused.error.code, 'bot_route_unsupported'); assert.match(refused.error.message, /專案指定由另一個 Bot/)
-  await w.routing.set(BASE, { level: 'repo', projectId: P1, repoId: R11, botId: SEC })
-  assert.match((await w.send(GLOBAL)).error.message, /存放庫指定/)
-  // The panel's Bot ID is not trusted: asking for the routed Bot itself is refused too (it is not the global default).
-  assert.equal((await w.send(SEC)).error.code, 'bot_changed')
-  w.st.routingFail = true
-  assert.equal((await w.send(GLOBAL)).error.code, 'bot_route_unknown', 'unreadable routing: not sent')
-  w.st.routingFail = false
-  assert.equal(w.queued.length, 0, 'nothing reached the relay')
-  // Inheriting the global default, or a repository naming the global Bot itself: sent as before.
+  // The project names a Bot that is not associated (e.g. an imported setting): refused for that level, nothing queued.
+  const refused = await w.send(SEC)
+  assert.equal(refused.error.code, 'bot_unlinked'); assert.match(refused.error.message, /專案指定的 Bot「資安審核」沒有關聯.*不會改送其他 Bot。未送出/)
+  assert.equal((await w.send(GLOBAL)).error.code, 'bot_unlinked', 'never the global Bot instead')
+  // Associated with its own type and settings: the project's Bot is used, with them.
+  const linked = await w.link(SEC, { reviewType: 'security', mode: 'direct', model: 'claude-sonnet-5-5', effort: 'low' })
+  assert.equal(linked.ok, true); assert.equal(linked.global, false)
+  const t1 = await at()
+  assert.equal(t1.snapshot.botId, SEC); assert.equal(t1.snapshot.routeSource, 'project'); assert.equal(t1.snapshot.reviewType, 'security')
+  assert.equal(t1.snapshot.reviewLabel, '資安審核'); assert.equal(t1.snapshot.model, 'claude-sonnet-5-5'); assert.equal(t1.snapshot.effort, 'low')
+  // The panel's Bot ID is not trusted: asking for the global Bot is refused (it is not this PR's Bot).
+  assert.equal((await w.send(GLOBAL)).error.code, 'bot_changed')
+  // Repository overrides project; clearing it restores the project's Bot, clearing both the global one.
   await w.routing.set(BASE, { level: 'repo', projectId: P1, repoId: R11, botId: GLOBAL })
-  assert.equal((await w.send(GLOBAL)).state, 'accepted')
-  await w.routing.set(BASE, { level: 'repo', projectId: P1, repoId: R11, botId: null }); await w.routing.set(BASE, { level: 'project', projectId: P1, botId: null })
-  assert.equal((await w.send(GLOBAL)).state, 'accepted')
-  assert.equal(w.queued.length, 2); assert.equal(w.queued[0].botId, GLOBAL)
+  assert.equal((await at()).snapshot.botId, GLOBAL); assert.equal((await at()).snapshot.routeSource, 'repo'); assert.equal((await at()).snapshot.model, '')
+  await w.routing.set(BASE, { level: 'repo', projectId: P1, repoId: R11, botId: null })
+  assert.equal((await at()).snapshot.botId, SEC)
+  // A broken level is reported as that level's problem, never skipped to the level above.
+  w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: true }]
+  const paused = await at(); assert.equal(paused.ok, false); assert.equal(paused.code, 'bot_paused'); assert.match(paused.message, /專案指定的 Bot「資安審核」已暫停/)
+  w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }]
+  assert.equal((await at()).code, 'bot_missing')
+  w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
+  w.st.routingFail = true
+  assert.equal((await w.send(SEC)).error.code, 'bot_route_unknown', 'unreadable routing: not sent')
+  w.st.routingFail = false
+  assert.equal(w.queued.length, 0, 'nothing was queued')
+  // Sent: the task keeps the Bot, its settings revision and the level it came from.
+  const sent = await w.send(SEC)
+  assert.equal(sent.state, 'accepted')
+  assert.equal(w.queued[0].botId, SEC); assert.equal(w.queued[0].snapshot.routeSource, 'project'); assert.equal(w.queued[0].snapshot.rev, 1)
+  await w.routing.set(BASE, { level: 'project', projectId: P1, botId: null })
+  await w.finish(sent.entry.requestId)
+  // Inheriting the global default again; another Bot reviewed before, with another type: only a new review is offered.
+  const ask = await w.send(GLOBAL)
+  assert.equal(ask.error.code, 'basis_required')
+  const ask2 = await w.handlers.get('dispatch.send')!({ key: w.row.key, botId: GLOBAL })
+  assert.equal(ask2.state, 'confirm'); assert.deepEqual(ask2.choices.map((c: any) => c.basis), ['none']); assert.match(ask2.reasons.join(), /審核範圍不同/)
+  assert.equal((await w.send(GLOBAL, { basis: sent.entry.requestId })).error.code, 'basis_scope')
+  const fresh = await w.send(GLOBAL, { basis: 'none' })
+  assert.equal(fresh.state, 'accepted'); assert.equal(w.queued[1].botId, GLOBAL); assert.equal(w.queued[1].reviewKind, 'initial'); assert.equal(w.queued[1].snapshot.routeSource, 'global')
 })
 
-test('v0.7.1 dispatch: the worker reads the global Bot itself; stale panel, wrong ID, changed, unset, missing, paused or unreadable settings send nothing', async () => {
+test('v0.8.0 dispatch: the worker reads the global Bot itself; stale panel, wrong ID, unset, missing, paused or unreadable settings send nothing', async () => {
   const w = dispatchRig()
   const code = async (id: string) => (await w.send(id)).error?.code
-  // Nothing saved and no Bot named 「PR 審核」: no global default.
+  // Nothing saved and no Bot named 「PR 審核」: no default Bot at any level.
   w.st.bots = [{ id: SEC, name: '資安審核', paused: false }]
   assert.equal(await code(SEC), 'bot_unset')
-  assert.match((await w.send(SEC)).error.message, /尚未設定全域預設 Bot.*未送出/)
-  // Nothing saved but the long-standing default name exists: unchanged single-Bot behaviour.
+  assert.match((await w.send(SEC)).error.message, /沒有預設審核 Bot.*手動選擇 Bot.*未送出/)
+  // Once the associated Bots exist (v0.8.0), nothing is ever found by its name.
   w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
-  assert.equal((await w.send(GLOBAL)).state, 'accepted'); assert.equal(w.queued.length, 1)
+  assert.equal(await code(GLOBAL), 'bot_unset')
+  await w.select(GLOBAL)
+  const first = await w.send(GLOBAL)
+  assert.equal(first.state, 'accepted'); assert.equal(w.queued.length, 1)
   // The panel still shows the old Bot after the global default changed elsewhere (another window, an import).
   await w.select(SEC)
   const stale = await w.send(GLOBAL)
@@ -183,17 +227,37 @@ test('v0.7.1 dispatch: the worker reads the global Bot itself; stale panel, wron
   assert.equal(await code(SEC), 'bot_paused')
   // The saved choice cannot be read (data center unavailable) or is malformed.
   w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
-  w.st.settingsFail = true; assert.equal(await code(SEC), 'bot_global_unknown'); w.st.settingsFail = false
+  w.st.settingsFail = true; assert.equal(await code(SEC), 'target_unknown'); w.st.settingsFail = false
   await w.settings.set('dispatchBot', 'PR 審核'); assert.equal(await code(GLOBAL), 'bot_global_invalid')
   assert.equal(w.queued.length, 1, 'no refused send reached the queue')
   // bot.list reports the same global Bot (or the reason) the worker uses.
   await w.select(SEC); w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }]
   const list = await w.handlers.get('bot.list')!({})
   assert.equal(list.selected, ''); assert.match(list.issue, /已不存在/)
-  // Back to normal: the same send and a confirmed re-review both go to the global Bot.
+  assert.deepEqual(list.profiles.map((p: any) => [p.botId, p.global, p.listed]), [[SEC, true, false], [GLOBAL, false, true]])
+  // Back to normal; the PR's first review is still running on 「PR 審核」, so the global Bot waits for it.
   w.st.bots = [{ id: GLOBAL, name: 'PR 審核', paused: false }, { id: SEC, name: '資安審核', paused: false }]
-  assert.equal((await w.send(SEC)).state, 'accepted'); assert.equal((await w.send(SEC)).state, 'accepted')
-  assert.deepEqual(w.queued.map(q => q.botId), [GLOBAL, SEC, SEC]); assert.equal(w.queued[2].reviewKind, 'repeat')
+  const busy = await w.send(SEC)
+  assert.equal(busy.state, 'busy'); assert.equal(busy.error.code, 'pr_busy')
+  await w.finish(first.entry.requestId)
+  assert.equal((await w.send(SEC, { basis: 'none' })).state, 'accepted')
+  assert.deepEqual(w.queued.map(q => q.botId), [GLOBAL, SEC])
+})
+
+test('v0.8.0 migration: the v0.7.x 「PR 審核」 default and routed Bots become associated once, keeping the dispatch settings', async () => {
+  const w = dispatchRig()
+  await w.settings.set('dispatchSettings.v1', { mode: 'home', model: '', effort: '', rev: 4 })
+  await w.routing.set(BASE, { level: 'repo', projectId: P1, repoId: R12, botId: SEC })
+  const list = await w.handlers.get('bot.list')!({})
+  assert.equal(list.selected, GLOBAL)
+  assert.equal(await w.settings.get('dispatchBot'), GLOBAL, 'the implicit default is written explicitly')
+  const doc = await w.settings.get('botProfiles.v1')
+  assert.deepEqual(Object.keys(doc.bots).sort(), [GLOBAL, SEC])
+  assert.equal(doc.bots[GLOBAL].mode, 'home'); assert.equal(doc.bots[GLOBAL].origin, 'migrated'); assert.equal(doc.bots[SEC].mode, 'home'); assert.equal(doc.bots[SEC].reviewType, 'comprehensive')
+  // Done once: renaming the Bot later changes nothing (the ID is the identity).
+  w.st.bots = [{ id: GLOBAL, name: '改名後', paused: false }, { id: SEC, name: '資安審核', paused: false }]
+  const again = await w.handlers.get('bot.list')!({})
+  assert.equal(again.selected, GLOBAL); assert.equal(again.profiles.find((p: any) => p.botId === GLOBAL).currentName, '改名後')
 })
 
 test('v0.7.1 routing limits: a new collection or entry beyond a limit is refused with a reason; nothing is truncated or lost, also after a restart', async () => {

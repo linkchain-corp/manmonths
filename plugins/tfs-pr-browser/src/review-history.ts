@@ -2,6 +2,7 @@ import * as filesystem from 'node:fs'
 import * as paths from 'node:path'
 import * as cryptography from 'node:crypto'
 import * as childProcesses from 'node:child_process'
+import { REVIEW_TYPES, isReviewType } from './bot-profiles'
 
 export type ReviewIssue = { severity: 'critical' | 'high' | 'medium' | 'low'; title: string }
 
@@ -115,6 +116,12 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     skillVersion: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(input.skill?.version)) ? input.skill.version : null,
     skillReported: /^tfspr-review@\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(input.skillReported)) ? input.skillReported : null,
     reviewType: typeof input.reviewType === 'string' && input.reviewType.length <= 40 ? input.reviewType : null,
+    // v0.8.0: how the worker chose the Bot (one-off / repository / project / global) and the Bot's review type at that
+    // moment, from the task's own snapshot (never from the Bot's report); the earlier review a re-review continued from.
+    routeSource: ['manual', 'repo', 'project', 'global'].includes(input.snapshot?.routeSource) ? input.snapshot.routeSource : null,
+    scopeType: ['comprehensive', 'security', 'logic', 'performance', 'architecture', 'testing', 'custom'].includes(input.snapshot?.reviewType) ? input.snapshot.reviewType : null,
+    scopeLabel: typeof input.snapshot?.reviewLabel === 'string' && input.snapshot.reviewLabel.trim() && input.snapshot.reviewLabel.length <= 40 ? input.snapshot.reviewLabel.trim() : null,
+    basisRequestId: UUID.test(String(input.basis?.requestId)) ? String(input.basis.requestId).toLowerCase() : null,
   }
   const empty = (id: string) => ({ schemaVersion: 1, requestId: id, serverUrl: null, collectionId: null, collection: null, projectId: null, repositoryId: null, prId: null, prKey: null, prUrl: null, botId: null, botName: null,
     sentAt: null, updatedAt: null, dispatchState: null, botState: 'unknown', agentState: null, chatId: null, messageId: null,
@@ -141,7 +148,7 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     if (s.timedOutAt && !r.timedOutAt) r.timedOutAt = s.timedOutAt
     // v0.7.2 CLI task facts: identifiers are kept once known; the task state follows the newest event.
     if (s.comm === 2) {
-      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck', 'skillState', 'skillVersion', 'skillReported', 'reviewType']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
+      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck', 'skillState', 'skillVersion', 'skillReported', 'reviewType', 'routeSource', 'scopeType', 'scopeLabel', 'basisRequestId']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
       if (s.taskState && (newer || !r.taskState)) r.taskState = s.taskState
       if (s.shaCheck) r.shaCheck = s.shaCheck
     }
@@ -544,6 +551,12 @@ export function reviewView(record: any, latest: { sourceSha?: string | null; tar
     issues, counts, total, limitations: Array.isArray(record.limitations) ? record.limitations : null, unverified: Array.isArray(record.unverified) ? record.unverified : null,
     failureReason: record.failureReason ?? null, failureDetail: record.failureDetail ?? null, structuredError: record.structuredError ?? null,
     versionState: versionState(record, latest),
+    // v0.8.0: what the worker recorded about the task (configured values; null = not recorded, e.g. older versions).
+    comm: record.comm === 2 ? 2 : null, legacy: record.comm !== 2, botKnown: !!record.botId,
+    scopeType: record.scopeType ?? null, scopeLabel: record.scopeLabel ?? null, routeSource: record.routeSource ?? null,
+    round: record.reviewKind ? (record.reviewKind === 'initial' ? 'review' : 'rereview') : null, reviewKind: record.reviewKind ?? null,
+    dispatchMode: record.dispatchMode ?? null, agent: record.agent ?? null, model: record.comm === 2 ? record.model ?? '' : null, effort: record.comm === 2 ? record.effort ?? '' : null,
+    shaCheck: record.shaCheck ?? null, taskState: record.taskState ?? null, basisRequestId: record.basisRequestId ?? null, reportedType: record.reviewType ?? null,
   }
 }
 export type ReviewView = NonNullable<ReturnType<typeof reviewView>>
@@ -554,7 +567,7 @@ export type ReviewView = NonNullable<ReturnType<typeof reviewView>>
  * - reviewCount: how many reviews of this PR this Bot completed with a conclusion, on this computer.
  * Records of another PR, another Bot or another request are never used.
  */
-export function reviewDigest(records: any[], latest: { sourceSha?: string | null; targetSha?: string | null }, q: { botId: string; prUrl: string; requestId?: string }) {
+export function reviewDigest(records: any[], latest: { sourceSha?: string | null; targetSha?: string | null }, q: { botId: string; prUrl: string; requestId?: string; expectedBotId?: string }) {
   const bot = String(q.botId || '').toLowerCase()
   const own = (records || []).filter(r => r && r.prUrl === q.prUrl && String(r.botId || '').toLowerCase() === bot)
   const byTime = [...own].sort((a, b) => String(b.sentAt || '').localeCompare(String(a.sentAt || '')))
@@ -565,7 +578,32 @@ export function reviewDigest(records: any[], latest: { sourceSha?: string | null
     botId: bot, prUrl: q.prUrl, latest: { sourceSha: latest.sourceSha || null, targetSha: latest.targetSha || null },
     current: reviewView(current, latest), lastValid: reviewView(lastValid, latest),
     reviewCount: own.filter(r => r.botState === 'completed' && (r.verdict === 'passed' || r.verdict === 'changes')).length,
+    ...multiBot(records, latest, q.prUrl, bot, String(q.expectedBotId || '').toLowerCase()),
   }
+}
+/**
+ * v0.8.0 the other Bots' results of the same PR, each kept apart (never merged into this Bot's result): per Bot its
+ * newest completed review with a passed / changes conclusion, its review type and whether it is for the latest version.
+ * `expected`: the Bot this PR goes to by default, when it is not the digest's Bot — whether it reviewed the latest
+ * version itself (another Bot's pass never counts for it).
+ */
+function multiBot(records: any[], latest: { sourceSha?: string | null; targetSha?: string | null }, prUrl: string, bot: string, expected: string) {
+  const mine = (records || []).filter(r => r && r.prUrl === prUrl)
+  const valid = mine.filter(r => r.botState === 'completed' && (r.verdict === 'passed' && !(Array.isArray(r.issues) && r.issues.length) || r.verdict === 'changes')).sort((a, b) => newest(b).localeCompare(newest(a)))
+  const others: any[] = []
+  for (const r of valid) {
+    const id = String(r.botId || '').toLowerCase()
+    if (!id || id === bot || others.some(o => o.botId === id)) continue
+    const v = reviewView(r, latest)!
+    others.push({ botId: id, botName: r.botName ?? null, scopeType: r.scopeType ?? null, scopeLabel: r.scopeLabel ?? null, requestId: r.requestId, conclusion: v.conclusion, total: v.total, versionState: v.versionState, at: r.completedAt || r.resultReceivedAt || null })
+    if (others.length >= 10) break
+  }
+  const out: any = { others }
+  if (expected && expected !== bot) {
+    const e = valid.find(r => String(r.botId || '').toLowerCase() === expected)
+    out.expected = { botId: expected, reviewed: !!e, current: !!e && isCompletedReview(e) && versionState(e, latest) === 'current', last: e ? { requestId: e.requestId, conclusion: reviewView(e, latest)!.conclusion, versionState: versionState(e, latest), at: e.completedAt || e.resultReceivedAt || null } : null }
+  }
+  return out
 }
 
 /** Latest result, every review (newest first) and counts of one PR (optionally one Bot), against the latest version. */
@@ -598,12 +636,24 @@ export const TIMELINE_PAGE = 10, TREND_POINTS = 6
  * issue total, oldest first, the latest TREND_POINTS of them; failures, timeouts and unknown totals are never taken
  * for 0. `botId` (the PR's tracked or selected Bot) is listed first.
  */
-export function reviewTimeline(records: any[], latest: { sourceSha?: string | null; targetSha?: string | null }, q: { prUrl: string; botId?: string; offset?: number; limit?: number; now?: number }) {
+/** v0.8.0 history filter keys: a Bot ('' all; 'unknown' records without a Bot), a review type ('legacy' = unclassified), a round. */
+export type TimelineFilter = { bot?: string; type?: string; round?: string; outcome?: string; version?: string }
+const typeKey = (r: any) => r.scopeType || 'legacy'
+const roundKey = (r: any) => r.reviewKind ? (r.reviewKind === 'initial' ? 'review' : 'rereview') : 'unknown'
+const botKey = (r: any) => String(r.botId || '').toLowerCase() || 'unknown'
+export function reviewTimeline(records: any[], latest: { sourceSha?: string | null; targetSha?: string | null }, q: { prUrl: string; botId?: string; offset?: number; limit?: number; now?: number; filter?: TimelineFilter }) {
   const now = q.now ?? Date.now()
-  const own = (records || []).filter(r => r && r.prUrl === q.prUrl && typeof r.requestId === 'string')
+  const all = (records || []).filter(r => r && r.prUrl === q.prUrl && typeof r.requestId === 'string')
+  // Facets over every task of the PR (the choices stay visible while a filter is on). Names are those at the time.
+  const facet = (key: (r: any) => string, label: (r: any) => string) => { const m = new Map<string, { key: string; label: string; count: number }>(); for (const r of [...all].sort((a, b) => String(b.sentAt || '').localeCompare(String(a.sentAt || '')))) { const k = key(r); const e = m.get(k); if (e) e.count++; else m.set(k, { key: k, label: label(r), count: 1 }) } return [...m.values()] }
+  const facets = { bots: facet(botKey, r => r.botId ? r.botName || '（名稱未記錄）' : '未知 Bot'), types: facet(typeKey, r => r.scopeType === 'custom' ? REVIEW_TYPES.custom : isReviewType(r.scopeType) ? REVIEW_TYPES[r.scopeType as keyof typeof REVIEW_TYPES] : '未分類（舊版歷程）'), rounds: facet(roundKey, r => ({ review: '審核', rereview: '複審', unknown: '未記錄' } as any)[roundKey(r)]) }
+  const f = q.filter || {}
+  const outcomeOf = (r: any) => taskOutcome(reviewView(r, latest)!, now), versionOf = (r: any) => versionState(r, latest)
+  const own = all.filter(r => (!f.bot || botKey(r) === String(f.bot).toLowerCase()) && (!f.type || typeKey(r) === f.type) && (!f.round || roundKey(r) === f.round) && (!f.outcome || outcomeOf(r) === f.outcome) && (!f.version || versionOf(r) === f.version))
   const timed = own.filter(r => Number.isFinite(sentTime(r))).sort((a, b) => sentTime(a) - sentTime(b) || a.requestId.localeCompare(b.requestId))
   const untimed = own.filter(r => !Number.isFinite(sentTime(r))).sort((a, b) => a.requestId.localeCompare(b.requestId))
-  const ordinal = new Map(timed.map((r, i) => [r.requestId, i + 1]))
+  // The order number counts every task of the PR, so a filtered list keeps the same 「第 N 次」.
+  const ordinal = new Map(all.filter(r => Number.isFinite(sentTime(r))).sort((a, b) => sentTime(a) - sentTime(b) || a.requestId.localeCompare(b.requestId)).map((r, i) => [r.requestId, i + 1]))
   const rows = [...timed].reverse().concat(untimed).map(r => {
     const view = reviewView(r, latest)!
     return { ...view, ordinal: ordinal.get(r.requestId) ?? null, outcome: taskOutcome(view, now), hasChat: /^[0-9a-f-]{36}$/i.test(String(r.chatId || '')) }
@@ -620,5 +670,5 @@ export function reviewTimeline(records: any[], latest: { sourceSha?: string | nu
   const trends = [...bots.values()].filter(b => b.points.length >= 2).sort((a, b) => (a.botId === first ? 0 : 1) - (b.botId === first ? 0 : 1))
     .map(b => ({ ...b, omitted: Math.max(0, b.points.length - TREND_POINTS), points: b.points.slice(-TREND_POINTS) }))
   const count = (o: string) => rows.filter(v => v.outcome === o).length
-  return { prUrl: q.prUrl, total: rows.length, completed: count('completed'), running: count('running'), incomplete: count('incomplete'), offset, limit, items: rows.slice(offset, offset + limit), trends }
+  return { prUrl: q.prUrl, total: rows.length, all: all.length, filtered: !!(f.bot || f.type || f.round || f.outcome || f.version), facets, completed: count('completed'), running: count('running'), incomplete: count('incomplete'), offset, limit, items: rows.slice(offset, offset + limit), trends }
 }

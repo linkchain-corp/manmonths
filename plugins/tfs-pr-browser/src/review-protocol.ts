@@ -6,9 +6,11 @@ import { parseStatusReply } from './relay'
  * - The brief is sent with `agent send` as the first and only user message of a new review chat. Its first line is the
  *   task mark `[TFSPR-REQ:<plugin request ID>]`, which lets the worker tell whether a send whose answer was lost
  *   already arrived (PoC phase 2 §5), and lets it check that a chat Home Chat reports really holds this task.
- * - The final result is the first line of an assistant message: `[TFSPR-STATUS] <JSON>`, schemaVersion 2 (unchanged
+ * - The final result is one line of an assistant message: `[TFSPR-STATUS] <JSON>`, schemaVersion 2 (unchanged
  *   from v0.6.x, parsed by parseStatusReply), plus `prId` (required for CLI tasks) and `round`. The rest of the message
- *   is the full text for the person.
+ *   is the full text for the person. v0.8.0: the line is either the first line (v0.7.x, Skill 1.0.0) or the last line
+ *   of the message, so that the message can open with a sentence for the person (Orca's notification shows the start
+ *   of the last reply). See markerLine.
  * - Home Chat mode adds one report from Home Chat:
  *   `[TFSPR-DELEGATED] {"schemaVersion":2,"requestId","childSessionId","childRequestId"}` (or `"error"`), after which the
  *   worker verifies the child chat itself (Bot, Home workspace, the exact brief, the request ↔ chat link) and tracks it.
@@ -41,14 +43,18 @@ export type SkillUse = {
   agents?: string; reason?: string
 }
 export const SKILL_NAME = 'tfspr-review'
-export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; skill?: SkillUse }
+export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: string; targetSha?: string; botId: string; botName: string; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; skill?: SkillUse
+  /** v0.8.0: the Bot's review type (classification of the scope; the review itself follows SOUL.md). */
+  reviewLabel?: string
+  /** v0.8.0: the earlier review a re-review continues from (shown so the Bot checks those findings, not another Bot's scope). */
+  basis?: { requestId: string; botName: string; reviewLabel?: string; sourceSha?: string; targetSha?: string; verdict?: string; at?: string } }
 const hex40 = (v: unknown) => /^[0-9a-f]{40}$/i.test(String(v)) ? String(v).toLowerCase() : ''
 const statusLine = (t: BriefTask, phase: string, extra?: any) => '[TFSPR-STATUS] ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, prId: t.prId, round: roundOf(t.reviewKind), phase, ...(extra || {}) })
 
 const RULES_FULL = '規則：requestId 與 prId 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。issues 為本次全部有效問題，每項一次、與 TFS 留言一致；severity 依 SOUL.md 判定（critical＝嚴重、high＝高、medium＝中、low＝低），category 為簡短分類（例如 安全性、邏輯、效能）。確定零問題才填 []，無法完整列出填 null。limitations 列未驗證事項，無則 []。'
 /** With the current official Skill installed: the rules the validator checks stay, the details come from the Skill. */
 const RULES_SHORT = '規則：requestId、prId、round 照抄上方，不得改寫。SHA 與時間填實際審核時從 TFS 取得的同一組值，無法可靠取得填 null，不得未經確認照抄送出時 SHA。severity 用 critical／high／medium／low（嚴重／高／中／低）；確定零問題 issues 才填 []，無法完整列出填 null；limitations 無則 []。其餘欄位與格式依 tfspr-review Skill。'
-const OPTIONAL = '可選填 reviewType（依 SOUL.md 的審核類型）與 skill（例如 "' + SKILL_NAME + '@1.0.0"），外掛只記錄。'
+const OPTIONAL = '可選填 reviewType（依 SOUL.md 的審核類型）與 skill（例如 "' + SKILL_NAME + '@1.1.0"），外掛只記錄。'
 /** The line every v0.7.3 brief carries: follow the official Skill; never the old relay Skill or flow. */
 function skillLine(skill: SkillUse | undefined, who: 'review' | 'home'): string {
   if (!skill) return ''
@@ -75,10 +81,12 @@ export function reviewBrief(t: BriefTask): string {
     + '外掛請求 ID：' + t.requestId + '；PR 編號：' + t.prId + '；Bot：' + JSON.stringify(String(t.botName || '未提供')) + '（' + t.botId + '）\n'
     + '送出時 Source：' + (hex40(t.sha) || '未提供') + '、Target：' + (hex40(t.targetSha) || '未提供') + '（審核以 TFS 當下版本為準）\n'
     + '類型：' + kind + '\n'
+    + (t.reviewLabel ? '審核範圍分類：' + t.reviewLabel + '（外掛的分類標示；實際審核範圍、重點與標準仍依你的 SOUL.md）\n' : '')
+    + (t.basis && t.reviewKind !== 'initial' ? '前次審核：' + JSON.stringify(String(t.basis.botName || '未提供')) + (t.basis.reviewLabel ? '（' + t.basis.reviewLabel + '）' : '') + '，請求 ' + t.basis.requestId + (t.basis.at ? '，' + t.basis.at : '') + '，Source ' + (hex40(t.basis.sourceSha) || '未提供') + '、Target ' + (hex40(t.basis.targetSha) || '未提供') + (t.basis.verdict ? '，結論 ' + t.basis.verdict : '') + '。複審請確認該次審核在相同範圍內提出的問題是否已修正；其他 Bot 或其他審核範圍的結果不視為本次結論。\n' : '')
     + '工作目錄：clone、建置與暫存檔一律放在 ' + workDir + '（本次專用）；SOUL.md 指定其他位置時，改在該位置下建立 TFSPR-' + t.requestId + '。結束時刪除。\n'
     + '限制：不得修改原始碼、Commit、Push、投票或合併 PR；同一請求只發布一次結論。TFS 留言依 SOUL.md 原有格式發布；外掛協定標記、JSON、請求 ID 只寫在本 chat 的最終回覆，嚴禁寫入 TFS 留言或 PushNotification。\n'
     + '執行：不要用背景指令、排程或「稍後再回覆」等待；所有工作（含建置、測試）在本回合完成後，才輸出最終結果。\n'
-    + '回報：本 chat 最後一則回覆的第一行必須是單行 [TFSPR-STATUS] JSON，第二行起是給使用者看的繁體中文完整結果。只用下列其中一種：\n'
+    + '回報：本 chat 最後一則回覆的第一行寫一句給使用者看的繁體中文摘要（會顯示在 Orca 通知，例如「PR #' + t.prId + ' ' + ROUND_TEXT[round] + '完成：需要修正（高 2、中 1）」或「PR #' + t.prId + ' 無法完成' + ROUND_TEXT[round] + '：<原因>」），接著是完整結果；最後一行單獨放單行 [TFSPR-STATUS] JSON（不放在引用或程式碼區塊裡，之後不再有文字）。只用下列其中一種：\n'
     + '- 已審核並發布（未通過也算）：' + statusLine(t, 'completed', { review: { conclusion: 'passed|changes_required', sourceSha: '<實際審核的完整 Source SHA>', targetSha: '<實際審核的完整 Target SHA>', reviewedAt: '<ISO 8601>', issues: [{ severity: 'critical|high|medium|low', category: '<問題分類>', title: '<一句繁中問題摘要>' }], limitations: [] } }) + '\n'
     + '- 無法完成（PR 無效、草稿、缺少工具或權限）：' + statusLine(t, 'failed', { failureReason: '<原因>', review: null }) + '\n'
     + '- 需使用者確認後才能繼續：' + statusLine(t, 'needs_confirmation') + '\n'
@@ -99,13 +107,26 @@ export function homeBrief(t: BriefTask, o: { briefFile: string; homeWorktreeId: 
     + '1. 依你的 SOUL.md 決定審核 chat 的 agent、model、effort；SOUL.md 沒有規定時用 --agent ' + o.agent + '，不加 --model／--effort（--effort 必須搭配 --model）。\n'
     + '2. 在本 Bot 的 Home 工作區建立獨立審核 chat（不帶 --prompt）：orca agent launch --agent <agent> --worktree ' + o.homeWorktreeId + ' --surface chat [--model <model> [--effort <effort>]] --json，記下 result.outcome.sessionId。\n'
     + '3. 把交辦檔「' + o.briefFile + '」的完整內容（UTF-8，一字不改）當成訊息送出：orca agent send orca_session_id:<sessionId> <檔案內容> --json，記下 result.receipt.requestId。\n'
-    + '4. 立刻只回覆一行（不要等審核完成）：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, childSessionId: '<sessionId>', childRequestId: '<requestId>' }) + '\n'
-    + '任一步失敗時只回覆一行：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, error: '<錯誤代碼與原因>' }) + '，不要重試建立第二個 chat，也不要改用其他方式審核。\n'
-    + '外掛協定 JSON 與請求 ID 只用於這一行回覆，不得寫入 TFS 或 PushNotification。'
+    + '4. 立刻回覆兩行後結束回合（不要等審核完成）。第一行給使用者看（會顯示在 Orca 通知）：已建立 PR #' + t.prId + ' 的' + ROUND_TEXT[roundOf(t.reviewKind)] + ' chat，交給「' + String(t.botName || '本 Bot') + '」' + ROUND_TEXT[roundOf(t.reviewKind)] + '中。第二行：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, childSessionId: '<sessionId>', childRequestId: '<requestId>' }) + '\n'
+    + '任一步失敗時回覆兩行：第一行「PR #' + t.prId + ' ' + ROUND_TEXT[roundOf(t.reviewKind)] + '交辦失敗：<原因>」；第二行：' + DELEGATED + ' ' + JSON.stringify({ schemaVersion: 2, requestId: t.requestId, error: '<錯誤代碼與原因>' }) + '。不要重試建立第二個 chat，也不要改用其他方式審核。\n'
+    + '外掛協定 JSON 與請求 ID 只用於最後一行，不放在引用或程式碼區塊裡，不得寫入 TFS 或 PushNotification。'
 }
 
 export type Entry = { kind: string; role: string; text: string }
-const firstLineBody = (text: string) => text.replace(/^﻿/, '').trimStart()
+/**
+ * v0.8.0: a protocol line of an assistant message: its first line (v0.7.x) or its last non-empty line, starting with
+ * `marker` itself (a quoted, indented-into-a-quote or fenced line never starts with it). `rest`: the other lines, the
+ * text for the person. A marker anywhere else in the message never counts.
+ */
+export function markerLine(text: string, marker: string): { line: string; rest: string; body: string } | null {
+  // v0.7.x first line: exactly as before (the body, and so the reply ID, of an old reply does not change).
+  const t = String(text || '').replace(/^\ufeff/, '').trimStart()
+  if (t.startsWith(marker)) { const k = t.search(/\r?\n/); return { line: (k < 0 ? t : t.slice(0, k)).trim(), rest: k < 0 ? '' : t.slice(k).replace(/^\r?\n/, ''), body: t } }
+  const lines = t.replace(/\r\n?/g, '\n').split('\n')
+  let j = lines.length - 1; while (j > 0 && !lines[j].trim()) j--
+  if (j > 0 && lines[j].trimStart().startsWith(marker)) { const line = lines[j].trim(), rest = lines.slice(0, j).join('\n').replace(/\s+$/, ''); return { line, rest, body: line + '\n' + rest } }
+  return null
+}
 const isUser = (e: Entry) => e.kind === 'message' && e.role === 'user'
 const isAssistant = (e: Entry) => e.kind === 'message' && e.role === 'assistant'
 /** Index of the first user message carrying `mark`, or -1 (not in the entries read). */
@@ -128,9 +149,9 @@ export function findDelegation(entries: Entry[], requestId: string): DelegationF
   for (let i = anchor + 1; i < entries.length; i++) {
     const e = entries[i]
     if (!isAssistant(e)) continue
-    const text = firstLineBody(e.text)
-    if (!text.startsWith(DELEGATED)) continue
-    const line = text.slice(DELEGATED.length).split(/\r?\n/)[0].trim()
+    const m = markerLine(e.text, DELEGATED)
+    if (!m) continue
+    const line = m.line.slice(DELEGATED.length).trim()
     let v: any
     try { v = JSON.parse(line) } catch { if (line.toLowerCase().includes(id)) invalid = invalid || 'delegation_invalid_json'; continue }
     if (!v || typeof v !== 'object' || Array.isArray(v)) { invalid = invalid || 'delegation_invalid_json'; continue }
@@ -184,8 +205,9 @@ export function findResult(entries: Entry[], task: { requestId: string; prId: nu
   for (let i = anchor + 1; i < entries.length; i++) {
     const e = entries[i]
     if (!isAssistant(e)) continue
-    const body = firstLineBody(e.text)
-    if (!body.startsWith('[TFSPR-STATUS]')) continue
+    const m = markerLine(e.text, '[TFSPR-STATUS]')
+    if (!m) continue
+    const body = m.body
     const parsed = parseStatusReply(body)
     if (parsed.error || !parsed.status) { if (body.toLowerCase().includes(id)) invalid = invalid || parsed.error || 'status_invalid'; continue }
     const s = parsed.status

@@ -30,7 +30,14 @@ export const TERMINAL: TaskState[] = ['completed', 'failed']
 export const PRE_SEND: TaskState[] = ['queued', 'launching', 'launched', 'sending']
 /** States a dispatch slot is held in: the side-effect phases (launch, ownership check, send). */
 export const DISPATCH_STATES: TaskState[] = ['launching', 'launched', 'sending']
-export type Snapshot = { botId: string; botName: string; agent: string; model: string; effort: string; mode: 'direct' | 'home'; rev: number; routeSource: string }
+/**
+ * The Bot and settings a task was queued with (fixed: later setting changes never move a queued or sent task).
+ * v0.8.0: `routeSource` is manual (a one-off choice) / repo / project / global; `rev` is the Bot profile's revision;
+ * `reviewType` / `reviewLabel` the Bot's review type at that moment (classification, never the AI's own claim).
+ */
+export type Snapshot = { botId: string; botName: string; agent: string; model: string; effort: string; mode: 'direct' | 'home'; rev: number; routeSource: string; reviewType?: string; reviewLabel?: string }
+/** v0.8.0 the earlier review a re-review continues from (same Bot, or a Bot of the same review type the person chose). */
+export type Basis = { requestId: string; botId: string; botName: string; reviewType: string; reviewLabel: string; sourceSha: string; targetSha: string; verdict: string; at: string }
 export type Attempts = {
   launch: number; send: number; errors: number; reads: number; sendChecks: number
   /** Ownership checks of a new chat, verifications of a delegation report, TFS reads for the SHA check. */
@@ -44,7 +51,7 @@ export type SendAttempt = { n: number; at: string; outcome: 'pending' | 'accepte
 export type ShaCheck = 'sent' | 'current' | 'source_only' | 'missing'
 export type CliTask = {
   comm: 2; requestId: string; prKey: string; prId: number; prUrl: string; sha: string; targetSha?: string; collection?: string; collectionId?: string; projectId?: string; repositoryId?: string
-  botId: string; botName: string; mode: 'direct' | 'home'; snapshot: Snapshot; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'
+  botId: string; botName: string; mode: 'direct' | 'home'; snapshot: Snapshot; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; basis?: Basis
   /** Delivery as the older UI knows it: queued/sending (in flight), accepted (Orca took the brief), failed, unknown. */
   state: 'queued' | 'sending' | 'accepted' | 'failed' | 'unknown'
   task: TaskState; taskCode?: string; taskNote?: string; seq: number; at: string; updatedAt: string; chatMode: 'review'
@@ -97,6 +104,32 @@ export type TaskDeps = {
 }
 export const TASKS_KEY = 'cliTasks'
 /**
+ * v0.8.0 one review at a time per PR, whichever Bot: a task that may still run (anything not finished, except a
+ * needs_attention that stopped before any side effect) blocks another one of the same PR. `hard`: still in progress or
+ * watched by the worker (never overridden); the others (stopped after a send, waiting for a person) need an explicit
+ * confirmation before a new review is created.
+ */
+export function prBlock(t: CliTask): 'hard' | 'confirm' | '' {
+  if (!t || t.comm !== 2 || TERMINAL.includes(t.task)) return ''
+  if (t.task !== 'needs_attention') return 'hard'
+  if (!t.launchState && !t.sendState && !(t.attempts?.send)) return ''
+  return t.watch || t.taskCode === 'send_unknown' ? 'hard' : 'confirm'
+}
+/**
+ * Whether an existing task of the same PR keeps a new one of `botId` from being created. Another Bot's task blocks while
+ * it may run (`hard`), or until the person confirms (`confirm`). The same Bot keeps the v0.7.x rule: a newer request
+ * replaces one already sent (a new commit, a repeat), but never one still before its send, and one stopped after an
+ * unconfirmed send only with the person's confirmation.
+ */
+export function blocks(x: CliTask, botId: string, allowConfirmed: boolean): boolean {
+  const b = prBlock(x)
+  if (!b) return false
+  if (String(x.botId).toLowerCase() !== String(botId).toLowerCase()) return b === 'hard' || !allowConfirmed
+  if (PRE_SEND.includes(x.task)) return true
+  return x.task === 'needs_attention' && !allowConfirmed
+}
+const samePr = (a: { prKey?: string; prUrl?: string }, b: { prKey?: string; prUrl?: string }) => !!a.prUrl && a.prUrl === b.prUrl || !!a.prKey && a.prKey === b.prKey
+/**
  * Every retry limit and time limit of the engine (docs/v0.7.2-通訊架構.md §2 has the table):
  * - preflightAttempts: transient errors resolving the Bot before anything is sent → then failed (nothing sent).
  * - launchAttempts: `agent launch` calls with the same operation ID → then launch_unknown.
@@ -118,6 +151,8 @@ export const TIMING = {
   sendAttempts: 3, sendCheckAttempts: 4, delegationCheckAttempts: 5, errorLimit: 12, shaAttempts: 4, dispatchSlots: 2, keepDays: 7, keepMax: 300,
   /** A queued task looks again this often while its Bot's Skill is being installed or updated. */
   skillWaitMs: 1000,
+  /** v0.8.0: a queued Home Chat task looks again this often while another hand-over of the same Bot runs. */
+  homeWaitMs: 2000,
 }
 export const ATTENTION_TEXT: Record<string, string> = {
   target_changed: '排隊期間派送目標或設定已變更，未送出；請確認後重新送審。',
@@ -225,7 +260,9 @@ export function createTaskEngine(deps: TaskDeps) {
    * Writes a task unless a newer write of it exists (compare-and-set on `seq`), then drops old finished tasks (the
    * review history keeps them). `written: false` means another writer (a cancel, another step) got there first.
    */
-  const put = (task: CliTask) => lock(async () => {
+  const put = (task: CliTask) => lock(() => putNow(task))
+  /** put() without the lock, for callers already holding it. */
+  async function putNow(task: CliTask) {
     const all = await readAll(), cur = all[task.requestId]
     if (cur && cur.seq > task.seq) { stats.staleWrites++; return { saved: cur, written: false } }
     task.seq = (cur?.seq ?? task.seq) + 1
@@ -236,7 +273,7 @@ export function createTaskEngine(deps: TaskDeps) {
     const active = keep.filter(t => !TERMINAL.includes(t.task)), done = keep.filter(t => TERMINAL.includes(t.task)).slice(0, Math.max(0, T.keepMax - active.length))
     await deps.storage.set(TASKS_KEY, clean(Object.fromEntries([...active, ...done].map(t => [t.requestId, t]))))
     return { saved: all[task.requestId], written: true }
-  })
+  }
   /** Delivery state the per-PR ledger and the history keep for this task state. */
   const deliveryOf = (t: CliTask): CliTask['state'] => {
     if (t.task === 'queued') return 'queued'
@@ -374,6 +411,8 @@ export function createTaskEngine(deps: TaskDeps) {
   async function queued(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
     if (skillBusy(t.botId)) return T.skillWaitMs
+    // v0.8.0: one Home Chat hand-over of a Bot at a time, so two briefs never interleave in its Home Chat (waits without a slot).
+    if (t.mode === 'home' && await homeBusy(t)) return T.homeWaitMs
     if (!(await claimSlot(t.requestId))) return 1000
     try {
       const caps = await deps.cli.capabilities()
@@ -412,6 +451,8 @@ export function createTaskEngine(deps: TaskDeps) {
       return 0
     } finally { preflight.delete(t.requestId) }
   }
+  /** Another task of the same Bot is handing over through its Home Chat right now (sent, report not verified yet). */
+  async function homeBusy(t: CliTask) { return Object.values(await readAll()).some(x => x && x.comm === 2 && x.requestId !== t.requestId && String(x.botId).toLowerCase() === String(t.botId).toLowerCase() && x.mode === 'home' && (x.task === 'sending' || x.task === 'delegating')) }
   /** The Skill state for the brief; anything that cannot be read is a fallback (the complete v0.7.2 rules). */
   const skillBusy = (botId: string) => { try { return !!deps.skillBusy?.(botId) } catch { return false } }
   async function skillUse(target: { bot: { id: string; name: string; agent?: string }; homePath?: string }, mode: 'direct' | 'home'): Promise<SkillUse | undefined> {
@@ -426,7 +467,7 @@ export function createTaskEngine(deps: TaskDeps) {
     writeFileSync(tmp, '﻿' + reviewBrief(briefOf(t)), 'utf8'); renameSync(tmp, file)
     return file
   }
-  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck, ...(t.skill ? { skill: t.skill } : {}) })
+  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck, ...(t.skill ? { skill: t.skill } : {}), ...(t.snapshot?.reviewLabel ? { reviewLabel: t.snapshot.reviewLabel } : {}), ...(t.basis ? { basis: t.basis } : {}) })
 
   async function launching(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
@@ -761,9 +802,17 @@ export function createTaskEngine(deps: TaskDeps) {
   }
 
   // ---- Public interface --------------------------------------------------------------------------------------
-  /** Persists a new task (state 'queued', nothing sent yet) and starts it. */
-  async function enqueue(task: CliTask) {
-    const { saved: t } = await put({ ...task, seq: 0 })
+  /**
+   * Persists a new task (state 'queued', nothing sent yet) and starts it. v0.8.0: refused (nothing written) while a task
+   * of the same PR may still run — any Bot; checked and written under the task lock, so two sends never both pass.
+   */
+  async function enqueue(task: CliTask, o: { allowConfirmed?: boolean } = {}) {
+    const r = await lock(async () => {
+      const blocked = Object.values(await readAll()).find(x => x && x.requestId !== task.requestId && samePr(x, task) && blocks(x, task.botId, !!o.allowConfirmed))
+      return blocked ? { blocked } : putNow({ ...task, seq: 0 })
+    })
+    if ('blocked' in r) throw Object.assign(new CliError('這個 PR 已有可能仍在執行的審核任務（Bot「' + r.blocked.botName + '」，請求 ' + r.blocked.requestId + '），未建立新的審核。', 'pr_busy'), { task: clean(r.blocked) })
+    const t = r.saved
     try { await deps.mirror(t) } catch {}
     deps.history()?.ingest(historyInput(t), 'cli-v2')
     schedule(t.requestId, 0)
@@ -831,6 +880,8 @@ export function createTaskEngine(deps: TaskDeps) {
   }
   async function list() { return Object.values(await readAll()) }
   async function active() { return (await list()).filter(t => !TERMINAL.includes(t.task)) }
+  /** v0.8.0: unfinished tasks of one PR (any Bot), newest first. */
+  async function activeFor(pr: { prKey?: string; prUrl?: string }) { return (await active()).filter(t => samePr(t, pr)).sort((a, b) => Date.parse(b.at) - Date.parse(a.at)) }
   function stop() { stopped = true; for (const t of timers.values()) clearTimeout(t); timers.clear() }
   const diagnostics = async () => {
     const all = await list(), by: Record<string, number> = {}
@@ -840,7 +891,7 @@ export function createTaskEngine(deps: TaskDeps) {
       limits: { dispatchSlots: T.dispatchSlots, dispatchStates: DISPATCH_STATES, launchAttempts: T.launchAttempts, sendAttempts: T.sendAttempts, sendCheckAttempts: T.sendCheckAttempts, errorLimit: T.errorLimit, shaAttempts: T.shaAttempts, delegationGraceMs: T.delegationGraceMs, resultGraceMs: T.resultGraceMs, trackLimitMs: T.trackLimitMs },
       ...stats, cli: deps.cli.stats }
   }
-  return { enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, cleanup, stop, diagnostics, run, deliveryOf, historyInput }
+  return { enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, activeFor, cleanup, stop, diagnostics, run, deliveryOf, historyInput }
 }
 export type TaskEngine = ReturnType<typeof createTaskEngine>
 export const isTaskTerminal = (t: { task?: string }) => TERMINAL.includes(t.task as TaskState)

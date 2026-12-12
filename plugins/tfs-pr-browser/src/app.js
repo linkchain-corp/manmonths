@@ -1,4 +1,4 @@
-import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo} from './ui-helpers.js'
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo,REVIEW_TYPES,skillGuideOf,SKILL_PURPOSE} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
 // v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
 const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
@@ -311,8 +311,10 @@ function paintWizard(){
   let label=wzStep===3?'完成設定':'下一步'
   if(wzStep===2){const plan=wizardPlan();if(plan&&plan.kind==='apply')label=plan.label}
   $('wzNext').textContent=label
-  for(const id of ['wzNext','wzBack','wzLater','wzCheck','wzBrowse','introTest'])$(id).disabled=wzBusy
-  $('dismissIntro').disabled=wzBusy||!connectionConfigured
+  const skillRunning=wzStep===3&&guideBusy($('wzBot').value)
+  for(const id of ['wzNext','wzBack','wzLater','wzCheck','wzBrowse','introTest'])$(id).disabled=wzBusy||skillRunning
+  $('wzBot').disabled=!bots.some(b=>!b.paused)||skillRunning
+  $('dismissIntro').disabled=wzBusy||skillRunning||!connectionConfigured
 }
 $('wzBack').onclick=()=>{if(wzBusy||wzStep===1)return;showStep(wzStep-1);$('wzNext').focus()}
 $('wzNext').onclick=async()=>{
@@ -434,6 +436,8 @@ function fillWizardBots(){
   sel.disabled=!usable.length
   $('wzBotStatus').dataset.state=botReadFailed?'bad':usable.length?(sel.value?'ok':''):'warn'
   $('wzBotStatus').textContent=botReadFailed?'暫時無法讀取 Orca 的 Bot 清單；可按「重新讀取 Bot」，或先按「稍後設定」。':!introState.botsLoaded?'正在讀取 Orca 的 Bot…':!usable.length?'Orca 目前沒有可用的 Bot。可以先完成設定，之後再到「設定 → 審核 Bot」選擇。':sel.value?'完成後，送 Bot 審核會交給「'+(bots.find(b=>b.id===sel.value)?.name||'')+'」。':'共 '+usable.length+' 個可用的 Bot；選擇一個，或先不選。'
+  // v0.8.0: the chosen Bot's shared Skill, checked as soon as it is chosen (installing is optional; 稍後設定 skips the Bot).
+  if(sel.value)mountSkillGuide($('wzSkill'),sel.value,'wizard');else unmountSkillGuide($('wzSkill'))
 }
 $('wzBot').onchange=()=>fillWizardBots()
 $('wzReloadBots').onclick=async()=>{$('wzReloadBots').disabled=true;try{await loadBots()}finally{$('wzReloadBots').disabled=false}}
@@ -547,12 +551,28 @@ function badges(row,withState){
 // The card only reads what the list already holds: hovering, expanding or copying never calls TFS, Orca or a Bot.
 // "尚未送審" shows only once a Bot is chosen.
 const reviewTips=new Map()
+const MARK_TONES=['blue','violet','teal','amber','green']
+/** v0.8.0: a Bot's round mark: the first character of its review type (? for a Bot that is not associated). */
+function botMark(id,p){
+  const text=p?(p.reviewType==='custom'?(p.customType||p.short||'自'):(p.short||p.label||'?')):'?'
+  let h=0;for(const c of String(id))h=(h*31+c.charCodeAt(0))>>>0
+  const m=node('span',Array.from(text)[0]||'?','botmark');m.dataset.tone=p?MARK_TONES[h%MARK_TONES.length]:'slate';m.setAttribute('aria-hidden','true')
+  return m
+}
 function reviewBadge(row){
-  const entry=dispatchInfo.get(row.key),digest=reviewInfo.get(row.key)
+  const entry=shownEntry(row),digest=shownDigest(row)
   if(!entry&&!botId&&!digest){reviewTips.delete(row.key);return null}
-  const sum=reviewSummary(entry,row,digest);reviewTips.set(row.key,sum)
-  const chat=chatName(entry),b=withIcon(node(chat?'button':'span',sum.label,'badge review rv-'+sum.key+(chat?' chatlink':'')),sum.icon)
-  b.dataset.review=row.key;b.setAttribute('aria-label','AI 審核：'+sum.label+(chat?'，點擊'+chat:''))
+  const sum0=reviewSummary(entry,row,digest)
+  // v0.8.0: a result of another Bot than the one this PR goes to is marked with that Bot's type (never shown as the
+  // default Bot's result); the card lists every other Bot's result apart.
+  const shownBot=String(digest?.botId||entry?.botId||'').toLowerCase(),expected=routeOfRow(row).botId,foreign=!!shownBot&&!!expected&&shownBot!==expected&&sum0.key!=='none'
+  const prof=foreign?profileOf(shownBot):null,tag=foreign?(prof?prof.label:'未關聯的 Bot'):''
+  const sum={...sum0,others:digest?.others||[],foreign,tag,expectedName:foreign?routeOfRow(row).name:''};reviewTips.set(row.key,sum)
+  const chat=chatName(entry),b=withIcon(node(chat?'button':'span',sum.label,'badge review rv-'+sum.key+(chat?' chatlink':'')+(foreign?' foreign':'')),sum.icon)
+  // A result of another Bot: one round mark (first character of its review type, a fixed colour per Bot); the card
+  // that opens on hover / focus names the Bot and its type.
+  if(foreign)b.prepend(botMark(shownBot,prof))
+  b.dataset.review=row.key;b.setAttribute('aria-label','AI 審核：'+(foreign?'Bot「'+sum.botName+'」（'+tag+'）的結果，':'')+sum.label+(chat?'，點擊'+chat:''))
   if(chat){b.type='button';b.onclick=e=>{e.stopPropagation();hideReviewTip(true);openChat(row,b)};b.onkeydown=e=>{e.stopPropagation();reviewBadgeKey(e,b)}}
   else{b.tabIndex=0;b.onkeydown=e=>{if(e.key==='Tab'||e.key==='Escape'||e.key==='ArrowDown')reviewBadgeKey(e,b)}}
   return b
@@ -645,6 +665,14 @@ function reviewResultView(sum,ui){
   list('未驗證事項及審核限制',sum.limitations);list('未驗證事項',sum.unverified)
   if(sum.note&&!outdated)out.push(node('p',sum.note,'rt-note'))
   if(sum.reason)out.push(node('p','原因：'+sum.reason,'rt-note'))
+  if(sum.foreign)out.push(node('p','這是 Bot「'+sum.botName+'」'+(sum.tag?'（'+sum.tag+'）':'')+'的結果，不是此 PR 預設 Bot「'+sum.expectedName+'」的結果。','rt-warn'))
+  // v0.8.0 other Bots' results of the same PR, each its own (never merged, never counted for another Bot).
+  const others=sum.others||[]
+  if(others.length&&!ui.noOthers){
+    out.push(node('p','其他 Bot 的結果（各自獨立）','rt-section'));const ul=node('ul',undefined,'rt-notes rt-others')
+    for(const o of others.slice(0,5))ul.append(node('li',(o.botName||'未知 Bot')+(o.scopeLabel?' · '+o.scopeLabel:'')+'：'+(o.conclusion==='passed'?'審核通過':o.conclusion==='changes'?'需要修正'+(Number.isInteger(o.total)?' '+o.total+' 項':''):'結論未取得')+' · '+(o.versionState==='current'?'最新版本':o.versionState==='outdated'?'版本已更新':'版本無法確認')))
+    out.push(ul)
+  }
   // An earlier request's valid result, kept apart: it is not this task's result.
   const p=sum.previous
   if(p){
@@ -751,36 +779,56 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!reviewTip.hidden){
 function chatLabel(entry){return isCliTask(entry)?'開啟審核 chat':entry.chatMode==='home'?'開啟 Bot Home Chat':entry.chatMode==='review'?'開啟審核 chat':'開啟 Bot chat'}
 /** Only records that already point at a chat link from the list badge; others keep the detail button. */
 function chatName(entry){return entry&&(entry.chatId||entry.chatMode==='home')?chatLabel(entry):''}
-async function openChat(row,el){el.disabled=true;try{const r=await bridge.request('dispatch.openChat',{key:row.key});if(!r.opened)toast(r.message||'未開啟 Bot chat')}catch(e){toast(e.message)}el.disabled=false}
+async function openChat(row,el,entry=shownEntry(row)){el.disabled=true;try{const r=await bridge.request('dispatch.openChat',{key:row.key,...(entry?.botId?{botId:entry.botId}:{})});if(!r.opened)toast(r.message||'未開啟 Bot chat')}catch(e){toast(e.message)}el.disabled=false}
 async function openWeb(row){try{const r=await orca.shell.openExternal(row.web);if(!r.opened)toast('未開啟 TFS 網頁；可用「複製」取得網址。')}catch{toast('未開啟 TFS 網頁；可用「複製」取得網址。')}}
+/**
+ * v0.8.0 the Bot a send goes to: a one-off choice for this PR (never saved, never another PR's) or the PR's default
+ * (repository > project > global). `ok` false with the reason when that Bot cannot be used; never another Bot instead.
+ */
+function sendTarget(row){
+  const pick=sendPicks.get(row.key),route=routeOfRow(row)
+  if(pick){
+    const p=profileOf(pick),b=bots.find(x=>x.id.toLowerCase()===pick),name=p?.currentName||b?.name||p?.name||botName(pick)
+    const problem=!p?'沒有關聯到外掛':!b?'不存在（可能已刪除）':b.paused?'已暫停':''
+    return {botId:pick,manual:true,name,profile:p,ok:!problem,problem:problem?'本次指定的 Bot「'+name+'」'+problem+'；請改選其他 Bot。':'',route}
+  }
+  return {botId:route.botId,manual:false,name:route.name,profile:route.profile,ok:route.sendable,problem:route.reason,route}
+}
+/** A task that may still run (the worker refuses another review of the same PR while it does). */
+const taskRunning=e=>!!e&&(isCliTask(e)?!['completed','failed','cancelled','needs_attention'].includes(e.task):e.state==='queued'||e.state==='sending')
+/** Whether this PR's send button gets the Bot menu: several associated Bots, no default, or a choice already made. */
+const sendMenuWanted=row=>profiles.length>1||profiles.length>0&&!routeOfRow(row).botId||sendPicks.has(row.key)
 /**
  * What the send button says, from real results only: the request in flight, a pending confirmation, the last
  * failure, or the delivery record. "已送達" means Orca accepted the message for the Bot, never that it reviewed.
  */
 function sendLook(row,full){
-  // v0.7.1: a PR meant for another Bot (project / repository default) is never sent to the global one.
-  const route=routeOfRow(row)
-  if(route.other)return {label:full?'尚未支援派送':'送審',state:'blocked',icon:'send',disabled:true,title:route.reason}
-  const record=dispatchInfo.get(row.key),entry=record&&(!record.botId||record.botId===botId)?record:null,note=dispatchNotes.get(row.key),bot=bots.find(b=>b.id===botId)
-  const to=bot?'「'+bot.name+'」':'Bot'
-  if(!botId)return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:true,title:'請至設定 → 審核 Bot 選擇 Bot'}
+  const t=sendTarget(row),record=dispatchInfo.get(row.key),note=dispatchNotes.get(row.key)
+  // The target Bot's own last request of this PR (a chosen Bot's from its own record); another Bot's task that may still
+  // run is checked apart.
+  const entry=t.manual?shownEntry(row):record&&(!record.botId||lowId(record.botId)===t.botId)?record:null
+  const to=t.botId?'「'+t.name+'」':'Bot',pickNote=t.manual?'\n本次指定（只用於這一次，不改變預設 Bot）':''
   if(sending.has(row.key)||note&&note.kind==='busy'||entry&&(entry.state==='queued'||entry.state==='sending'))return {label:entry&&isCliTask(entry)&&!sending.has(row.key)?taskLabel(entry).label+'…':'送出中…',state:'busy',icon:'',disabled:true,title:'正在重新確認 PR 狀態並送給'+to+'，請稍候，不需要再按'}
   if(note&&note.kind==='confirm')return {label:'待確認',state:'ask',icon:'send',disabled:true,title:'請在下方確認是否仍要送出'}
-  if(note&&note.kind==='error')return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'未送出：'+note.message}
+  // Another Bot's task of this PR may still run: one PR has one review in progress at a time.
+  if(record&&lowId(record.botId)!==t.botId&&taskRunning(record))return {label:full?'「'+record.botName+'」審核中':'審核中',state:'warn',icon:'clock',disabled:true,title:'這個 PR 正由 Bot「'+record.botName+'」審核（同一個 PR 一次只會有一個進行中的審核）；結束後才能再送給其他 Bot。'}
+  if(!t.botId)return {label:full?'選擇 Bot 審核':'送審',state:'idle',icon:'send',disabled:true,title:profiles.length?'沒有預設審核 Bot；請從右側選單選擇本次要送的 Bot，或到設定 → 審核 Bot 設定全域預設':'請至設定 → 審核 Bot 關聯並選擇 Bot'}
+  if(!t.ok)return {label:full?'無法派送':'送審',state:'blocked',icon:'send',disabled:true,title:t.problem+(sendMenuWanted(row)?'\n可從右側選單改選本次要送的 Bot。':'')}
+  if(note&&note.kind==='error')return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'未送出：'+note.message+pickNote}
   if(entry){
     const b=botState(entry,row)
     // v0.7.2 CLI task: the button names the task state; a new press asks first (or sends a re-review for a new commit).
     if(b&&b.task&&entry.state!=='failed'){
-      if(b.newCommit)return {label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'}
+      if(b.newCommit)return {label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送'+to+'複審'+pickNote}
       const look={ok:'ok',warn:'warn',bad:'bad',sending:'ok'}[b.task.tone]||'warn'
-      return {label:full?b.task.label+' · 再送一次':b.task.label,state:look,icon:b.task.key==='completed'?'check':'send',disabled:false,title:'目前任務：'+b.task.label+'（'+entry.botName+'）'+(entry.taskNote?'\n'+entry.taskNote:'')+'\n再按會先確認是否建立新的審核請求'}
+      return {label:full?b.task.label+' · 再送一次':b.task.label,state:look,icon:b.task.key==='completed'?'check':'send',disabled:false,title:'目前任務：'+b.task.label+'（'+entry.botName+'）'+(entry.taskNote?'\n'+entry.taskNote:'')+'\n再按會先確認是否建立新的審核請求'+pickNote}
     }
-    if(entry.state==='accepted')return b&&b.newCommit?{label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'}
-      :{label:full?'已送達 · 再送一次':'已送達',state:'ok',icon:'check',disabled:false,title:'已送達'+to+'（Orca 已接受）。只代表 Bot 已收到，不代表審核完成；再按會先確認是否重送'}
+    if(entry.state==='accepted')return b&&b.newCommit?{label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'+pickNote}
+      :{label:full?'已送達 · 再送一次':'已送達',state:'ok',icon:'check',disabled:false,title:'已送達'+to+'（Orca 已接受）。只代表 Bot 已收到，不代表審核完成；再按會先確認是否重送'+pickNote}
     if(entry.state==='unknown')return {label:'結果不明',state:'warn',icon:'send',disabled:false,title:'無法確認 Bot 是否收到；請先到 Bot chat 確認，再決定是否重送'}
-    return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'上次未送出：'+(entry.reason||entry.code||entry.state)}
+    return {label:full?'重新送審':'重送',state:'bad',icon:'send',disabled:false,title:'上次未送出：'+(entry.reason||entry.code||entry.state)+pickNote}
   }
-  return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:false,title:'送給'+to+'審核'}
+  return {label:full?(t.manual?'送「'+t.name+'」審核':'送 Bot 審核'):'送審',state:'idle',icon:'send',disabled:false,title:'送給'+to+'審核'+(t.profile?.label?'（'+t.profile.label+'）':'')+pickNote}
 }
 function paintSend(el,row,full){
   const look=sendLook(row,full)
@@ -788,11 +836,71 @@ function paintSend(el,row,full){
   if(look.icon)withIcon(el,look.icon);else{el.classList.add('ix','spin')}
   el.textContent=look.label;el.title=look.title;el.disabled=look.disabled;el.dataset.send=row.key
   el.setAttribute('aria-busy',String(look.state==='busy'));el.hidden=row.status!=='active'
+  // v0.8.0: a Bot chosen for this request shows on the button itself (its round mark in place of the send icon).
+  const t=sendTarget(row)
+  if(t.manual&&look.state!=='busy'){
+    el.classList.remove('ix');for(const c of [...el.classList])if(c.startsWith('i-'))el.classList.remove(c)
+    // In the list the name fits only a wider panel; a narrow one keeps 「送審」 beside the mark (the name is in the title).
+    if(!full&&look.state==='idle'){const n=node('span','送「'+t.name+'」','slong');n.title=t.name;el.replaceChildren(n,node('span',look.label,'sshort'))}
+    el.prepend(botMark(t.botId,t.profile));el.classList.add('picked')
+  }
   return el
 }
+/** v0.8.0 split button: the send button, and (several Bots) a menu to choose the Bot for this one request. */
+function sendGroup(row,full){
+  const box=node('span',undefined,'sendgroup'+(full?' full':'')+(sendPicks.has(row.key)?' picked':'')),main=paintSend(btn(full?'送 Bot 審核':'','small'),row,full)
+  main.onclick=e=>{e.stopPropagation();sendToBot(row)};box.append(main)
+  if(sendMenuWanted(row)&&row.status==='active'){
+    const t=sendTarget(row),caret=btn('',(full?'':'small ')+'sendcaret'+(t.manual?' picked':''))
+    caret.append(chevron());caret.setAttribute('aria-haspopup','menu');caret.setAttribute('aria-expanded','false')
+    caret.title='選擇本次要送的 Bot（目前：'+(t.botId?t.name+(t.manual?'，本次指定':'，預設'):'未選擇')+'）';caret.setAttribute('aria-label',caret.title)
+    caret.disabled=sending.has(row.key);caret.onclick=e=>{e.stopPropagation();openSendMenu(row,caret)}
+    box.append(caret)
+    if(t.manual&&full)box.append(node('span','本次：'+t.name,'sendpick'))
+  }
+  return box
+}
+const sendMenu=node('div',undefined,'sendmenu');sendMenu.setAttribute('role','menu');sendMenu.setAttribute('aria-label','選擇本次要送的 Bot');sendMenu.hidden=true;document.body.append(sendMenu)
+let sendMenuFor=null
+function closeSendMenu(focus){if(sendMenu.hidden)return;sendMenu.hidden=true;const c=sendMenuFor;sendMenuFor=null;if(c){c.setAttribute('aria-expanded','false');if(focus&&c.isConnected)c.focus()}}
+/** Lists the associated Bots; choosing one only changes this PR's next request (nothing is sent until confirmed). */
+function openSendMenu(row,caret){
+  if(sendMenuFor===caret){closeSendMenu(true);return}
+  closeSendMenu(false);sendMenuFor=caret;caret.setAttribute('aria-expanded','true')
+  const t=sendTarget(row),route=routeOfRow(row),items=[]
+  sendMenu.replaceChildren(node('p','本次送給哪個 Bot？（不改變預設）','smhead'))
+  for(const p of profiles){
+    const b=bots.find(x=>x.id.toLowerCase()===p.botId),bad=!b?'不存在':b.paused?'已暫停':''
+    const it=node('button',undefined,'smitem'+(t.botId===p.botId?' on':''));it.type='button';it.setAttribute('role','menuitemradio');it.setAttribute('aria-checked',String(t.botId===p.botId))
+    it.append(node('span',t.botId===p.botId?'●':'','smmark'),botMark(p.botId,p),node('span',p.currentName||p.name||p.botId.slice(0,8),'smname'),node('span',p.short||'','smtype'))
+    if(p.botId===route.botId)it.append(node('span',route.source==='global'?'全域預設':route.source==='repo'?'存放庫預設':'專案預設','smtag'))
+    if(bad)it.append(node('span',bad,'smtag bad'))
+    it.title=(p.currentName||p.name)+' · '+(p.label||'')+' · '+modeText(p.mode)+(bad?'（'+bad+'）':'')
+    it.disabled=!!bad
+    it.onclick=e=>{e.stopPropagation();closeSendMenu(false);setPick(row,p.botId===route.botId?'':p.botId);focusSend(row.key)}
+    items.push(it)
+  }
+  if(sendPicks.has(row.key)){const it=node('button',route.botId?'恢復預設（'+route.name+'）':'取消本次選擇','smitem reset');it.type='button';it.setAttribute('role','menuitem');it.onclick=e=>{e.stopPropagation();closeSendMenu(false);setPick(row,'');focusSend(row.key)};items.push(it)}
+  sendMenu.append(...items,node('p','選擇後仍需按送審按鈕；只影響這一次，送出成功後恢復預設。','smfoot'))
+  sendMenu.hidden=false
+  const r=caret.getBoundingClientRect(),w=Math.min(320,window.innerWidth-16)
+  sendMenu.style.width=w+'px';sendMenu.style.left=Math.max(8,Math.min(r.right-w,window.innerWidth-w-8))+'px'
+  const h=sendMenu.offsetHeight,below=r.bottom+4+h<=window.innerHeight
+  sendMenu.style.top=(below?r.bottom+4:Math.max(8,r.top-4-h))+'px'
+  ;(sendMenu.querySelector('.smitem.on:not(:disabled)')||sendMenu.querySelector('.smitem:not(:disabled)'))?.focus()
+}
+function focusSend(key){(window.requestAnimationFrame||(f=>setTimeout(f,0)))(()=>document.querySelector('[data-send="'+CSS.escape(key)+'"]')?.focus())}
+sendMenu.addEventListener('keydown',e=>{
+  const list=[...sendMenu.querySelectorAll('.smitem:not(:disabled)')],i=list.indexOf(document.activeElement)
+  if(e.key==='Escape'){e.preventDefault();closeSendMenu(true)}
+  else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();list[(i+(e.key==='ArrowDown'?1:-1)+list.length)%list.length]?.focus()}
+  else if(e.key==='Tab')closeSendMenu(false)
+})
+document.addEventListener('pointerdown',e=>{if(!sendMenu.hidden&&!sendMenu.contains(e.target)&&!sendMenuFor?.contains(e.target))closeSendMenu(false)},true)
+window.addEventListener('resize',()=>closeSendMenu(false))
 function rowActions(row,withDetail){
   const bar=node('div',undefined,'rowactions')
-  const send=paintSend(btn('','small'),row,false);send.onclick=e=>{e.stopPropagation();sendToBot(row)}
+  const send=sendGroup(row,false)
   const copy=iconBtn('copy','複製審核訊息（PR 網址 請審核）','copybtn');copy.onclick=e=>{e.stopPropagation();copyReview(row,copy)}
   const web=iconBtn('open','在 TFS 開啟');web.onclick=e=>{e.stopPropagation();openWeb(row)}
   bar.append(send,copy,web)
@@ -802,7 +910,7 @@ function rowActions(row,withDetail){
 /** Where a row lives, when no group header says it (project mode shows the repository, mixed list both). */
 const locationOf=row=>prefs.groupMode==='tree'?'':prefs.groupMode==='project'?row.repo:pname(row.projectId,row.project)+' / '+row.repo
 const locationTitle=row=>ptitle(row.projectId,row.project)+' / '+row.repo
-function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision])}
+function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,pickInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision,sendPicks.get(row.key)||'',profiles.length])}
 function drawCard(el,row,depth){
   const detailMode=prefs.viewMode==='detail'
   el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')
@@ -1050,10 +1158,12 @@ async function loadActivity(rows){
    view or the scroll position. Every request carries the detail's sequence: an answer for an earlier PR, an earlier
    opening or another query range is dropped. Extra TFS parts load after the basic data, each on its own. */
 const EXTRA_PARTS=['changes','commits','policies','workItems','threads']
-const detailUi=()=>({history:false,entries:new Set(),issues:new Set(),prev:false,desc:false,msg:false,replies:false,replyH:new Map()})
+const detailUi=()=>({hfilter:{},history:false,entries:new Set(),issues:new Set(),prev:false,desc:false,msg:false,replies:false,replyH:new Map()})
 function closeDetail(){$('detail').hidden=true;$('layout').classList.remove('hasDetail');const k=selectedKey;selectedKey='';selectedRow=null;det=null;detailSeq++;bridge.request('pr.unpin').catch(()=>{});if(lastPage)renderPage(lastPage);if(k)[...document.querySelectorAll('[data-key]')].find(el=>el.dataset.key==='r:'+k)?.querySelector('.title')?.focus()}
 async function openDetail(row,focus=true){
   const same=det&&det.key===row.key
+  // v0.8.0: a one-off Bot choice belongs to its own PR only; opening another PR drops the others.
+  for(const k of [...sendPicks.keys()])if(k!==row.key)sendPicks.delete(k)
   selectedKey=row.key;selectedRow=row
   det=same?{...det,row,seq:++detailSeq}:{key:row.key,seq:++detailSeq,row,data:null,error:'',loading:true,extra:{},history:null,historyError:'',historyLoading:false,ui:detailUi()}
   $('detail').hidden=false;$('layout').classList.add('hasDetail')
@@ -1088,7 +1198,7 @@ async function loadDetailHistory(more=false){
   const seq=d0.seq,have=d0.history?.items||[],offset=more?have.length:0,limit=more?10:Math.min(50,Math.max(10,have.length))
   d0.historyLoading=true;renderDetail()
   try{
-    const r=await bridge.request('reviewHistory.detail',{key:d0.key,botId,offset,limit},{timeoutMs:30000})
+    const r=await bridge.request('reviewHistory.detail',{key:d0.key,botId,offset,limit,filter:d0.ui.hfilter||{}},{timeoutMs:30000})
     if(!detailLive(d0,seq))return
     if(more){const seen=new Set(have.map(x=>x.requestId));d0.history={...r,items:[...have,...(r.items||[]).filter(x=>!seen.has(x.requestId))]}}else d0.history=r
     d0.historyError=''
@@ -1321,12 +1431,13 @@ function detailSections(){
   })
   // 4. AI review: the same summary the list badge and its hover card use, shown in full; the current task's delivery;
   //    then all actions in one row. One neutral surface (never the repository colour); the state colours are the shared ones.
-  const entry=dispatchInfo.get(row.key),digest=reviewInfo.get(row.key),sum=reviewSummary(entry,row,digest),note=dispatchNotes.get(row.key)
+  const entry=shownEntry(row),digest=shownDigest(row),sum=reviewSummary(entry,row,digest),note=dispatchNotes.get(row.key)
   const hist=det.history?.items||[],own=hist.find(h=>h.requestId===sum.requestId),chat=chatName(entry)
   const prevSum=sum.previous?reviewSummary(null,row,{botId:sum.previous.botId,prUrl:row.web,current:sum.previous,lastValid:null,reviewCount:null}):null
   const {replies:_r,...entrySig}=entry||{}
   const route=routeOfRow(row)
-  add('ai',[route,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
+  const target=sendTarget(row)
+  add('ai',[route,target.botId,target.manual,profiles.length,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
     const card=node('div',undefined,'aicard rv-result ai-'+sum.key)
     card.append(...reviewResultView(sum,{expanded:ui.issues.has('current'),limit:10,focusKey:'issues-current',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'current','issues-current')}))
     if(prevSum){
@@ -1336,14 +1447,26 @@ function detailSections(){
       card.append(box)
     }
     const task=taskLine(row,entry);if(task)card.append(task)
-    // The Bot this PR is meant for now (setting), apart from the Bot that actually reviewed it before (history above).
-    const rl=node('p',undefined,'droute'+(route.state==='ok'||route.state==='unread'?'':' bad')+(route.other?' other':''));rl.append(icon('bot'),node('span','預計審核 Bot：','droutek'),node('strong',route.name,'droutename'),node('span','（'+route.sourceText+'）','droutesrc'))
-    if(route.problem&&route.state!=='none')rl.append(node('span','⚠ '+route.problem,'rtwarn'))
-    if(route.other)rl.append(node('span','尚未支援派送','rtother'))
-    rl.title=route.title+'\n「預計審核 Bot」來自目前設定；上方的審核結果與歷程顯示實際審核的 Bot。';card.append(rl)
+    // The Bot this PR is meant for now (setting), apart from the Bot that actually reviewed it before (history above)
+    // and the Bot of a task still running. v0.8.0: its source, type and dispatch mode; a one-off choice is shown apart.
+    const rl=node('div',undefined,'droute'+(route.state==='ok'||route.state==='unread'||route.state==='none'&&target.manual?'':' bad'))
+    const l1=node('p',undefined,'drline');l1.append(icon('bot'),node('span','預設審核 Bot：','droutek'),node('strong',route.botId?route.name:'未設定','droutename'),node('span','（'+route.sourceText+'）','droutesrc'))
+    if(route.type)l1.append(node('span',route.type,'bptag t'))
+    if(route.profile)l1.append(node('span',modeText(route.profile.mode),'droutesrc'))
+    if(route.problem)l1.append(node('span','⚠ '+route.problem,'rtwarn'))
+    rl.append(l1)
+    if(target.manual){
+      const l2=node('p',undefined,'drline pick');l2.append(icon('send'),node('span','本次指定：','droutek'),node('strong',target.name,'droutename'))
+      if(target.profile)l2.append(node('span',target.profile.label,'bptag t'),node('span',modeText(target.profile.mode),'droutesrc'))
+      if(target.problem)l2.append(node('span','⚠ '+target.problem,'rtwarn'))
+      const back=btn('恢復預設','small link');back.onclick=()=>setPick(row,'');l2.append(back)
+      rl.append(l2)
+    }
+    if(entry&&taskRunning(entry)){const l3=node('p',undefined,'drline');l3.append(icon('clock'),node('span','執行中：','droutek'),node('strong',entry.botName||'Bot','droutename'));const sp=entry.snapshot;if(sp?.reviewLabel)l3.append(node('span',sp.reviewLabel,'bptag t'));if(entry.mode)l3.append(node('span',modeText(entry.mode)+(sp?.routeSource==='manual'?' · 本次指定':''),'droutesrc'));rl.append(l3)}
+    rl.title=route.title+'\n「預設審核 Bot」來自目前設定；上方的審核結果與歷程顯示實際審核的 Bot。';card.append(rl)
     const box=dispatchBox(row,false,true,true);if(box)card.append(box)
-    const bar=node('div',undefined,'detailactions'),send=paintSend(btn('送 Bot 審核'),row,true)
-    send.onclick=()=>sendToBot(row);bar.append(send)
+    const bar=node('div',undefined,'detailactions')
+    bar.append(sendGroup(row,true))
     if(chat){const b=withIcon(btn(chatLabel(entry)),'message');b.onclick=()=>openChat(row,b);bar.append(b)}
     else if(own?.hasChat){const b=withIcon(btn('開啟審核 chat'),'message');b.onclick=()=>openHistoryChat(own.requestId,b);bar.append(b)}
     const copy=withIcon(btn('複製審核訊息'),'copy'),web=withIcon(btn('在 TFS 開啟'),'open');copy.onclick=()=>copyReview(row,copy);web.onclick=()=>openWeb(row);bar.append(copy,web)
@@ -1453,6 +1576,19 @@ function drawHistory(el,row){
     if(h.total){meta.append(node('span','完成 '+h.completed,'hpill rvt-passed'));if(h.running)meta.append(node('span','進行中 '+h.running,'hpill rvt-reviewing'));meta.append(node('span','未完成 '+h.incomplete,'hpill '+(h.incomplete?'rvt-incomplete':'rvt-none')))}
   }else meta.append(node('span',det.historyError?'讀取失敗':'讀取中…','hcount'))
   const body=node('div',undefined,'dfold-body')
+  if(h&&h.facets&&(h.all||h.total)){
+    // v0.8.0 filters: all Bots by default; a Bot, a review type, review / re-review, the outcome, the version.
+    const f=ui.hfilter,bar=node('div',undefined,'hfilters')
+    const sel=(key,label,opts)=>{const s=document.createElement('select');s.className='hfsel'+(f[key]?' set':'');s.setAttribute('aria-label',label);s.append(new Option(label+'：全部',''));for(const [v,t] of opts)s.append(new Option(t,v));if(f[key]&&!opts.some(o=>o[0]===f[key]))s.append(new Option(f[key],f[key]));s.value=f[key]||'';s.onchange=()=>{if(s.value)f[key]=s.value;else delete f[key];loadDetailHistory()};bar.append(s)}
+    sel('bot','Bot',h.facets.bots.map(b=>[b.key,b.label+'（'+b.count+'）']))
+    sel('type','類型',h.facets.types.map(b=>[b.key,b.label+'（'+b.count+'）']))
+    sel('round','審核／複審',h.facets.rounds.map(b=>[b.key,b.label+'（'+b.count+'）']))
+    sel('outcome','結果',[['completed','完成'],['running','進行中'],['incomplete','未完成']])
+    sel('version','版本',[['current','最新版本'],['outdated','版本已更新'],['unknown','無法確認']])
+    if(Object.keys(f).length){const clr=btn('清除篩選','small link');clr.onclick=()=>{ui.hfilter={};loadDetailHistory()};bar.append(clr)}
+    body.append(bar)
+    if(Object.keys(f).length)body.append(node('p','符合篩選 '+h.total+' 筆，共 '+(h.all??h.total)+' 筆。','dnote'))
+  }
   if(det.historyError){const p=node('p','審核歷程讀取失敗：'+det.historyError,'dnote warn'),b=btn('重試','small link');b.onclick=()=>loadDetailHistory();p.append(' ',b);body.append(p)}
   if(h){
     // Trends: completed tasks with a reliable issue total only, per Bot (Bots apply different review standards).
@@ -1463,7 +1599,7 @@ function drawHistory(el,row){
       line.append(label,pts);body.append(line)
     }
     if(h.trends?.length)body.append(node('p','趨勢只含完成且有可靠問題總數的審核，依 Bot 分開；數量下降只代表審核發現的問題變少，不保證特定問題已修正。','dnote'))
-    if(!h.total)body.append(node('p','這台電腦沒有此 PR 的 AI 審核紀錄。','dnote'))
+    if(!h.total)body.append(node('p',Object.keys(ui.hfilter||{}).length&&h.all?'沒有符合篩選的審核紀錄。':'這台電腦沒有此 PR 的 AI 審核紀錄。','dnote'))
     const ol=node('ol',undefined,'htimeline')
     for(const v of h.items||[])ol.append(historyEntry(v,row))
     if(ol.children.length)body.append(ol)
@@ -1479,8 +1615,15 @@ function historyEntry(v,row){
   const box=node('details');box.open=ui.entries.has(id)
   box.ontoggle=()=>{const was=ui.entries.has(id);if(box.open)ui.entries.add(id);else ui.entries.delete(id);if(was!==box.open){const f=document.activeElement===s;renderDetail();if(f)$('detailContent').querySelector('[data-focus="h-'+id+'"]')?.focus()}}
   const s=node('summary'),title=node('span',undefined,'hhead');s.dataset.focus='h-'+id
-  title.append(node('span',v.ordinal?'第 '+v.ordinal+' 次':'次序未知','hord'),withIcon(node('span',sum.label,'badge review rv-'+sum.key),sum.icon),node('span',(v.botName||'Bot')+' · '+(v.sentAt?fullTime(v.sentAt):'送審時間未知'),'hmeta'))
-  if(Number.isInteger(v.total))title.append(node('span','問題 '+v.total+' 項','hmeta'))
+  title.append(node('span',v.ordinal?'第 '+v.ordinal+' 次':'次序未知','hord'),withIcon(node('span',sum.label,'badge review rv-'+sum.key),sum.icon))
+  // v0.8.0: the Bot (name at the time), its review type and review / re-review; records of older versions say so.
+  const who=node('span',undefined,'hwho');who.append(node('span',v.botKnown?(v.botName||'（名稱未記錄）'):'未知 Bot','hbot'))
+  who.append(node('span',v.scopeLabel||(v.legacy?'舊版歷程':'未分類'),'bptag t'+(v.scopeLabel?'':' legacy')))
+  if(v.round)who.append(node('span',v.round==='rereview'?'複審':'審核','hround'))
+  title.append(who,node('span',v.sentAt?fullTime(v.sentAt):'送審時間未知','hmeta'))
+  if(v.reviewedSourceSha)title.append(node('code',String(v.reviewedSourceSha).slice(0,8),'hsha'))
+  if(v.counts&&Object.values(v.counts).some(n=>Number.isInteger(n))){const sv=node('span',undefined,'hsev');for(const [k,t] of [['critical','嚴重'],['high','高'],['medium','中'],['low','低']]){const n=v.counts[k];sv.append(node('span',t+' '+(Number.isInteger(n)?n:'?'),'sv-'+k+(n?'':' zero')))}title.append(sv)}
+  else if(Number.isInteger(v.total))title.append(node('span','問題 '+v.total+' 項','hmeta'))
   s.append(title);box.append(s)
   if(box.open){
     const body=node('div',undefined,'aicard rv-result')
@@ -1488,6 +1631,11 @@ function historyEntry(v,row){
     body.append(...reviewResultView(sum,{expanded:ui.issues.has('h:'+id),limit:10,focusKey:'issues-h-'+id,onSha:()=>{},toggle:()=>toggleSet(ui.issues,'h:'+id,'issues-h-'+id),chatFact:chat}).slice(1))
     const dl=node('dl',undefined,'rt-facts')
     fact(dl,'執行狀態',OUTCOME[v.outcome]);fact(dl,'送審時間',v.sentAt?fullTime(v.sentAt):'未知')
+    // v0.8.0: what the worker recorded for the task (configured values); older records show what is known only.
+    fact(dl,'審核 Bot',(v.botKnown?(v.botName||'（名稱未記錄）'):'未知 Bot')+(v.botId?'（'+String(v.botId).slice(0,8)+'…）':''))
+    fact(dl,'審核類型',v.scopeLabel||(v.legacy?'舊版歷程（未分類）':'未分類'));fact(dl,'審核／複審',v.reviewKind?({initial:'首次審核',rereview:'複審',repeat:'重新審核相同版本'}[v.reviewKind]||v.reviewKind):'未記錄')
+    if(v.comm===2){fact(dl,'派送方式',modeText(v.dispatchMode));fact(dl,'Agent',v.agent||'未記錄');fact(dl,'Model',v.dispatchMode==='home'?'由 Home Chat 決定':v.model||'Orca 預設');fact(dl,'Effort',v.dispatchMode==='home'?'由 Home Chat 決定':v.effort||'Orca 預設');fact(dl,'Bot 來源',{manual:'本次指定',repo:'存放庫預設',project:'專案預設',global:'全域預設'}[v.routeSource]||'未記錄')}
+    if(v.basisRequestId)fact(dl,'複審依據','請求 '+v.basisRequestId)
     fact(dl,'完成時間',v.completedAt?fullTime(v.completedAt):v.resultReceivedAt?fullTime(v.resultReceivedAt)+'（收到結果）':'—')
     body.append(dl)
     box.append(body)
@@ -1712,7 +1860,7 @@ document.addEventListener('keydown',e=>{
 // Management pages keep the PR DOM and query state mounted.
 const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn',soulPanel:'settingsBtn'}
 let managementPage='',returnFocus=null,returnScroll=0
-const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel'].includes(el.id))
+const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','skillAsk','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel'].includes(el.id))
 for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
 function showManagement(id){
   if(!connectionConfigured){openWizard(1);return}
@@ -1742,6 +1890,7 @@ for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showMa
 for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
 document.addEventListener('keydown',e=>{
+  if(!$('skillAsk').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!skillAsk?.busy)$('skillAskCancel').click()}else if(e.key==='Tab')trapFocus(e,$('skillAsk'));return}
   if(!$('onboarding').hidden){
     if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!$('wzBrowser').hidden){closeFolderBrowser('wz');$('wzBrowse').focus();return}$('dismissIntro').click();return}
     if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button,input,select')].filter(b=>!b.hidden&&!b.disabled&&!b.closest('[hidden]')&&!(b.type==='radio'&&!b.checked&&document.querySelector('input[name='+b.name+']:checked'))),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
@@ -2303,24 +2452,55 @@ function showRelay(r){
 }
 // ---- v0.7.2 dispatch settings and the Orca CLI channel --------------------------------------------------------------
 let dispatchCfg=null,commCaps=null,commLegacy=null,commTasksInfo=null,commModels=null,commError='',commBusy=false
+/** v0.8.0 the associated Bots (worker bot.list), the saved global choice, one-off Bot choices per PR, the Bot being edited. */
+let profiles=[],savedGlobal='',commBotId=''
+const sendPicks=new Map()
+/** v0.8.0 the chosen Bot's own last request of its PR (key -> entry), read with the list records; none when it has none. */
+const pickInfo=new Map()
+const lowId=v=>String(v||'').toLowerCase()
+/**
+ * The record the list shows for a PR: the chosen Bot's own last request while a Bot is chosen for it (never another
+ * Bot's), else the PR's last request. The badge, its card and the button all read this one record and its digest.
+ */
+function shownEntry(row){
+  const pick=sendPicks.get(row.key),e=pick?pickInfo.get(row.key):dispatchInfo.get(row.key)
+  return pick?(e&&lowId(e.botId)===pick?e:(lowId(dispatchInfo.get(row.key)?.botId)===pick?dispatchInfo.get(row.key):null)):e
+}
+/** The history digest of the Bot shown for the PR (a digest of another Bot, still on its way, is not used). */
+function shownDigest(row){
+  const d=reviewInfo.get(row.key),pick=sendPicks.get(row.key),e=shownEntry(row)
+  const bot=pick||lowId(e?.botId)
+  return d&&(!bot||lowId(d.botId)===bot)?d:null
+}
+/** A one-off choice changed: the PR's button and badge show that Bot's own record, read again now. */
+function setPick(row,id){
+  if(id)sendPicks.set(row.key,id);else sendPicks.delete(row.key)
+  dispatchNotes.delete(row.key);repaint(row.key)
+  const keys=lastPage?lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key):[row.key]
+  loadDispatch(keys.includes(row.key)?keys:[...keys,row.key],true)
+}
+const profileOf=id=>profiles.find(p=>p.botId===String(id||'').toLowerCase())||null
 const FEATURE_LABELS={launch:'建立 Chat（agent launch）',surfaceChat:'Chat 介面（--surface chat）',retryLaunch:'建立 Chat 防重（--retry-launch）',send:'送出訊息（agent send）',retryRequest:'送出防重（--retry-request）',wait:'等待回合（agent wait）',read:'讀取 Chat（agent read）',show:'Chat 狀態（agent show）',models:'Model 清單（agent models）',rename:'Chat 命名（chat rename）',botList:'Bot 清單（bot list）',botChats:'Bot Chat 清單（bot chats）',worktreePs:'工作區清單（worktree ps）'}
 async function loadComm(force=false){
   try{
-    const [s,c]=await Promise.all([bridge.request('bot.settings'),bridge.request('bot.cli',{force})])
+    if(!profileOf(commBotId))commBotId=profileOf(botId)?.botId||profiles[0]?.botId||''
+    const [s,c]=await Promise.all([commBotId?bridge.request('bot.settings',{botId:commBotId}):Promise.resolve(null),bridge.request('bot.cli',{force})])
     dispatchCfg=s&&s.ok?s:null;commError=s&&!s.ok?(s.error?.message||'無法讀取派送設定'):''
     commCaps=c?.caps||null;commLegacy=c?.legacy||null;commTasksInfo=c?.tasks||null
   }catch(e){commError='無法讀取派送設定或 Orca CLI 狀態：'+(e.message||'未知錯誤')}
   paintComm();loadModels();loadSkills()
 }
 async function loadModels(){
-  if(!botId){commModels=null;paintComm();return}
-  try{commModels=await bridge.request('bot.models')}catch(e){commModels={ok:false,models:[],error:{message:e.message}}}
+  if(!commBotId){commModels=null;paintComm();return}
+  const id=commBotId
+  try{commModels=await bridge.request('bot.models',{botId:id});if(id!==commBotId)return}catch(e){commModels={ok:false,models:[],error:{message:e.message}}}
   paintComm()
 }
 function commChoice(){
   const mode=document.querySelector('input[name=dispatchMode]:checked')?.value||dispatchCfg?.mode||'direct'
   const model=mode==='direct'?$('commModel').value:'',effort=model?$('commEffort').value:''
-  return {mode,model,effort}
+  const reviewType=$('commType').value||dispatchCfg?.reviewType||'comprehensive',customType=reviewType==='custom'?$('commCustom').value.trim():''
+  return {mode,model,effort,reviewType,customType}
 }
 function fillModelSelects(){
   const list=commModels?.ok?commModels.models:[],keepM=$('commModel').dataset.touched?$('commModel').value:dispatchCfg?.model||'',keepE=$('commEffort').dataset.touched?$('commEffort').value:dispatchCfg?.effort||''
@@ -2342,10 +2522,16 @@ function paintComm(){
   fillModelSelects()
   $('commModelRow').hidden=mode!=='direct';$('commModelHint').hidden=mode!=='direct'
   try{paintCommSkill()}catch{}  // the Skill part of the script may not be initialised yet on the first paint
-  const bot=bots.find(b=>b.id===botId)
-  $('commAgent').textContent=!botId?'尚未選擇全域預設 Bot':commModels?.ok?commModels.agent+'（Bot「'+(bot?.name||'')+'」）':commModels?.error?'無法讀取：'+commModels.error.message:'讀取中…'
-  $('commCurrent').textContent=cfg?modeText(cfg.mode)+(cfg.mode==='direct'?' · Model '+(cfg.model||'Orca 預設')+(cfg.effort?' · Effort '+cfg.effort:''):'')+' · 設定版本 '+cfg.rev+(cfg.origin==='upgrade'?'（升級自舊版，沿用 Home Chat 主控）':''):'—'
-  const changed=!!cfg&&JSON.stringify(commChoice())!==JSON.stringify({mode:cfg.mode,model:cfg.mode==='direct'?cfg.model:'',effort:cfg.mode==='direct'?cfg.effort:''})
+  const prof=profileOf(commBotId),bot=bots.find(b=>b.id.toLowerCase()===commBotId)
+  // v0.8.0: which associated Bot these settings belong to (each Bot has its own).
+  const cb=$('commBot'),opts=profiles.map(p=>new Option((p.currentName||p.name||p.botId.slice(0,8))+(p.global?'（全域預設）':'')+(p.label?' · '+p.label:''),p.botId))
+  if(!opts.length)opts.push(new Option('尚未關聯 Bot',''))
+  cb.replaceChildren(...opts);cb.value=commBotId;cb.disabled=!profiles.length||commBusy
+  if(!$('commType').dataset.touched&&cfg){$('commType').value=cfg.reviewType||'comprehensive';$('commCustom').value=cfg.customType||''}
+  $('commCustomRow').hidden=$('commType').value!=='custom';$('commType').disabled=!cfg||commBusy
+  $('commAgent').textContent=!commBotId?'尚未關聯 Bot':commModels?.ok?commModels.agent+'（Bot「'+(bot?.name||prof?.name||'')+'」）':commModels?.error?'無法讀取：'+commModels.error.message:'讀取中…'
+  $('commCurrent').textContent=cfg?modeText(cfg.mode)+(cfg.mode==='direct'?' · Model '+(cfg.model||'Orca 預設')+(cfg.effort?' · Effort '+cfg.effort:''):'')+(cfg.label?' · '+cfg.label:'')+' · 設定版本 '+cfg.rev+(cfg.origin==='migrated'?'（自舊版設定移轉）':cfg.origin==='import'?'（匯入）':''):'—'
+  const cur=commChoice(),changed=!!cfg&&JSON.stringify(cur)!==JSON.stringify({mode:cfg.mode,model:cfg.mode==='direct'?cfg.model:'',effort:cfg.mode==='direct'?cfg.effort:'',reviewType:cfg.reviewType||'comprehensive',customType:cfg.reviewType==='custom'?cfg.customType||'':''})
   $('commSave').disabled=commBusy||!cfg||!changed
   const issue=commError||(!caps?'':!caps.cli?caps.message:!ok?caps.message:caps.belowRecommended?caps.message:'')||(mode==='home'&&commModels?.ok&&commModels.homeChat===false?'找不到這個 Bot 的 Home Chat；Home Chat 主控模式需要 Bot 的 Home Chat 開啟中。':'')
   $('commIssue').hidden=!issue;$('commIssueText').textContent=issue
@@ -2362,25 +2548,29 @@ function paintComm(){
   if(legacy)$('legacyRelayText').textContent='還有 '+commLegacy.pending+' 筆舊版（中繼）送出的請求在等待結果；這些請求照舊由中繼接收與保存，不會轉換或重新派送。新的審核不使用中繼。'
   // The chip: global Bot · how it is sent.
   const abnormal=!!(relayInfo&&(relayInfo.pendingCreate||!relayInfo.running&&!relayInfo.idle&&relayInfo.terminal?.handle))
-  $('botRelaySummary').textContent=botReadFailed?'讀取異常':commError?'⚠ 設定異常':!caps?'派送檢查中':!ok?'⚠ 無法派送':modeText(cfg?.mode)+(legacy&&abnormal?' · ⚠ 舊中繼':'')
+  const gp=profileOf(botId)
+  $('botRelaySummary').textContent=botReadFailed?'讀取異常':commError?'⚠ 設定異常':!caps?'派送檢查中':!ok?'⚠ 無法派送':(gp?modeText(gp.mode):'未設定')+(profiles.length>1?' · '+profiles.length+' 個 Bot':'')+(legacy&&abnormal?' · ⚠ 舊中繼':'')
   $('relayDot').className='relaydot'+(ok&&!commError?' on':caps||commError?' warn':'')
-  $('botChip').title='全域預設審核 Bot：'+$('botSummary').textContent+'\n派送：'+(cfg?modeText(cfg.mode):'—')+(caps&&!ok?'（無法派送：'+caps.message+'）':'')+'\n按一下開啟 Bot 設定（含專案與存放庫的預設 Bot、派送方式）'
+  $('botChip').title='全域預設審核 Bot：'+$('botSummary').textContent+(gp?'（'+gp.label+' · '+modeText(gp.mode)+'）':'')+'\n已關聯 '+profiles.length+' 個 Bot；專案與存放庫可各自指定，送審時也可從選單改選本次的 Bot'+(caps&&!ok?'\n無法派送：'+caps.message:'')+'\n按一下開啟 Bot 設定'
   $('botChip').classList.toggle('attention',botReadFailed||!botId||orcaLow||!!commError||!!caps&&!ok||legacy&&abnormal)
 }
 for(const r of document.querySelectorAll('input[name=dispatchMode]'))r.onchange=()=>{document.querySelector('input[name=dispatchMode]').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
 $('commModel').onchange=()=>{$('commModel').dataset.touched='1';$('commEffort').dataset.touched='1';$('commEffort').value='';$('commSaveStatus').textContent='';paintComm()}
 $('commEffort').onchange=()=>{$('commEffort').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
+$('commType').onchange=()=>{$('commType').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
+$('commCustom').oninput=()=>{$('commType').dataset.touched='1';$('commSaveStatus').textContent='';paintComm()}
+$('commBot').onchange=()=>{commBotId=$('commBot').value;for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort'),$('commType')])delete el.dataset.touched;$('commSaveStatus').textContent='';dispatchCfg=null;commModels=null;paintComm();loadComm()}
 $('commRecheck').onclick=async()=>{$('commRecheck').disabled=true;try{await loadComm(true);checkOrca()}finally{$('commRecheck').disabled=false}}
 $('commSave').onclick=async()=>{
   if(!dispatchCfg)return
   commBusy=true;paintComm();$('commSaveStatus').textContent='儲存中…'
   const c=commChoice()
   try{
-    const r=await bridge.request('bot.settings.set',{rev:dispatchCfg.rev,...c})
-    if(r&&r.ok){dispatchCfg=r;$('commSaveStatus').textContent='已儲存。之後的送審使用新設定；已送出的審核不受影響。'}
-    else{$('commSaveStatus').textContent='未儲存：'+(r?.error?.message||'未知錯誤');if(r?.error?.code==='settings_stale'&&r.settings)dispatchCfg={...r.settings}}
+    const r=await bridge.request('bot.update',{botId:commBotId,rev:dispatchCfg.rev,...c})
+    if(r&&r.ok){$('commSaveStatus').textContent='已儲存。這個 Bot 之後的送審使用新設定；已送出的審核不受影響。';loadBots()}
+    else{$('commSaveStatus').textContent='未儲存：'+(r?.error?.message||'未知錯誤');if(r?.error?.code==='settings_stale')loadComm()}
   }catch(e){$('commSaveStatus').textContent='未儲存：'+(e.message||'未知錯誤')}
-  for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort')])delete el.dataset.touched
+  for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort'),$('commType')])delete el.dataset.touched
   commBusy=false;paintComm()
 }
 // ---- v0.7.3 共用審核 Skill: the official tfspr-review, its state in every Bot home, install / update / export -----------
@@ -2398,7 +2588,7 @@ function loadSkills(){
     try{skillData=await bridge.request('skills.list',{},{timeoutMs:120000})}catch(e){skillData={ok:false,bots:[],error:{message:e.message||'未知錯誤'}}}
     for(const id of [...skillSel]){const r=skillRows().find(b=>b.id===id);if(!r||!SKILL_NEED.includes(r.state))skillSel.delete(id)}
     skillDiffs.clear();$('skillStatus').textContent=skillData.ok?'':'無法讀取 Skill 狀態：'+(skillData.error?.message||'未知錯誤')
-    paintSkills()
+    paintSkills();renderProfiles()
   })().finally(()=>{skillLoading=null})
   return skillLoading
 }
@@ -2484,12 +2674,12 @@ function paintSkillBatch(){
 }
 /** The global Bot's Skill in the dispatch card: whether briefs rely on the Skill or carry the complete rules. */
 function paintCommSkill(){
-  const r=skillRows().find(b=>b.id===botId)
+  const r=skillRows().find(b=>b.id.toLowerCase()===commBotId)
   // The saved dispatch mode decides the brief (not an unsaved choice on screen).
   const mode=dispatchCfg?.mode||'direct',own=String(r?.agent||'').toLowerCase()
   const need=mode==='home'?['claude','codex']:[own],reach=r?.access&&need.every(k=>r.access[k]?.state==='available')
   // Mirrors skillUseFor(): the short brief only when every agent that may read it in a new chat reaches the current files.
-  $('commSkill').textContent=!botId?'—':!skillData?'讀取中…':!r?'無法確認':r.state!=='current'?skillText(r.state)+'（送審使用不依賴 Skill 的完整審核內容，照常運作）':reach?'已安裝 '+r.installedVersion+'，'+(mode==='home'?'Claude 與 Codex':own==='codex'?'Codex':'Claude')+' 可讀取（新開的審核 Chat 依 Skill 回報；Home Chat 交辦不依賴 Skill）':'已安裝 '+r.installedVersion+'，但'+(mode==='home'?'審核 Chat 可能使用的 Agent':'本 Bot 的 Agent')+'讀不到或無法確認（送審使用完整審核內容）'
+  $('commSkill').textContent=!commBotId?'—':!skillData?'讀取中…':!r?'無法確認':r.state!=='current'?skillText(r.state)+'（送審使用不依賴 Skill 的完整審核內容，照常運作）':reach?'已安裝 '+r.installedVersion+'，'+(mode==='home'?'Claude 與 Codex':own==='codex'?'Codex':'Claude')+' 可讀取（新開的審核 Chat 依 Skill 回報；Home Chat 交辦不依賴 Skill）':'已安裝 '+r.installedVersion+'，但'+(mode==='home'?'審核 Chat 可能使用的 Agent':'本 Bot 的 Agent')+'讀不到或無法確認（送審使用完整審核內容）'
 }
 $('skillCard').addEventListener('toggle',()=>{if($('skillCard').open&&!skillData)loadSkills()})
 $('skillRefresh').onclick=()=>{$('skillResults').hidden=true;loadSkills()}
@@ -2545,38 +2735,55 @@ $('orcaAlertClose').onclick=()=>{$('orcaAlert').hidden=true}
 async function loadBots(){
   checkOrca()
   try{
-    const r=await bridge.request('bot.list')||{};introState.botsLoaded=true;botReadFailed=!!r.error;$('botIssueHelp').textContent=r.error?'查看疑難排解':'查看 Bot 設定';bots=Array.isArray(r.bots)?r.bots:[];botId=r.selected||'';routeRevision++;renderRouting()
+    const r=await bridge.request('bot.list')||{};introState.botsLoaded=true;botReadFailed=!!r.error;$('botIssueHelp').textContent=r.error?'查看疑難排解':'查看 Bot 設定';bots=Array.isArray(r.bots)?r.bots:[];botId=String(r.selected||'').toLowerCase();savedGlobal=String(r.saved||'').toLowerCase();profiles=Array.isArray(r.profiles)?r.profiles:[];routeRevision++;renderRouting();renderProfiles()
+    // A one-off choice of a Bot that is no longer associated is dropped (never sent to another Bot instead).
+    for(const [k,id] of [...sendPicks])if(!profileOf(id))sendPicks.delete(k)
     const usable=bots.filter(b=>!b.paused),frag=document.createDocumentFragment()
     if(!usable.length)frag.append(new Option(r.error?'無法讀取 Bot':'沒有可用 Bot',''))
-    else if(!botId)frag.append(new Option('請選擇 Bot',''))
+    else if(!botId)frag.append(new Option(savedGlobal?'（目前的全域預設 Bot 無法使用）':'未設定全域預設',''))
     $('bot').disabled=!usable.length
-    const attention=!usable.length||!botId||!!r.error
+    const attention=!usable.length||!botId&&!profiles.length||!!r.error
     showGuide(r.ok===true&&!usable.length)
-    for(const b of bots){const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id);o.disabled=!!b.paused;frag.append(o)}
+    // Associated Bots first; another Orca Bot chosen here is associated with default settings (one step, as before).
+    const linked=bots.filter(b=>profileOf(b.id)),rest=bots.filter(b=>!profileOf(b.id))
+    for(const b of linked){const p=profileOf(b.id),o=new Option(b.name+' · '+p.label+(b.paused?'（已暫停）':''),b.id.toLowerCase());o.disabled=!!b.paused;frag.append(o)}
+    if(rest.length){const g=document.createElement('optgroup');g.label=linked.length?'其他 Orca Bot（選擇後關聯）':'Orca Bot（選擇後關聯）';for(const b of rest){const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id.toLowerCase());o.disabled=!!b.paused;g.append(o)}frag.append(g)}
     $('bot').replaceChildren(frag);$('bot').value=botId
     const bot=bots.find(b=>b.id===botId)
     $('botSummary').textContent=r.error?'無法讀取 Bot':bot?bot.name:'設定 Bot'
     $('botChip').classList.toggle('attention',attention||orcaLow)
-    $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':(r.issue||'尚未選擇審核 Bot，請從上方選單選擇。')+'不影響 TFS 查詢。'
+    $('botIssue').hidden=!attention&&!r.issue;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':(r.issue||'尚未選擇審核 Bot，請從上方選單選擇。')+(profiles.length&&!botId?'仍可在送審時從選單選擇已關聯的 Bot。':'')+'不影響 TFS 查詢。'
     paintSendButtons();showRelay(r.relay);loadComm()
     paintBotState();renderIntro()
     if(lastPage)renderPage(lastPage)
   }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();paintBotState();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
 }
 async function refreshRelay(){try{showRelay(await bridge.request('relay.status'))}catch{$('relayIssue').hidden=false;$('relayIssueText').textContent='無法讀取中繼狀態，請稍後重新檢查；不影響 TFS 查詢。'}}
-$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();routeRevision++;renderRouting();renderIntro();paintBotState();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}loadComm()}
+$('bot').onchange=()=>selectGlobal($('bot').value)
+/** Saves the global default Bot (the worker associates an Orca Bot that is not associated yet), then reads everything again. */
+async function selectGlobal(id){
+  if(!id)return
+  dispatchNotes.clear()
+  try{const r=await bridge.request('bot.select',{botId:id});if(r&&r.ok===false)toast(r.error?.message||'未變更全域預設 Bot')}catch(e){toast('未變更全域預設 Bot：'+(e.message||'未知錯誤'))}
+  await loadBots()
+  if(lastPage)loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key),true)
+}
 $('relayClose').onclick=async()=>{try{await bridge.request('relay.close')}catch(e){toast('關閉中繼失敗：'+e.message)}refreshRelay()}
 $('relayReset').onclick=async()=>{try{const r=await bridge.request('relay.reset');if(r&&r.error)toast(r.error.message)}catch(e){toast(e.message)}refreshRelay()}
 $('reloadBots').onclick=()=>loadBots()
 /** `notesOnly`: only the pending note (sending, confirmation, error); the PR detail shows the delivery in its task line. */
 function dispatchBox(row,full,noChat=false,notesOnly=false){
-  const entry=dispatchInfo.get(row.key),note=dispatchNotes.get(row.key)
+  const entry=shownEntry(row),note=dispatchNotes.get(row.key)
   if(!note&&!(full&&entry))return null
   const box=node('div',undefined,'dispatch'),line=(t,c)=>box.append(node('p',t,c))
   if(note&&note.kind==='busy'){line('正在重新確認 PR 狀態並送出，最多約 2 分鐘…');return box}
   if(note&&note.kind==='confirm'){
-    box.classList.add('ask');line('送出前請確認：');const ul=node('ul');for(const r of note.reasons)ul.append(node('li',r));box.append(ul)
-    const bar=node('div',undefined,'row'),yes=btn('仍要送出','small'),no=btn('取消','small');yes.onclick=()=>sendToBot(row,true);no.onclick=()=>{dispatchNotes.delete(row.key);repaint(row.key)};bar.append(yes,no);box.append(bar);return box
+    box.classList.add('ask');line('送出前請確認'+(note.bot?'（Bot「'+note.bot.name+'」'+(note.bot.label?' · '+note.bot.label:'')+'）':'')+'：');const ul=node('ul');for(const r of note.reasons)ul.append(node('li',r));box.append(ul)
+    const bar=node('div',undefined,'row'),no=btn('取消','small');no.onclick=()=>{dispatchNotes.delete(row.key);repaint(row.key)}
+    // v0.8.0 re-review basis: continuing a review of another Bot or another scope is the person's choice (never for a different scope; a legacy record's scope is the person's call, a new review recommended).
+    if(note.choices&&note.choices.length){for(const c of note.choices){const b=btn(c.label,'small'+((c.primary!==undefined?c.primary:c.basis!=='none')?' primary':''),c.hint);b.onclick=()=>sendToBot(row,true,c.basis);bar.append(b)}}
+    else{const yes=btn('仍要送出','small');yes.onclick=()=>sendToBot(row,true);bar.append(yes)}
+    bar.append(no);box.append(bar);return box
   }
   if(note&&note.kind==='error'){box.classList.add('bad');line('未送出：'+note.message)}
   if(notesOnly)return note?box:null
@@ -2609,12 +2816,19 @@ async function loadDispatch(keys,force=false){
   // Nothing listed: stop the pending poll and drop any answer still on its way.
   if(!keys.length){clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;return}
   const rowOf=k=>lastPage?.items.find(it=>it.type==='row'&&it.row.key===k)?.row||(selectedRow?.key===k?selectedRow:null)
-  const sig=JSON.stringify([keys,botId,keys.map(k=>{const r=rowOf(k);return r?[r.sourceCommit||'',r.targetCommit||'']:null})]);if(!force&&sig===dispatchKeys)return;dispatchKeys=sig
+  const sig=JSON.stringify([keys,botId,keys.map(k=>sendPicks.get(k)||''),keys.map(k=>{const r=rowOf(k);return r?[r.sourceCommit||'',r.targetCommit||'']:null})]);if(!force&&sig===dispatchKeys)return;dispatchKeys=sig
   const seq=++dispatchSeq
   let changed=false,reread=false;const moved=new Set()
   try{const r=await bridge.request('dispatch.status',{keys})||{};if(seq!==dispatchSeq)return;for(const k of keys){if(r[k]&&!staleEntry(r[k],dispatchInfo.get(k))&&JSON.stringify(r[k])!==JSON.stringify(dispatchInfo.get(k))){if(r[k].refreshedFor&&r[k].refreshedFor!==dispatchInfo.get(k)?.refreshedFor)reread=true;dispatchInfo.set(k,r[k]);changed=true;moved.add(k)}}}catch{}
   if(seq!==dispatchSeq)return
-  try{const r=await bridge.request('reviewHistory.digests',{keys,botId})||{};if(seq!==dispatchSeq)return;for(const k of keys){const next=r[k]||null;if(JSON.stringify(next)!==JSON.stringify(reviewInfo.get(k)||null)){if(next)reviewInfo.set(k,next);else reviewInfo.delete(k);changed=true;moved.add(k)}}}catch{}
+  // v0.8.0: a PR with a one-off Bot choice shows that Bot's own last request (read here with the others).
+  const picked=keys.filter(k=>sendPicks.has(k))
+  for(const k of [...pickInfo.keys()])if(!sendPicks.has(k)){pickInfo.delete(k);changed=true;moved.add(k)}
+  if(picked.length)try{const r=await bridge.request('dispatch.botStatus',{items:picked.map(k=>({key:k,botId:sendPicks.get(k)}))})||{};if(seq!==dispatchSeq)return;for(const k of picked){const next=r[k]&&lowId(r[k].botId)===sendPicks.get(k)?r[k]:null,cur=pickInfo.get(k)||null;if(next&&cur&&staleEntry(next,cur))continue;if(JSON.stringify(next)!==JSON.stringify(cur)){if(next)pickInfo.set(k,next);else pickInfo.delete(k);changed=true;moved.add(k)}}}catch{}
+  if(seq!==dispatchSeq)return
+  // Each PR's digest is of the Bot whose record the list shows for it (never one Bot's record with another's history).
+  const shownBots={};for(const k of keys){const b=sendPicks.get(k)||lowId(dispatchInfo.get(k)?.botId);if(b)shownBots[k]=b}
+  try{const r=await bridge.request('reviewHistory.digests',{keys,botId,bots:shownBots})||{};if(seq!==dispatchSeq)return;for(const k of keys){const next=r[k]||null;if(JSON.stringify(next)!==JSON.stringify(reviewInfo.get(k)||null)){if(next)reviewInfo.set(k,next);else reviewInfo.delete(k);changed=true;moved.add(k)}}}catch{}
   if(seq!==dispatchSeq)return
   if(reread)loadPage();else if(changed&&lastPage)renderPage(lastPage)
   // A new Bot report of the open PR: its AI section redraws in place and its local history is read again (expanded
@@ -2622,31 +2836,264 @@ async function loadDispatch(keys,force=false){
   if(det&&moved.has(det.key)){renderDetail();loadDetailHistory()}
   // Only the latest query decides the next poll; an older one that finishes later changes nothing.
   clearTimeout(dispatchTimer)
-  const waiting=[...dispatchInfo.values()].some(e=>keys.includes(e.prKey)&&(shouldPollBot(e)||reviewLagging(e,reviewInfo.get(e.prKey),rowOf(e.prKey))))
+  const waiting=[...dispatchInfo.values(),...pickInfo.values()].some(e=>keys.includes(e.prKey)&&(shouldPollBot(e)||reviewLagging(e,reviewInfo.get(e.prKey),rowOf(e.prKey))))
   if(waiting)dispatchTimer=setTimeout(()=>loadDispatch(keys,true),20000)
 }
-async function sendToBot(row,confirm=false){
+async function sendToBot(row,confirm=false,basis,skill){
   if(sending.has(row.key))return
-  if(!botId){dispatchNotes.set(row.key,{kind:'error',message:'請先在上方選擇審核 Bot。'});repaint(row.key);return}
-  const route=routeOfRow(row);if(route.other){dispatchNotes.set(row.key,{kind:'error',message:route.reason});repaint(row.key);return}
-  const requestBot=botId
+  closeSendMenu(false)
+  // v0.8.0: the one-off choice or the PR's default Bot; the worker checks it again (association, availability, settings).
+  const t=sendTarget(row)
+  if(!t.botId){dispatchNotes.set(row.key,{kind:'error',message:profiles.length?'沒有預設審核 Bot；請從送審按鈕旁的選單選擇本次要送的 Bot，或到「設定 → 審核 Bot」設定全域預設。':'請先到「設定 → 審核 Bot」關聯並選擇審核 Bot。'});repaint(row.key);return}
+  if(!t.ok){dispatchNotes.set(row.key,{kind:'error',message:t.problem});repaint(row.key);return}
   sending.add(row.key);dispatchNotes.set(row.key,{kind:'busy'});repaint(row.key)
   let r
-  try{r=await bridge.request('dispatch.send',{key:row.key,botId:requestBot,confirm,...(dispatchCfg?{settingsRev:dispatchCfg.rev}:{})},{timeoutMs:240000})}
+  try{r=await bridge.request('dispatch.send',{key:row.key,botId:t.botId,manual:t.manual,confirm,...(basis?{basis}:{}),...(skill?{skill}:{}),...(t.profile?{settingsRev:t.profile.rev}:{})},{timeoutMs:skill==='install'?900000:240000})}
   catch(e){r={state:'error',error:{message:'沒有收到結果（'+e.message+'）；可能仍在送出，請稍後重新整理或到 Bot chat 確認，不要立即重送。'}}}
   sending.delete(row.key)
+  // v0.8.0 the Bot's first send without the Skill: nothing was queued; the person chooses in the reminder (install and
+  // continue, the complete brief, or cancel). The same request continues with that choice (one send, never two).
+  if(r&&r.state==='skill'){dispatchNotes.delete(row.key);repaint(row.key);openSkillAsk({row,confirm,basis,bot:r.bot,skill:r.skill,busy:false,failed:r.failed||null,botBusy:r.busy||0});return}
+  if(skillAsk&&skillAsk.row.key===row.key)closeSkillAsk(false)
+  if(r&&r.skillNote)skillNoteToast(t.name,t.botId,r.skillNote)
   if(r&&r.entry)dispatchInfo.set(row.key,r.entry)
-  if(botId!==requestBot){repaint(row.key);refreshRelay();return}
-  if(r&&r.state==='confirm')dispatchNotes.set(row.key,{kind:'confirm',reasons:r.reasons||[]})
+  const sent=!!r&&(r.state==='accepted'||r.state==='queued'||r.state==='sending')
+  // Sent: the one-off choice ends here (the next request uses the default again). Not sent: kept, to check and retry.
+  if(sent&&sendPicks.get(row.key)===t.botId)sendPicks.delete(row.key)
+  if(r&&r.state==='confirm')dispatchNotes.set(row.key,{kind:'confirm',reasons:r.reasons||[],choices:Array.isArray(r.choices)?r.choices:null,bot:r.bot||null})
   else if(r&&(r.state==='error'||r.state==='busy'&&r.error))dispatchNotes.set(row.key,{kind:'error',message:(r.error&&r.error.message)||'未知錯誤'})
   else dispatchNotes.delete(row.key)
   repaint(row.key);refreshRelay()
   if(r&&r.state==='error'&&r.error&&r.error.code==='not_active')schedule(true)
   if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')showOrcaAlert(r.error.message)
-  // The worker found the panel's Bot or routing out of date: read both again, so what is shown is what it would send.
-  if(r&&r.state==='error'&&r.error&&/^bot_(changed|unset|missing|paused|global_|route_)/.test(r.error.code||'')){loadBots();loadRouting()}
-  if(r&&r.state==='error'&&r.error&&/^(settings_changed|target_unknown|orca_too_old)$/.test(r.error.code||''))loadComm()
-  if(r&&(r.state==='accepted'||r.state==='queued'||r.state==='sending'))loadDispatch([row.key],true)
+  // The worker found the panel's Bot, settings or routing out of date: read them again, so what is shown is what it would send.
+  if(r&&r.state==='error'&&r.error&&/^(bot_|settings_changed|target_unknown)/.test(r.error.code||'')){loadBots();loadRouting()}
+  if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')loadComm()
+  if(sent||r&&r.state==='busy')loadDispatch([row.key],true)
+}
+// ---- v0.8.0 shared Skill guide: one Bot's tfspr-review, the same in the first-run setup, when linking a Bot and in
+// the send reminder. State always comes from the worker's skills.status (read from the Bot home); install / update /
+// repair go through skills.apply (the v0.7.3 manager: Bot lock, backup, journal, refused while the Bot reviews).
+const guideInfo=new Map(),guideOps=new Map(),guideMsg=new Map(),guideArmed=new Map(),guideMounts=new Map()
+const guideBusy=id=>!!id&&guideOps.has(String(id).toLowerCase())
+/** Shows the guide of `id` in `box` (context: wizard | link | send) and checks the Bot's Skill now. */
+function mountSkillGuide(box,id,context){
+  id=String(id||'').toLowerCase();if(!box||!id)return
+  const prev=guideMounts.get(box)
+  guideMounts.set(box,{id,context})
+  if(!prev||prev.id!==id){guideMsg.delete(id);checkSkillGuide(id)}else drawSkillGuide(box)
+}
+function unmountSkillGuide(box){guideMounts.delete(box);box.hidden=true;box.replaceChildren()}
+async function checkSkillGuide(id,fresh=false){
+  id=String(id).toLowerCase()
+  if(!fresh)guideInfo.delete(id)
+  paintGuides(id)
+  let r
+  try{r=await bridge.request('skills.status',{botId:id,fresh},{timeoutMs:120000})}catch(e){r={ok:false,error:{message:e.message||'未知錯誤'}}}
+  guideInfo.set(id,r);paintGuides(id)
+  return r
+}
+function paintGuides(id){for(const [box,m] of guideMounts)if(m.id===id)drawSkillGuide(box);if(!$('onboarding').hidden&&wzStep===3)paintWizard()}
+function drawSkillGuide(box){
+  const m=guideMounts.get(box);if(!m)return
+  const {id,context}=m,info=guideInfo.get(id),g=skillGuideOf(info),op=guideOps.get(id),msg=guideMsg.get(id)
+  // Linking a Bot whose Skill is installed, current and readable: nothing to ask (no extra step for the person).
+  if(context==='link'&&g.quiet&&!msg){box.hidden=true;box.replaceChildren();return}
+  box.hidden=false;box.dataset.state=op?'busy':g.tone
+  const wrap=node('div',undefined,'skguide')
+  const head=node('p',undefined,'skghead'),chip=node('span',op?'處理中':{ok:'正常',warn:'需要注意',bad:'需要處理',busy:'檢查中',none:'—'}[g.tone]||'—','skgchip');chip.dataset.state=op?'busy':g.tone
+  head.append(icon('checklist'),node('strong',g.title),chip);wrap.append(head)
+  if(g.detail&&context!=='send')wrap.append(node('p',g.detail,'skgdetail'))
+  if(g.reach)wrap.append(node('p',g.reach.text,'skgreach'+(g.reach.ok?' ok':'')))
+  if(context==='wizard'&&info?.status?.state==='not_installed')wrap.append(node('p','也可以暫不安裝，直接按「完成設定」：送審照常進行並使用完整審核內容；之後可在「設定 → 審核 Bot → 共用審核 Skill」安裝，這個 Bot 第一次送審時也會再提醒一次。','hint'))
+  if(context!=='send'){
+    const bar=node('div',undefined,'row skgacts')
+    const a=g.action
+    if(a&&(a.kind!=='conflict'||context==='link')){
+      const armed=a.confirm&&Date.now()-(guideArmed.get(id)||0)<8000
+      const b=btn(op?(op==='install'?'安裝中…':op==='update'?'更新中…':'修復中…'):armed?'確定修復？':a.label,'small'+(a.kind==='conflict'?'':armed?' danger':' primary'),a.why||'')
+      b.disabled=!!op||a.disabled
+      b.onclick=()=>{
+        if(a.kind==='conflict'){openSkillSettings(id);return}
+        if(a.confirm&&!armed){guideArmed.set(id,Date.now());paintGuides(id);setTimeout(()=>paintGuides(id),8100);return}
+        guideArmed.delete(id);runGuideOp(id,a.kind,info.status.state,a.confirm)
+      }
+      bar.append(b)
+    }
+    const again=btn('重新檢查','small ghost');again.disabled=!!op||!info;again.onclick=()=>{guideMsg.delete(id);checkSkillGuide(id,true)};bar.append(again)
+    wrap.append(bar)
+    if(a&&a.disabled&&a.why)wrap.append(node('p',a.why,'hint'))
+    if(a&&a.kind==='conflict'&&context==='wizard')wrap.append(node('p','完成設定後，可到「設定 → 審核 Bot → 共用審核 Skill」檢視差異再決定；外掛不會直接覆蓋。','hint'))
+  }
+  if(msg){const p=node('p',msg.text,'wzstatus');p.dataset.state=msg.ok?'ok':'bad';p.setAttribute('role','status');wrap.append(p)}
+  box.replaceChildren(wrap)
+}
+/** Install, update or (confirmed) repair one Bot's Skill, then read its integrity and agent access again. */
+async function runGuideOp(id,kind,expect,confirm){
+  if(guideOps.has(id))return
+  guideOps.set(id,kind);guideMsg.delete(id);paintGuides(id)
+  let r
+  try{r=await bridge.request('skills.apply',{items:[{botId:id,expect,confirm:confirm===true}]},{timeoutMs:600000})}catch(e){r={ok:false,results:[],error:{message:e.message}}}
+  const x=(r.results||[])[0]
+  guideOps.delete(id)
+  guideMsg.set(id,x?{ok:x.ok,text:(x.ok||/^安裝失敗/.test(x.message)?'':(kind==='install'?'安裝':kind==='update'?'更新':'修復')+'失敗：')+x.message}:{ok:false,text:'結果不明：'+(r.error?.message||'未收到回應')+'。請按「重新檢查」確認目前狀態。'})
+  await checkSkillGuide(id,true)
+  if(skillData)loadSkills()
+}
+/** The settings' Skill card filtered to this Bot (differences are reviewed and confirmed there). */
+function openSkillSettings(id){
+  const r=guideInfo.get(id),name=r?.name||bots.find(b=>b.id.toLowerCase()===id)?.name||''
+  showManagement('botPanel');$('skillCard').open=true;$('skillFilter').value=name
+  const go=()=>{const row=skillRows().find(b=>b.id.toLowerCase()===id);if(row&&SKILL_CONFIRM.includes(row.state)&&!skillOpen.has(row.id)){skillOpen.add(row.id);loadSkillDiff(row.id)}paintSkills();$('skillCard').scrollIntoView({block:'start'});$('skillFilter').focus()}
+  if(skillData)go();else loadSkills().then(go)
+}
+const hintedSkill=new Set()
+/** After a send: the install that just ran, or one hint per Bot and session (update, repair, a conflict). Never blocks. */
+function skillNoteToast(name,id,note){
+  if(note.state==='installed'){toast('已為 Bot「'+name+'」安裝共用審核 Skill，審核已送出。'+(note.message?' '+note.message:''));guideInfo.delete(id);return}
+  if(note.state==='skipped'||hintedSkill.has(id))return
+  hintedSkill.add(id)
+  toast('Bot「'+name+'」的共用審核 Skill：'+note.message+' 可到「設定 → 審核 Bot → 共用審核 Skill」處理；本次送審照常進行。')
+}
+
+// The send reminder: once per Bot, the first formal send (or re-review) while its Skill is not installed.
+let skillAsk=null,skillAskFocus=null
+function openSkillAsk(o){
+  const first=!skillAsk
+  skillAsk=o
+  if(first){skillAskFocus=document.activeElement;for(const el of $('app').children)if(el.id!=='skillAsk'&&el.tagName!=='SCRIPT'){el.dataset.askInert=el.inert?'1':'';el.inert=true}}
+  const id=String(o.bot?.id||'').toLowerCase()
+  guideInfo.set(id,{ok:true,botId:id,name:o.bot?.name||'',agent:'',status:o.skill||{state:'not_installed'},busy:o.botBusy||0,official:{version:o.skill?.availableVersion||''}})
+  guideMounts.set($('skillAskGuide'),{id,context:'send'})
+  paintSkillAsk()
+  $('skillAsk').hidden=false
+  if(first)$('skillAskTitle').focus()
+}
+function paintSkillAsk(){
+  const a=skillAsk;if(!a)return
+  const name=a.bot?.name||'這個 Bot'
+  $('skillAskTitle').textContent=a.failed?'Skill 安裝失敗，尚未送審':'Bot「'+name+'」尚未安裝共用審核 Skill'
+  $('skillAskLead').textContent=a.failed?'PR #'+a.row.id+' 沒有送出。可以改用包含完整協議的審核內容繼續，或取消送審。':'這是「'+name+'」'+(a.bot?.label?'（'+a.bot.label+'）':'')+'第一次正式送審。'+SKILL_PURPOSE
+  drawSkillGuide($('skillAskGuide'))
+  const st=$('skillAskStatus')
+  if(a.busy){st.dataset.state='busy';st.textContent=a.busy==='install'?'正在安裝 Skill，完成並驗證後才會送出審核…':'正在送出審核…'}
+  else if(a.failed){st.dataset.state='bad';st.textContent=/^安裝失敗/.test(a.failed.message)?a.failed.message:'安裝失敗：'+a.failed.message}
+  else if(a.botBusy){st.dataset.state='warn';st.textContent='這個 Bot 還有 '+(a.botBusy>0?a.botBusy+' 個':'')+'進行中的審核，現在不能安裝 Skill（不會強制中斷）；可以先使用完整審核內容送出。'}
+  else{st.dataset.state='';st.textContent=''}
+  $('skillAskInstall').hidden=!!a.failed
+  $('skillAskInstall').disabled=!!a.busy||!!a.botBusy
+  $('skillAskSkip').textContent=a.failed?'使用完整審核內容繼續':'暫不安裝，使用完整審核內容繼續'
+  $('skillAskSkip').disabled=!!a.busy
+  $('skillAskCancel').disabled=!!a.busy
+}
+function closeSkillAsk(restore=true){
+  if(!skillAsk)return
+  const key=skillAsk.row.key
+  skillAsk=null;$('skillAsk').hidden=true;guideMounts.delete($('skillAskGuide'))
+  for(const el of $('app').children)if(el.id!=='skillAsk'&&el.tagName!=='SCRIPT'){el.inert=el.dataset.askInert==='1';delete el.dataset.askInert}
+  // Back to where the person was; the PR's send button when that element was redrawn meanwhile.
+  const back=skillAskFocus&&skillAskFocus!==document.body&&document.contains(skillAskFocus)?skillAskFocus:[...document.querySelectorAll('button[data-send]')].find(b=>b.dataset.send===key&&!b.hidden)
+  if(restore&&back)back.focus()
+  skillAskFocus=null
+}
+/** One choice, one request: the buttons stay disabled until the worker answers (no second send can start). */
+async function answerSkillAsk(choice){
+  const a=skillAsk;if(!a||a.busy)return
+  a.busy=choice;paintSkillAsk()
+  await sendToBot(a.row,a.confirm,a.basis,choice)
+  // Still this reminder: the send stopped before reaching the worker (its reason is in the PR's note) → show it.
+  if(skillAsk===a)closeSkillAsk()
+}
+$('skillAskInstall').onclick=()=>answerSkillAsk('install')
+$('skillAskSkip').onclick=()=>answerSkillAsk('skip')
+$('skillAskCancel').onclick=()=>{if(!skillAsk||skillAsk.busy)return;const key=skillAsk.row.key;dispatchNotes.delete(key);repaint(key);closeSkillAsk()}
+/** Keeps Tab inside an open dialog. */
+function trapFocus(e,dialog){
+  const items=[...dialog.querySelectorAll('button,select,input,[tabindex]:not([tabindex="-1"])')].filter(el=>!el.disabled&&!el.hidden&&el.offsetParent!==null)
+  if(!items.length){e.preventDefault();return}
+  const first=items[0],last=items[items.length-1]
+  if(e.shiftKey&&(document.activeElement===first||!dialog.contains(document.activeElement))){e.preventDefault();last.focus()}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}
+}
+
+// ---- v0.8.0 associated Bots: list, link, edit, unlink (the Orca Bots, their chats, Souls and Skills are never changed) ----
+const typeOptions=sel=>{if(sel.options.length)return;for(const [k,v] of Object.entries(REVIEW_TYPES))sel.append(new Option(v,k))}
+function skillSummaryOf(id){const r=skillRows().find(b=>b.id.toLowerCase()===id);return !skillData?'Skill 讀取中':!r?'Skill 無法確認':'Skill：'+skillText(r.state)+(r.installedVersion&&r.state==='current'?' '+r.installedVersion:'')}
+let unlinkArmed='',unlinkPlan=null
+function renderProfiles(){
+  const ul=$('botProfiles');if(!ul)return
+  const items=profiles.map(p=>{
+    const li=node('li',undefined,'bprof'+(p.global?' global':'')+(!p.listed||p.paused?' bad':''))
+    const head=node('div',undefined,'bphead'),name=node('strong',p.currentName||p.name||'（名稱未知）','bpname')
+    name.title=(p.currentName||p.name||'')+'\nBot ID：'+p.botId+(p.currentName&&p.name&&p.currentName!==p.name?'\n關聯時名稱：'+p.name:'')
+    head.append(icon('bot'),name)
+    if(p.global)head.append(node('span','全域預設','bptag g'))
+    head.append(node('span',p.label,'bptag t'))
+    if(!p.listed)head.append(node('span','Bot 不存在','bptag bad'));else if(p.paused)head.append(node('span','已暫停','bptag bad'))
+    const facts=node('p',undefined,'bpfacts')
+    facts.append(node('span','Agent '+(p.agent||'—')),node('span',modeText(p.mode)),node('span',p.mode==='direct'?'Model '+(p.model||'Orca 預設')+(p.effort?' · Effort '+p.effort:''):'Model 由 Home Chat 決定'),node('span',skillSummaryOf(p.botId)))
+    const acts=node('div',undefined,'bpacts'),edit=btn('編輯設定','small');edit.onclick=()=>editProfile(p.botId);acts.append(edit)
+    if(!p.global&&p.listed&&!p.paused){const g=btn('設為全域預設','small ghost');g.onclick=()=>selectGlobal(p.botId);acts.append(g)}
+    const un=btn(unlinkArmed===p.botId?'確認解除關聯':'解除關聯','small ghost'+(unlinkArmed===p.botId?' danger':''),'只移除外掛的關聯與設定；Orca 的 Bot、Chat、Soul、Skills 與審核歷程都保留');un.onclick=()=>unlinkBot(p.botId);acts.append(un)
+    li.append(head,facts,acts)
+    if(unlinkPlan&&unlinkPlan.botId===p.botId)li.append(unlinkBox(p))
+    return li
+  })
+  if(!items.length)items.push(node('li','尚未關聯任何 Bot。從上方「全域預設」選擇一個 Bot，或在下方關聯其他 Bot。','muted'))
+  ul.replaceChildren(...items)
+  $('botProfilesHead').textContent='已關聯的 Bot（'+profiles.length+'）'
+  fillLinkForm()
+}
+function fillLinkForm(){
+  typeOptions($('linkType'))
+  const rest=bots.filter(b=>!profileOf(b.id)),keep=$('linkBot').value
+  $('linkBot').replaceChildren(...(rest.length?rest.map(b=>{const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id.toLowerCase());return o}):[new Option(bots.length?'Orca 的 Bot 都已關聯':'沒有可關聯的 Bot','')]))
+  if(rest.some(b=>b.id.toLowerCase()===keep))$('linkBot').value=keep
+  $('linkGo').disabled=!rest.length;$('linkCustomRow').hidden=$('linkType').value!=='custom'
+}
+$('linkType').onchange=()=>fillLinkForm()
+$('linkGo').onclick=async()=>{
+  const id=$('linkBot').value;if(!id)return
+  $('linkGo').disabled=true;$('linkStatus').textContent='關聯中…'
+  try{
+    const r=await bridge.request('bot.link',{botId:id,reviewType:$('linkType').value,customType:$('linkCustom').value.trim(),mode:$('linkMode').value})
+    $('linkStatus').textContent=r&&r.ok?'已關聯「'+(r.profile.currentName||r.profile.name)+'」'+(r.global?'，並設為全域預設（目前沒有全域預設）':'')+'。可在下方「派送設定」調整 Model 與 Effort。':'未關聯：'+(r?.error?.message||'未知錯誤')
+    if(r&&r.ok){$('linkCustom').value='';await loadBots();mountSkillGuide($('linkSkill'),id,'link')}
+  }catch(e){$('linkStatus').textContent='未關聯：'+(e.message||'未知錯誤')}
+  fillLinkForm()
+}
+function editProfile(id){
+  commBotId=id;for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort'),$('commType')])delete el.dataset.touched
+  dispatchCfg=null;commModels=null;$('commSaveStatus').textContent='';$('commCard').open=true;paintComm();loadComm()
+  $('commCard').scrollIntoView({block:'start',behavior:'smooth'});$('commBot').focus()
+}
+const projectName=id=>{const p=(inv.projects||projects||[]).find(x=>x.id.toLowerCase()===id);return p?pname(p.id,p.name):'專案（'+id.slice(0,8)+'…）'}
+/** Unlinks after a second press; a Bot still used as a default asks what those places should do first. */
+async function unlinkBot(id,o={}){
+  if(!o.resolution&&unlinkArmed!==id){unlinkArmed=id;unlinkPlan=null;renderProfiles();setTimeout(()=>{if(unlinkArmed===id){unlinkArmed='';renderProfiles()}},6000);return}
+  unlinkArmed=''
+  try{
+    const r=await bridge.request('bot.unlink',{botId:id,...o})
+    if(r&&r.ok){unlinkPlan=null;$('linkStatus').textContent='';toast('已解除關聯；Orca 的 Bot 與審核歷程都保留。'+(r.moved?'原本使用它的 '+r.moved+' 個地方已'+(r.to?'改指定其他 Bot。':'改為繼承上一層。'):''));await loadBots();loadRouting();return}
+    if(r?.error?.code==='bot_in_use'){unlinkPlan={botId:id,refs:r.refs,count:r.count,message:r.error.message};renderProfiles();return}
+    unlinkPlan=null;toast('未解除關聯：'+(r?.error?.message||'未知錯誤'))
+  }catch(e){toast('未解除關聯：'+(e.message||'未知錯誤'))}
+  renderProfiles()
+}
+function unlinkBox(p){
+  const plan=unlinkPlan,box=node('div',undefined,'bpunlink'),refs=plan.refs||{scopes:[]}
+  box.append(node('p',plan.message,'rt-warn'))
+  const ul=node('ul',undefined,'rt-notes')
+  if(refs.global)ul.append(node('li','全域預設 Bot'))
+  for(const sc of refs.scopes||[]){for(const id of sc.projects)ul.append(node('li','專案：'+projectName(id)));for(const r of sc.repos)ul.append(node('li','存放庫：'+(projectName(r.projectId))+' / '+((inv.repos||[]).find(x=>x.id.toLowerCase()===r.repoId)?.name||r.repoId.slice(0,8)+'…')))}
+  box.append(ul)
+  const others=profiles.filter(x=>x.botId!==p.botId&&x.listed&&!x.paused)
+  const bar=node('div',undefined,'row'),inherit=btn('改為繼承上一層','small',refs.global?'全域預設會改為「未設定」；專案與存放庫改為繼承上一層':'專案與存放庫改為繼承上一層');inherit.onclick=()=>unlinkBot(p.botId,{resolution:'inherit'})
+  bar.append(inherit)
+  if(others.length){const sel=document.createElement('select');sel.setAttribute('aria-label','改指定的 Bot');for(const x of others)sel.append(new Option((x.currentName||x.name)+' · '+x.short,x.botId));const go=btn('改指定並解除','small');go.onclick=()=>unlinkBot(p.botId,{resolution:'reassign',to:sel.value});bar.append(sel,go)}
+  const no=btn('取消','small ghost');no.onclick=()=>{unlinkPlan=null;renderProfiles()};bar.append(no)
+  box.append(bar,node('p','不會自動改送其他 Bot：請明確選擇。解除關聯不會刪除 Orca 的 Bot、Chat、Soul、Skills 或審核歷程。','hint'))
+  return box
 }
 /** The guide card stays on the Bot page; it asks for attention only while no usable Bot exists. */
 function showGuide(on){
@@ -2947,9 +3394,9 @@ bridge.on('collection.changed',()=>{loadRouting();inv.projects=null;inv.repos=nu
 // Free this panel's list in the worker when the panel closes; the request may not finish, which is fine.
 addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;store.set(REPO_COLORS_KEY,repoColors).catch(()=>{})}activeWorkspace?.close();clearTimeout(dispatchTimer);bridge.request('view.release').catch(()=>{})})
 
-// ---- v0.7.1 Bot routing: global default (the Bot choice above), project and repository defaults -------------------
+// ---- Bot routing: global default (the Bot choice above), project and repository defaults ----------------------------
 // Stored by the worker per collection, by IDs only. The panel resolves repository > project > global with the same rule
-// as the worker; only the global default is sent to (the worker refuses any other), so a PR meant for another Bot says so.
+// as the worker (v0.8.0: every level dispatches to its own associated Bot; a level whose Bot cannot be used says why).
 let routing={projects:{},repos:{}},routingError='',routingWarning='',routeRevision=0
 const rtOpen=new Set()
 function setRouting(dto){
@@ -2959,36 +3406,40 @@ function setRouting(dto){
 async function loadRouting(){try{setRouting(await bridge.request('botRouting.get'))}catch(e){routingError=e.message||'讀取失敗';renderRouting()}}
 bridge.on('botRouting.changed',dto=>setRouting(dto))
 const botsKnown=()=>introState.botsLoaded&&!botReadFailed
-const routeFor=(projectId,repoId)=>routeInfo(resolveRoute(routing,projectId,repoId,botId),bots,botId,botsKnown())
+// The saved global choice (even when that Bot cannot be used now), as the worker resolves it.
+const globalRef=()=>savedGlobal||botId
+const routeFor=(projectId,repoId)=>routeInfo(resolveRoute(routing,projectId,repoId,globalRef()),bots,globalRef(),botsKnown(),profiles)
 const routeOfRow=row=>routeFor(row.projectId,row.repoId)
 const botName=id=>{const b=bots.find(x=>x.id.toLowerCase()===String(id).toLowerCase());return b?b.name:id?(botsKnown()?'找不到的 Bot':'Bot')+'（'+String(id).slice(0,8)+'…）':'未設定'}
 /** A header chip: only where that project / repository has its own Bot (inherited levels stay quiet). */
 function groupBotChip(g){
   const own=g.level==='repo'?routing.repos[String(g.repoId).toLowerCase()]?.botId:g.level==='project'?routing.projects[String(g.projectId).toLowerCase()]:''
   if(!own)return null
-  const info=g.level==='repo'?routeFor(g.projectId,g.repoId):routeInfo({botId:own,source:'project',projectBotId:own,repoBotId:''},bots,botId,botsKnown())
-  const chip=node('span',undefined,'gbot'+(info.state==='ok'||info.state==='unread'?'':' bad')+(info.other?' other':''))
+  const info=g.level==='repo'?routeFor(g.projectId,g.repoId):routeInfo({botId:String(own).toLowerCase(),source:'project',projectBotId:own,repoBotId:''},bots,globalRef(),botsKnown(),profiles)
+  const chip=node('span',undefined,'gbot'+(info.state==='ok'||info.state==='unread'?'':' bad'))
   chip.append(icon('bot'),node('span',info.name,'gbotname'))
-  chip.title=(g.level==='repo'?'存放庫':'專案')+'指定的預設 Bot：'+info.name+(info.problem?'\n⚠ '+info.problem:'')+(info.other?'\n尚未支援派送：目前只送給全域預設 Bot':'');chip.setAttribute('aria-label',chip.title)
+  if(info.short)chip.append(node('span',info.short,'gbottype'))
+  chip.title=(g.level==='repo'?'存放庫':'專案')+'指定的預設 Bot：'+info.name+(info.type?'（'+info.type+'）':'')+(info.problem?'\n⚠ '+info.problem+'；不會改送其他 Bot':'');chip.setAttribute('aria-label',chip.title)
   return chip
 }
 /** The small Bot mark of a PR row: inherited → faint; own (project / repository) → accent; problems → warning. */
 function rowBotMark(row){
   const info=routeOfRow(row);if(info.source==='none'&&!bots.length)return null
-  const el=icon('bot','rbot '+(info.source==='global'||info.source==='none'?'inherit':'own')+(info.state==='ok'||info.state==='unread'?'':' bad')+(info.other?' other':''),info.title)
+  const el=icon('bot','rbot '+(info.source==='global'||info.source==='none'?'inherit':'own')+(info.state==='ok'||info.state==='unread'?'':' bad'),info.title)
   el.title=info.title;return el
 }
 
 function routingCounts(){
   const p=Object.values(routing.projects),r=Object.values(routing.repos).map(x=>x.botId),all=[...p,...r]
-  const bad=all.filter(id=>{const i=routeInfo({botId:id,source:'project'},bots,botId,botsKnown());return i.state==='missing'||i.state==='paused'}).length
+  const bad=all.filter(id=>{const i=routeInfo({botId:String(id).toLowerCase(),source:'project'},bots,globalRef(),botsKnown(),profiles);return ['missing','paused','unlinked'].includes(i.state)}).length
   return {projects:p.length,repos:r.length,bad}
 }
 function routeSelect(level,projectId,repoId,current,inheritText,label){
   const sel=document.createElement('select');sel.className='rtsel';sel.setAttribute('aria-label',label)
   sel.append(new Option(inheritText,''))
-  for(const b of bots){const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id.toLowerCase());o.disabled=!!b.paused&&b.id.toLowerCase()!==current;sel.append(o)}
-  if(current&&!bots.some(b=>b.id.toLowerCase()===current)){const o=new Option('⚠ '+botName(current),current);sel.append(o)}
+  // v0.8.0: only associated Bots can be chosen (each has its own settings); a saved choice of another Bot stays visible.
+  for(const p of profiles){const b=bots.find(x=>x.id.toLowerCase()===p.botId),o=new Option((b?.name||p.name||p.botId.slice(0,8))+' · '+p.short+(!b?'（不存在）':b.paused?'（已暫停）':''),p.botId);o.disabled=(!b||b.paused)&&p.botId!==current;sel.append(o)}
+  if(current&&!profileOf(current)){const o=new Option('⚠ '+botName(current)+'（未關聯）',current);sel.append(o)}
   sel.value=current||''
   sel.disabled=!botsKnown()
   sel.onchange=()=>saveRoute(level,projectId,repoId,sel.value,sel,current)
@@ -3004,8 +3455,8 @@ function routeLine(info,own,inheritFrom){
   const line=node('div',undefined,'rtline')
   line.append(node('span',own?'個別指定':inheritFrom,'rtmode'+(own?' own':'')))
   const res=node('span',undefined,'rtres'+(info.state==='ok'||info.state==='unread'?'':' bad'));res.append(icon('bot'),node('span',info.name,'rtname'));res.title='實際解析：'+info.name+'（'+info.sourceText+'）';line.append(res)
-  if(info.problem&&info.state!=='none')line.append(node('span','異常：'+info.problem,'rtwarn'))
-  if(info.other)line.append(node('span','尚未支援派送','rtother'))
+  if(info.short)line.append(node('span',info.short,'gbottype'))
+  if(info.problem&&info.state!=='none')line.append(node('span','異常：'+info.problem+'（暫停派送）','rtwarn'))
   return line
 }
 function renderRouting(){
@@ -3016,7 +3467,7 @@ function renderRouting(){
   $('routingLimit').hidden=!routingWarning;$('routingLimit').textContent=routingWarning
   if(routingError){status.textContent=/^無法讀取 Bot 關聯設定/.test(routingError)?routingError:'無法讀取 Bot 關聯設定：'+routingError;list.replaceChildren();return}
   if(!inv.projects){status.textContent=inv.loading?'正在讀取 TFS 專案與存放庫…':inv.error?'無法讀取專案清單：'+inv.error:'';list.replaceChildren();return}
-  const filter=$('routingFilter').value.trim().toLowerCase(),gName=botId?botName(botId):'未設定'
+  const filter=$('routingFilter').value.trim().toLowerCase(),gName=globalRef()?botName(globalRef()):'未設定'
   const known=new Set(inv.projects.map(p=>p.id.toLowerCase()))
   // Choices for projects TFS no longer lists (removed, or no access now) stay visible so they can be cleared.
   const orphans=Object.keys(routing.projects).filter(id=>!known.has(id)).map(id=>({id,name:'（目前無法讀取的專案）',description:'ID '+id}))
@@ -3036,7 +3487,7 @@ function renderRouting(){
     tog.append(node('span','▸','chev'),icon('project'),node('span',label,'rtlabel'),node('span',repos.length+' 個存放庫'+(ownRepos?' · '+ownRepos+' 個個別指定':''),'rtsub'))
     tog.title=(open?'收合':'展開')+'「'+label+'」的存放庫'+(aliasOf(p.id)?'\n原始名稱：'+p.name:'')
     tog.onclick=()=>{if(rtOpen.has(pid))rtOpen.delete(pid);else rtOpen.add(pid);renderRouting()}
-    const pinfo=routeInfo(resolveRoute({projects:routing.projects,repos:{}},pid,'',botId),bots,botId,botsKnown())
+    const pinfo=routeInfo(resolveRoute({projects:routing.projects,repos:{}},pid,'',globalRef()),bots,globalRef(),botsKnown(),profiles)
     const ctl=node('div',undefined,'rtctl')
     ctl.append(routeSelect('project',pid,'',own,'繼承全域預設（'+gName+'）','「'+label+'」的預設 Bot'))
     if(own){const back=btn('恢復繼承','small ghost','改回繼承全域預設 Bot');back.onclick=()=>saveRoute('project',pid,'','',ctl.querySelector('select'),own);ctl.append(back)}
@@ -3059,7 +3510,7 @@ function renderRouting(){
     items.push(li)
   }
   list.replaceChildren(...items)
-  status.textContent=(inv.loading?'正在更新專案清單… ':'')+(items.length?'':filter?'沒有符合「'+filter+'」的專案或存放庫。':'沒有可讀取的專案。')+(items.length?inv.projects.length+' 個專案 · 個別指定：專案 '+c.projects+'、存放庫 '+c.repos+(c.bad?' · ⚠ '+c.bad+' 個指定的 Bot 不存在或已暫停':''):'')
+  status.textContent=(inv.loading?'正在更新專案清單… ':'')+(items.length?'':filter?'沒有符合「'+filter+'」的專案或存放庫。':'沒有可讀取的專案。')+(items.length?inv.projects.length+' 個專案 · 個別指定：專案 '+c.projects+'、存放庫 '+c.repos+(c.bad?' · ⚠ '+c.bad+' 個指定的 Bot 不存在、已暫停或未關聯':''):'')
 }
 $('routingFilter').oninput=()=>renderRouting()
 $('routingReload').onclick=()=>{loadRouting();loadInventory(true)}

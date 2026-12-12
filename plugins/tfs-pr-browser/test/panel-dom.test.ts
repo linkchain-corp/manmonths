@@ -41,7 +41,7 @@ async function setup(opts:Opts={}){
     cli:{caps:{ok:true,cli:true,version:'1.4.305',recommended:'1.4.305',belowRecommended:false,features:Object.fromEntries(FEATURES.map(k=>[k,true])),missing:[],message:'',checkedAt:'2026-12-12T10:00:00Z',operationIdVerified:true},tasks:{tasks:0,byState:{},cli:{calls:0,failures:0,timeouts:0,lastError:null}},legacy:{pending:0,keys:[]}},
     models:{ok:true,agent:'claude',botId:G(500),homeChat:true,models:[{id:'claude-opus-5-5',label:'Opus',isDefault:true,efforts:['low','medium','high'],defaultEffort:'medium'},{id:'claude-sonnet-5-5',label:'Sonnet',isDefault:false,efforts:['low','medium'],defaultEffort:'medium'}]},action:{ok:true},...(opts.comm||{})}
   let extras:any={},historyReply:any=null,extraHook:null|((input:any)=>any)=null,detailHook:null|((input:any)=>any)=null
-  let listeners=new Map<string,(p:any)=>void>(),botList=opts.bots??{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:false}},clipboard={copied:true,reason:''},sendReplies:any[]=[],dispatch:any={},reviews:any={},detail:any=null,statusHook:null|((input:any)=>any)=null
+  let listeners=new Map<string,(p:any)=>void>(),botList=opts.bots??{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:false}},linked=new Set<string>(),profileEdits=new Map<string,any>(),unlinkHook:null|((input:any)=>any)=null,clipboard={copied:true,reason:''},sendReplies:any[]=[],dispatch:any={},reviews:any={},botStatus:any={},detail:any=null,statusHook:null|((input:any)=>any)=null
   // Same shape as the worker's buildPage: project → repository → PR (tree), projects only, or a mixed list.
   const pageOf=(input:any)=>{
     if(state.realPaging){
@@ -98,7 +98,17 @@ async function setup(opts:Opts={}){
       if(name==='meta.projects')return {projects:opts.projects||[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'}]}
       if(name==='meta.repos'){const all=[{id:G(11),name:'web',projectId:G(1)},{id:G(12),name:'api',projectId:G(1)},{id:G(21),name:'web',projectId:G(2)}];return {project:input.project,repos:input.project?all.filter(r=>r.projectId===input.project):all}}
       if(name==='people.list')return {state:'complete',people:[{id:G(101),name:'同名',account:'DOMAIN\\one'},{id:G(102),name:'同名',account:'DOMAIN\\two'}]}
-      if(name==='bot.list')return botList
+      // v0.8.0: the worker lists the associated Bots; a test that gives none gets what the worker's migration would
+      // associate (the global Bot and the Bots the routing names) plus the Bots chosen since (bot.select / bot.link).
+      if(name==='bot.list'){
+        if(!botList||!Array.isArray(botList.bots)||botList.profiles)return botList
+        const r=state.routing||{projects:{},repos:{}},ids=new Set([...linked,...(botList.selected?[String(botList.selected).toLowerCase()]:[]),...Object.values(r.projects||{}).map((x:any)=>String(x).toLowerCase()),...Object.values(r.repos||{}).map((x:any)=>String(x.botId).toLowerCase())])
+        const s0=comm.settings||{},profiles=[...ids].map(id=>{const b=botList.bots.find((x:any)=>x.id.toLowerCase()===id),own=profileEdits.get(id)||{};const reviewType=own.reviewType||'comprehensive';return {botId:id,name:b?.name||'',reviewType,customType:own.customType||'',mode:own.mode||s0.mode||'direct',model:own.model??s0.model??'',effort:own.effort??s0.effort??'',rev:own.rev||s0.rev||1,label:({comprehensive:'綜合 PR 審核',security:'資安審核',logic:'程式邏輯審核',performance:'效能審核',architecture:'架構與維護性審核',testing:'測試品質審核'} as any)[reviewType]||own.customType||'自訂類型',short:({comprehensive:'綜合',security:'資安',logic:'邏輯',performance:'效能',architecture:'架構',testing:'測試'} as any)[reviewType]||'自訂',listed:!!b,paused:!!b?.paused,agent:b?.agent||'claude',currentName:b?.name||'',global:id===String(botList.selected||'').toLowerCase()}}).sort((x:any,y:any)=>Number(y.global)-Number(x.global))
+        return {...botList,saved:botList.saved??botList.selected??'',profiles}
+      }
+      if(name==='bot.select'){if(botList&&input.botId){botList={...botList,selected:input.botId};linked.add(String(input.botId).toLowerCase())}return {ok:true}}
+      if(name==='bot.link'){linked.add(String(input.botId).toLowerCase());profileEdits.set(String(input.botId).toLowerCase(),{reviewType:input.reviewType,customType:input.customType,mode:input.mode,rev:1});const b=botList.bots.find((x:any)=>x.id.toLowerCase()===String(input.botId).toLowerCase());return {ok:true,global:false,profile:{botId:input.botId,name:b?.name,currentName:b?.name}}}
+      if(name==='bot.unlink')return unlinkHook?unlinkHook(input):(linked.delete(String(input.botId).toLowerCase()),{ok:true,unlinked:true,moved:0,to:''})
       // v0.7.1 Bot routing: the same document the worker keeps (IDs only), per test.
       if(name==='botRouting.get')return {...JSON.parse(JSON.stringify(state.routing||{projects:{},repos:{}})),scope:'',loaded:true,error:'',warning:state.routingWarning||''}
       if(name==='botRouting.set'){if(state.routingFails)throw new Error('資料中心無法寫入');const r=state.routing||(state.routing={projects:{},repos:{}});if(input.level==='project'){if(input.botId)r.projects[input.projectId]=input.botId;else delete r.projects[input.projectId]}else{if(input.botId)r.repos[input.repoId]={projectId:input.projectId,botId:input.botId};else delete r.repos[input.repoId]}return {...JSON.parse(JSON.stringify(r)),scope:'',loaded:true,error:''}}
@@ -108,9 +118,11 @@ async function setup(opts:Opts={}){
       if(name==='clipboard.write'||name==='clipboard.writeSoulTemplate')return clipboard
       if(name==='dispatch.send')return sendReplies.shift()
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
-      if(name==='reviewHistory.digests')return reviews
+      if(name==='reviewHistory.digests')return typeof reviews==='function'?reviews(input):reviews
+      if(name==='dispatch.botStatus')return botStatus
       if(name==='dispatch.openChat')return {opened:true}
       if(name==='bot.settings')return comm.settings
+      if(name==='bot.update'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'Bot 設定已在其他地方變更，請重新讀取後再儲存。'}};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,reviewType:input.reviewType,customType:input.customType,rev:comm.settings.rev+1,origin:'user',explicit:true};return {ok:true,profile:comm.settings}}
       if(name==='bot.settings.set'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'派送設定已在其他地方變更，請重新讀取後再儲存。'},settings:comm.settings};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,rev:comm.settings.rev+1,origin:'user',explicit:true};return comm.settings}
       if(name==='bot.cli')return comm.cli
       if(name.startsWith('skills.')||name==='clipboard.writeSkillSnippet'){const r=opts.skills?.(name,input);if(r!==undefined)return await r}
@@ -134,7 +146,7 @@ async function setup(opts:Opts={}){
   const buttons=(root:any,text:string)=>[...root.querySelectorAll('button')].filter((b:any)=>b.textContent===text) as any[]
   // Requests that reach TFS, Orca or the worker's TFS state; v0.6.0 local settings saves (store.*) are not counted.
   const remoteCalls=()=>calls.filter(c=>!c.name.startsWith('store.')).length
-  return {win,dom,tick,emit,state,row,calls,remoteCalls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},setComm:(v:any)=>{comm={...comm,...v}},getComm:()=>comm,sendReplies,setDispatch:(v:any)=>{dispatch=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
+  return {win,dom,tick,emit,state,row,calls,remoteCalls,storage,layoutStore,layoutData,LBASE,complete,by,buttons,callsOf:(n:string)=>calls.filter(c=>c.name===n),setClipboard:(v:any)=>{clipboard=v},setBots:(v:any)=>{botList=v},setUnlinkHook:(v:any)=>{unlinkHook=v},linked,profileEdits,setComm:(v:any)=>{comm={...comm,...v}},getComm:()=>comm,sendReplies,setDispatch:(v:any)=>{dispatch=v},setBotStatus:(v:any)=>{botStatus=v},setReviews:(v:any)=>{reviews=v},setDetail:(v:any)=>{detail=v},setExtras:(v:any)=>{extras=v},setHistory:(v:any)=>{historyReply=v},setExtraHook:(v:any)=>{extraHook=v},setDetailHook:(v:any)=>{detailHook=v},setStatusHook:(v:any)=>{statusHook=v},close:()=>dom.window.close()}
 }
 
 test('DOM desktop Panel never opens a browser on startup or management navigation; TFS opens only on explicit click',async()=>{
@@ -281,14 +293,14 @@ test('DOM clear resets query range, projects, repositories, statuses and creator
 test('DOM Bot shortcut shows setup, chosen name and dispatch state without extra queries',async()=>{
  const t=await setup({introDismissed:true,bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
  try{
-  await t.complete();await t.tick(0);assert.equal(t.by('botSummary').textContent,'設定 Bot');assert.equal(t.by('botRelaySummary').textContent,'直接派送')
+  await t.complete();await t.tick(0);assert.equal(t.by('botSummary').textContent,'設定 Bot');assert.equal(t.by('botRelaySummary').textContent,'未設定')
   const queries=t.callsOf('view.query').length;t.by('botChip').click();await t.tick(0)
   assert.equal(t.by('botPanel').open,true);assert.equal(t.callsOf('view.query').length,queries)
   t.setBots({ok:true,bots:[{id:G(500),name:'審核專用 Bot',paused:false}],selected:G(500),relay:{running:false,pendingCreate:true}})
   t.by('reloadBots').click();await t.tick(0);await t.tick(0)
   // An unclear old relay record with no old request waiting is not a problem of the new dispatch.
   assert.equal(t.by('botSummary').textContent,'審核專用 Bot');assert.equal(t.by('botRelaySummary').textContent,'直接派送');assert.equal(t.by('botChip').classList.contains('attention'),false)
-  assert.match(t.by('botChip').title,/全域預設審核 Bot：審核專用 Bot\n派送：直接派送/)
+  assert.match(t.by('botChip').title,/全域預設審核 Bot：審核專用 Bot（綜合 PR 審核 · 直接派送）\n已關聯 1 個 Bot/)
   // Orca CLI without the needed features: said on the chip and in the card; never a fallback to the relay.
   const message='Orca CLI 缺少新版審核派送需要的功能：送出防重（--retry-request）。請更新 Orca（建議 1.4.305 以上）；TFS 查詢不受影響。'
   t.setComm({cli:{...t.getComm().cli,caps:{...t.getComm().cli.caps,ok:false,features:{...t.getComm().cli.caps.features,retryRequest:false},missing:['送出防重（--retry-request）'],message}}})
@@ -745,7 +757,7 @@ test('DOM send to Bot: confirmation, Bot state apart from TFS state, delivered i
   t.sendReplies.push({state:'confirm',reasons:['Bot 已有 1 個「PR 1 Code Review」chat'],entry:null})
   t.sendReplies.push({state:'accepted',entry:{prKey:key,state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',messageId:'msg_1',chatId:'c1',sha:'b'.repeat(40),replies:[]}})
   t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
-  assert.equal(JSON.stringify(t.callsOf('dispatch.send')[0].input),JSON.stringify({key,botId:G(500),confirm:false,settingsRev:1}))
+  assert.equal(JSON.stringify(t.callsOf('dispatch.send')[0].input),JSON.stringify({key,botId:G(500),manual:false,confirm:false,settingsRev:1}))
   assert.equal(t.by('rows').textContent.includes('Bot 已有 1 個'),true)
   t.buttons(t.by('rows'),'仍要送出')[0].click();await t.tick(0)
   assert.equal(t.callsOf('dispatch.send')[1].input.confirm,true)
@@ -1001,7 +1013,7 @@ test('DOM review chat: reminder note, Bot 回報逾時, late real result and one
   assert.ok(link,'the review badge is a chat link once the record has a chat');assert.equal(link.getAttribute('aria-label').includes('開啟審核 chat'),true)
   const details=t.callsOf('pr.detail').length
   link.click();await t.tick(0)
-  assert.equal(JSON.stringify(t.callsOf('dispatch.openChat').map(c=>c.input)),JSON.stringify([{key}]))
+  assert.equal(JSON.stringify(t.callsOf('dispatch.openChat').map(c=>c.input)),JSON.stringify([{key,botId:entry.botId}]))
   assert.equal(t.callsOf('pr.detail').length,details)
   t.setDispatch({[key]:{...entry,watch:{state:'ended',alerts:1,lastAlertAt:at,lastAlertKind:'ended',timedOutAt:null},replies:[...reviewing,{id:'system-timeout-'+requestId,requestId,phase:'failed',system:'timeout',body:'Bot 回報逾時：提醒後 60 分鐘仍沒有最終結果。'}]}})
   await t.tick(20001)
@@ -2445,20 +2457,21 @@ test('Bot routing: project and repository Bots in headers, rows and detail; anot
  try{
   t.state.routing={projects:{[G(1)]:G(501)},repos:{[G(12)]:{projectId:G(1),botId:G(500)}}}
   await t.emit('botRouting.changed',{...t.state.routing,scope:'',loaded:true,error:''})
+  t.by('reloadBots').click();await t.tick(0)  // the worker lists 資安審核 as associated (the routing names it)
   await t.complete()
-  const pchip=groupEl(t,'p:'+G(1)).querySelector('.gbot');assert.equal(pchip.textContent,'資安審核');assert.ok(pchip.classList.contains('other'))
-  const rchip=groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot');assert.equal(rchip.textContent,'PR 審核','repository with its own Bot')
+  const pchip=groupEl(t,'p:'+G(1)).querySelector('.gbot');assert.equal(pchip.querySelector('.gbotname').textContent,'資安審核');assert.equal(pchip.classList.contains('bad'),false)
+  const rchip=groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot');assert.equal(rchip.querySelector('.gbotname').textContent,'PR 審核','repository with its own Bot')
   assert.equal(groupEl(t,'r:'+G(1)+'/'+G(11)).querySelector('.gbot'),null,'a repository inheriting its project shows no chip')
-  // web (G11) inherits the project: 資安審核, not the global Bot → not sendable, said so.
-  const r1=rowEl(t,1),m1=r1.querySelector('.rbot');assert.ok(m1.classList.contains('own')&&m1.classList.contains('other'));assert.match(m1.title,/資安審核（專案指定）/)
-  const s1=t.buttons(r1,'送審')[0];assert.equal(s1.disabled,true);assert.match(s1.title,/尚未支援派送/)
+  // web (G11) inherits the project: v0.8.0 it goes to 資安審核 (an associated Bot), with that Bot's own settings.
+  const r1=rowEl(t,1),m1=r1.querySelector('.rbot');assert.ok(m1.classList.contains('own'));assert.match(m1.title,/資安審核（專案指定）/)
+  const s1=t.buttons(r1,'送審')[0];assert.equal(s1.disabled,false);assert.match(s1.title,/送給「資安審核」審核/)
   // api (G12) names the global Bot itself: sendable.
   const r2=rowEl(t,2);assert.match(r2.querySelector('.rbot').title,/PR 審核（存放庫指定）/);assert.equal(t.buttons(r2,'送審')[0].disabled,false)
   // Detail says the same as the row, apart from the history's actual Bot.
   r1.querySelector('.title').click();await t.tick(0)
-  const dr=t.by('detailContent').querySelector('.droute');assert.match(dr.textContent,/預計審核 Bot：資安審核（專案指定）/);assert.match(dr.textContent,/尚未支援派送/)
+  const dr=t.by('detailContent').querySelector('.droute');assert.match(dr.textContent,/預設審核 Bot：資安審核（專案指定）/)
   assert.match(dr.title,/實際審核的 Bot/)
-  const dsend=t.by('detailContent').querySelector('.detailactions button');assert.equal(dsend.textContent,'尚未支援派送');assert.equal(dsend.disabled,true)
+  const dsend=t.by('detailContent').querySelector('.detailactions button');assert.equal(dsend.textContent,'送 Bot 審核');assert.equal(dsend.disabled,false)
   assert.equal(t.callsOf('dispatch.send').length,0,'nothing was sent')
  }finally{t.close()}
 })
@@ -2475,7 +2488,7 @@ test('Bot routing: changing the global Bot updates inheriting rows only; restore
   // Renamed in Orca: same ID, new name everywhere.
   t.setBots({...TWO_BOTS,selected:G(501),bots:TWO_BOTS.bots.map(b=>b.id===G(502)?{...b,name:'效能審核 v2'}:b)})
   t.by('reloadBots').click();await t.tick(0)
-  assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot').textContent,'效能審核 v2')
+  assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbotname').textContent,'效能審核 v2')
   // Deleted in Orca: flagged, not sendable.
   t.setBots({...TWO_BOTS,selected:G(501),bots:TWO_BOTS.bots.filter(b=>b.id!==G(502))})
   t.by('reloadBots').click();await t.tick(0)
@@ -2493,7 +2506,10 @@ test('Bot page: project → repository tree sets, shows and restores inheritance
  try{
   await t.complete()
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0);await t.tick(0)
-  assert.equal(t.by('botCardTitle').textContent,'全域預設 Bot')
+  assert.equal(t.by('botCardTitle').textContent,'審核 Bot')
+  // v0.8.0: only associated Bots can be chosen for a project or repository.
+  assert.deepEqual([...t.win.document.querySelector('#routingList select')?.options||[]].map((o:any)=>o.value).slice(1),[G(500)])
+  t.linked.add(G(501));t.by('reloadBots').click();await t.tick(0)
   assert.equal(t.by('routingState').textContent,'全部繼承全域')
   const projects=()=>[...t.by('routingList').querySelectorAll(':scope>li.rtproj')] as any[]
   assert.deepEqual(projects().map(li=>li.querySelector('.rtlabel').textContent),['DEMO-001','DEMO-002'])
@@ -2503,7 +2519,8 @@ test('Bot page: project → repository tree sets, shows and restores inheritance
   // Project Bot.
   const sel=p1().querySelector('select');sel.value=G(501);sel.dispatchEvent(new t.win.Event('change'));await t.tick(0)
   assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('botRouting.set').at(-1)?.input)),{level:'project',projectId:G(1),repoId:'',botId:G(501)})
-  assert.match(p1().querySelector('.rtline').textContent,/個別指定.*資安審核.*尚未支援派送/)
+  assert.match(p1().querySelector('.rtline').textContent,/個別指定.*資安審核.*綜合/)
+  assert.equal(p1().querySelector('.rtline .rtwarn'),null)
   assert.equal(t.by('routingState').textContent,'個別指定 1')
   // Expand: repositories inherit the project.
   p1().querySelector('.rttoggle').click();await t.tick(0)
@@ -2517,7 +2534,7 @@ test('Bot page: project → repository tree sets, shows and restores inheritance
   assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('botRouting.set').at(-1)?.input)),{level:'repo',projectId:G(1),repoId:G(12),botId:G(500)})
   assert.match(api().querySelector('.rtline').textContent,/個別指定.*PR 審核/)
   // The list follows at once.
-  await t.complete();assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot').textContent,'PR 審核')
+  await t.complete();assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbotname').textContent,'PR 審核')
   // Restore inheritance of the repository, then of the project.
   t.buttons(api(),'恢復繼承')[0].click();await t.tick(0)
   assert.equal(t.callsOf('botRouting.set').at(-1)?.input.botId,null);assert.match(api().querySelector('.rtline').textContent,/繼承專案/)
@@ -2587,7 +2604,7 @@ test('v0.7.2 通訊與派送：派送方式、Agent、Model／Effort（可不選
   t.by('commEffort').value='low';t.by('commEffort').dispatchEvent(new t.win.Event('change'))
   assert.equal(t.by('commSave').disabled,false)
   t.by('commSave').click();await t.tick(0);await t.tick(0)
-  assert.equal(JSON.stringify(t.callsOf('bot.settings.set')[0].input),JSON.stringify({rev:1,mode:'direct',model:'claude-sonnet-5-5',effort:'low'}))
+  assert.equal(JSON.stringify(t.callsOf('bot.update')[0].input),JSON.stringify({botId:G(500),rev:1,mode:'direct',model:'claude-sonnet-5-5',effort:'low',reviewType:'comprehensive',customType:''}))
   assert.match(t.by('commSaveStatus').textContent,/已儲存/);assert.match(t.by('commCurrent').textContent,/Model claude-sonnet-5-5 · Effort low · 設定版本 2/)
   // The next send carries the revision the panel showed.
   t.sendReplies.push({state:'accepted',entry:null})
@@ -2599,13 +2616,13 @@ test('v0.7.2 通訊與派送：派送方式、Agent、Model／Effort（可不選
   radio('home').checked=true;radio('home').dispatchEvent(new t.win.Event('change'))
   assert.equal(t.by('commModelRow').hidden,true)
   t.by('commSave').click();await t.tick(0);await t.tick(0)
-  assert.equal(JSON.stringify(t.callsOf('bot.settings.set')[1].input),JSON.stringify({rev:2,mode:'home',model:'',effort:''}))
+  assert.equal(JSON.stringify(t.callsOf('bot.update')[1].input),JSON.stringify({botId:G(500),rev:2,mode:'home',model:'',effort:'',reviewType:'comprehensive',customType:''}))
   assert.equal(t.by('commState').textContent,'Home Chat 主控')
   // Changed elsewhere meanwhile: refused, and the panel shows the stored settings again.
   t.setComm({settings:{...t.getComm().settings,mode:'direct',rev:7}})
   radio('direct').checked=true;radio('direct').dispatchEvent(new t.win.Event('change'))
   t.by('commSave').click();await t.tick(0);await t.tick(0)
-  assert.match(t.by('commSaveStatus').textContent,/未儲存：派送設定已在其他地方變更/)
+  assert.match(t.by('commSaveStatus').textContent,/未儲存：Bot 設定已在其他地方變更/)
   assert.match(t.by('commCurrent').textContent,/設定版本 7/)
  }finally{t.close()}
 })
@@ -2788,4 +2805,362 @@ test('v0.7.3 審核 Bot 頁：每張卡片可依標題收合；預設展開全�
   assert.equal(n.by('botGuide').open,true,'no usable Bot: the guide opens by itself')
   assert.ok(n.by('botGuide').classList.contains('attention'))
  }finally{n.close()}
+})
+
+// ---- v0.8.0 multi-Bot: split send button, one-off choice, confirm choices, history filters, Bot management ----
+const twoLinked=async(t:any)=>{t.linked.add(G(501));t.profileEdits.set(G(501),{reviewType:'security',rev:1});t.by('reloadBots').click();await t.tick(0);await t.tick(0);await t.complete();await t.tick(0)}
+const caretOf=(t:any,id:number)=>rowEl(t,id).querySelector('.sendcaret') as any
+const menuItems=(t:any)=>[...t.win.document.querySelectorAll('.sendmenu .smitem')] as any[]
+
+test('v0.8.0 split button: one Bot keeps the plain button; several Bots add a menu whose choice never sends',async()=>{
+ const one=await setup({introDismissed:true})
+ try{await one.complete();assert.equal(one.by('rows').querySelectorAll('.sendcaret').length,0,'a single Bot user sees no menu')}finally{one.close()}
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await twoLinked(t)
+  const caret=caretOf(t,1);assert.ok(caret,'several associated Bots: a menu next to the send button')
+  assert.equal(caret.getAttribute('aria-haspopup'),'menu');assert.match(caret.title,/目前：PR 審核，預設/)
+  caret.click();await t.tick(0)
+  const menu=t.win.document.querySelector('.sendmenu');assert.equal(menu.hidden,false)
+  const items=menuItems(t);assert.deepEqual(items.map(i=>i.querySelector('.smname').textContent),['PR 審核','資安審核'])
+  assert.match(items[0].textContent,/全域預設/);assert.equal(items[1].querySelector('.smtype').textContent,'資安')
+  assert.match(menu.textContent,/選擇後仍需按送審按鈕/)
+  items[1].click();await t.tick(0);await t.tick(0)
+  assert.equal(menu.hidden,true);assert.equal(t.callsOf('dispatch.send').length,0,'choosing a Bot sends nothing')
+  assert.ok(caretOf(t,1).classList.contains('picked'));assert.match(caretOf(t,1).title,/資安審核，本次指定/)
+  assert.equal(caretOf(t,2).classList.contains('picked'),false,'other PRs keep their default')
+  assert.equal(t.callsOf('bot.select').length+t.callsOf('botRouting.set').length+t.callsOf('bot.update').length,0,'no default changed')
+  // The menu offers 恢復預設 while a choice is made.
+  caretOf(t,1).click();await t.tick(0)
+  const reset=t.win.document.querySelector('.sendmenu .smitem.reset');assert.match(reset.textContent,/恢復預設（PR 審核）/)
+  reset.click();await t.tick(0);await t.tick(0);assert.equal(caretOf(t,1).classList.contains('picked'),false)
+  // Escape closes the menu without choosing.
+  caretOf(t,1).click();await t.tick(0)
+  t.win.document.querySelector('.sendmenu').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await t.tick(0)
+  assert.equal(t.win.document.querySelector('.sendmenu').hidden,true);assert.equal(caretOf(t,1).classList.contains('picked'),false)
+ }finally{t.close()}
+})
+
+test('v0.8.0 one-off Bot: sent as a manual choice once; a failure keeps it (no automatic resend); success and switching PRs restore the default',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await twoLinked(t)
+  const key=t.state.rows[0].key,pick=async()=>{caretOf(t,1).click();await t.tick(0);menuItems(t)[1].click();await t.tick(0);await t.tick(0)}
+  await pick()
+  // The row shows the chosen Bot on the send button: its mark (same as in the menu and on results) and its name.
+  const sb=()=>rowEl(t,1).querySelector('[data-send]') as any
+  assert.ok(sb().classList.contains('picked'));assert.equal(sb().querySelector('.botmark').textContent,'資')
+  assert.equal(sb().querySelector('.slong').textContent,'送「資安審核」');assert.equal(sb().querySelector('.sshort').textContent,'送審')
+  assert.ok(rowEl(t,1).querySelector('.sendgroup').classList.contains('picked'))
+  assert.equal(rowEl(t,2).querySelector('[data-send] .botmark'),null,'other PRs show their default')
+  t.sendReplies.push({state:'error',error:{code:'bot_paused',message:'本次指定的 Bot「資安審核」已暫停，未送出。'}})
+  sb().click();await t.tick(0);await t.tick(0)
+  const first=t.callsOf('dispatch.send')[0].input
+  assert.equal(first.botId,G(501));assert.equal(first.manual,true);assert.equal(first.key,key)
+  assert.match(t.by('rows').textContent,/已暫停，未送出/)
+  assert.ok(caretOf(t,1).classList.contains('picked'),'the choice stays after a failure, to check and retry')
+  await t.tick(30000);assert.equal(t.callsOf('dispatch.send').length,1,'never resent by itself')
+  t.sendReplies.push({state:'accepted',entry:{prKey:key,state:'accepted',botId:G(501),botName:'資安審核',at:'2026-12-12T10:00:00Z',chatId:'c1',sha:'a'.repeat(40),replies:[]}})
+  assert.equal(sb().querySelector('.botmark').textContent,'資','still shown after a failure');assert.match(sb().textContent,/重送/)
+  sb().click();await t.tick(0);await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send')[1].input.botId,G(501))
+  assert.equal(caretOf(t,1).classList.contains('picked'),false,'sent: the next request uses the default again');assert.equal(sb().querySelector('.botmark'),null)
+  // A choice on one PR is dropped when another PR is opened.
+  caretOf(t,2).click();await t.tick(0);menuItems(t)[1].click();await t.tick(0);await t.tick(0)
+  assert.ok(caretOf(t,2).classList.contains('picked'))
+  rowEl(t,1).querySelector('.title').click();await t.tick(0);await t.tick(0)
+  assert.equal(caretOf(t,2).classList.contains('picked'),false,'switching PRs clears the one-off choice')
+  // The detail lists the default Bot with its source and type; a choice there shows 本次指定 with 恢復預設.
+  const dc=t.by('detailContent').querySelector('.sendcaret');dc.click();await t.tick(0);menuItems(t)[1].click();await t.tick(0);await t.tick(0)
+  const dr=t.by('detailContent').querySelector('.droute');assert.match(dr.textContent,/預設審核 Bot：PR 審核（繼承全域預設）/);assert.match(dr.textContent,/本次指定/)
+  t.buttons(dr,'恢復預設')[0].click();await t.tick(0);await t.tick(0)
+  assert.equal(/本次指定/.test(t.by('detailContent').querySelector('.droute').textContent),false)
+ }finally{t.close()}
+})
+
+test('v0.8.0 another Bot reviewed this PR: the person chooses re-review or a new review; the choice goes with the request',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await twoLinked(t)
+  const key=t.state.rows[0].key,BASIS='00000000-0000-4000-8000-000000000777'
+  t.sendReplies.push({state:'confirm',reasons:['「PR 審核」已審核過這個 PR（綜合 PR 審核）。'],choices:[{basis:BASIS,label:'接續複審',hint:'同類型'},{basis:'none',label:'建立新審核',hint:''}],bot:{id:G(501),name:'資安審核',label:'資安審核'},entry:null})
+  t.sendReplies.push({state:'accepted',entry:{prKey:key,state:'accepted',botId:G(500),botName:'PR 審核',at:'2026-12-12T10:00:00Z',chatId:'c1',sha:'a'.repeat(40),replies:[]}})
+  t.buttons(rowEl(t,1),'送審')[0].click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('rows').textContent,/已審核過這個 PR/)
+  assert.equal(t.buttons(t.by('rows'),'仍要送出').length,0,'choices replace the plain confirmation')
+  t.buttons(t.by('rows'),'接續複審')[0].click();await t.tick(0);await t.tick(0)
+  const second=t.callsOf('dispatch.send')[1].input;assert.equal(second.confirm,true);assert.equal(second.basis,BASIS)
+ }finally{t.close()}
+})
+
+test('v0.8.0 history: filters by Bot / type / round / outcome / version go to the worker; entries show Bot, type, round, commit and severity counts',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  const web=t.state.rows[0].web
+  const it=(n:number,extra:any={})=>({...view({requestId:'00000000-0000-4000-8000-00000000010'+n,prUrl:web,sentAt:'2026-12-0'+n+'T01:00:00Z'}),ordinal:n,outcome:'completed',botKnown:true,...extra})
+  t.setHistory({prUrl:web,total:3,all:3,filtered:false,completed:3,running:0,incomplete:0,offset:0,limit:10,trends:[],
+    facets:{bots:[{key:G(500),label:'PR 審核',count:2},{key:'unknown',label:'未知 Bot',count:1}],types:[{key:'comprehensive',label:'綜合 PR 審核',count:1},{key:'security',label:'資安審核',count:1},{key:'legacy',label:'未分類（舊版歷程）',count:1}],rounds:[{key:'review',label:'審核',count:2},{key:'rereview',label:'複審',count:1}]},
+    items:[it(3,{botName:'資安',scopeLabel:'資安審核',scopeType:'security',round:'rereview',reviewKind:'rereview',reviewedSourceSha:'d'.repeat(40),counts:{critical:0,high:2,medium:1,low:0},total:3,comm:2,dispatchMode:'direct',agent:'codex',model:'',effort:'',routeSource:'manual',basisRequestId:'00000000-0000-4000-8000-000000000101'}),
+      it(2,{scopeLabel:'綜合 PR 審核',scopeType:'comprehensive',round:'initial'}),it(1,{botId:'',botName:'',botKnown:false,legacy:true,scopeLabel:null,round:null})]})
+  await openFirst(t)
+  const hist=()=>sec(t,'history').querySelector('details.dhist');toggle(hist());await t.tick(0);await t.tick(0)
+  const sels=[...sec(t,'history').querySelectorAll('.hfsel')] as any[]
+  assert.deepEqual(sels.map(s=>s.getAttribute('aria-label')),['Bot','類型','審核／複審','結果','版本'])
+  assert.deepEqual([...sels[0].options].map((o:any)=>o.textContent),['Bot：全部','PR 審核（2）','未知 Bot（1）'])
+  const heads=[...sec(t,'history').querySelectorAll('.hentry summary')].map((s:any)=>s.textContent)
+  assert.match(heads[0],/資安.*資安審核.*複審/);assert.match(heads[0],/dddddddd/);assert.match(heads[0],/嚴重 0.*高 2.*中 1.*低 0/)
+  assert.match(heads[2],/未知 Bot.*舊版歷程/)
+  const before=t.callsOf('reviewHistory.detail').length
+  sels[1].value='security';sels[1].dispatchEvent(new t.win.Event('change'));await t.tick(0);await t.tick(0)
+  const req=t.callsOf('reviewHistory.detail').slice(before)[0].input;assert.equal(JSON.stringify(req.filter),JSON.stringify({type:'security'}))
+  assert.match(sec(t,'history').textContent,/符合篩選 3 筆，共 3 筆/);assert.equal(/符合篩選 (true|false)/.test(sec(t,'history').textContent),false)
+  // An entry lists what was recorded: type, round, mode, Agent, Model (Orca 預設 when none), the basis.
+  const d=sec(t,'history').querySelector('.hentry details');toggle(d);await t.tick(0)
+  const facts=([...sec(t,'history').querySelectorAll('.hentry .rt-facts')].at(-1) as any).textContent
+  assert.match(facts,/審核類型資安審核/);assert.match(facts,/審核／複審複審/);assert.match(facts,/Agentcodex/);assert.match(facts,/ModelOrca 預設/);assert.match(facts,/複審依據/)
+ }finally{t.close()}
+})
+
+test('v0.8.0 Bot management: associated Bots listed with type, mode and Model; unlinking a used Bot lists where and asks (inherit / reassign / cancel)',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await twoLinked(t)
+  t.by('botChip').click();await t.tick(0);await t.tick(0)
+  const items=()=>[...t.by('botProfiles').querySelectorAll('.bprof')] as any[]
+  assert.equal(items().length,2)
+  assert.match(items()[0].textContent,/PR 審核.*全域預設.*綜合 PR 審核/);assert.match(items()[0].textContent,/Model Orca 預設/)
+  const sec2=items().find(li=>/資安審核/.test(li.querySelector('.bpname').textContent))
+  t.setUnlinkHook((input:any)=>input.resolution?{ok:true,unlinked:true,moved:1,to:input.to||''}:{ok:false,count:1,refs:{global:false,scopes:[{scope:'x',projects:[G(1)],repos:[]}]},error:{code:'bot_in_use',message:'「資安審核」仍被 1 個地方使用。請選擇處理方式。'}})
+  t.buttons(sec2,'解除關聯')[0].click();await t.tick(0)
+  const armed=items().find(li=>/資安審核/.test(li.querySelector('.bpname').textContent))
+  assert.equal(t.callsOf('bot.unlink').length,0,'the first press only arms');t.buttons(armed,'確認解除關聯')[0].click();await t.tick(0);await t.tick(0)
+  const box=t.by('botProfiles').querySelector('.bpunlink');assert.ok(box,'the impact is listed')
+  assert.match(box.textContent,/仍被 1 個地方使用/);assert.match(box.textContent,/專案：/);assert.match(box.textContent,/不會自動改送其他 Bot/)
+  assert.ok(t.buttons(box,'改為繼承上一層')[0]);assert.ok(t.buttons(box,'改指定並解除')[0]);t.buttons(box,'取消')[0].click();await t.tick(0)
+  assert.equal(t.by('botProfiles').querySelector('.bpunlink'),null);assert.equal(t.callsOf('bot.unlink').length,1)
+  t.buttons(items().find(li=>/資安審核/.test(li.querySelector('.bpname').textContent)),'解除關聯')[0].click();await t.tick(0)
+  t.buttons(items().find(li=>/資安審核/.test(li.querySelector('.bpname').textContent)),'確認解除關聯')[0].click();await t.tick(0);await t.tick(0)
+  t.buttons(t.by('botProfiles').querySelector('.bpunlink'),'改指定並解除')[0].click();await t.tick(0);await t.tick(0)
+  const last=t.callsOf('bot.unlink').at(-1)!.input;assert.deepEqual({r:last.resolution,to:last.to},{r:'reassign',to:G(500)})
+ }finally{t.close()}
+})
+
+test('v0.8.0 chosen Bot: the badge, its card and the button show that Bot\'s own record and history (never 結論未取得 beside another Bot\'s result)',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  const r1=t.state.rows[0],key=r1.key,src='a'.repeat(40),tgt='b'.repeat(40)
+  t.state.rows[0]={...r1,sourceCommit:src,targetCommit:tgt}
+  const rid=(n:number)=>'00000000-0000-4000-8000-0000000009'+String(n).padStart(2,'0')
+  const task=(bot:string,name:string,n:number,at:string)=>({comm:2,requestId:rid(n),prKey:key,prUrl:r1.web,botId:bot,botName:name,state:'accepted',task:'completed',at,updatedAt:at,savedAt:at,sha:src,targetSha:tgt,chatMode:'review',chatId:'c'+n,replies:[]})
+  const dg=(bot:string,name:string,n:number,extra:any)=>({botId:bot,prUrl:r1.web,latest:{sourceSha:src,targetSha:tgt},current:view({requestId:rid(n),botId:bot,botName:name,prUrl:r1.web,reviewedSourceSha:src,reviewedTargetSha:tgt,sentSourceSha:src,sentTargetSha:tgt,...extra}),lastValid:null,reviewCount:1,others:[]})
+  // The PR's newest request is the default Bot's (需要修正); the security Bot finished an earlier one (審核通過).
+  t.setDispatch({[key]:task(G(500),'PR 審核',2,'2026-12-12T11:24:27Z')})
+  t.setBotStatus({[key]:task(G(501),'資安審核',1,'2026-12-12T11:21:01Z')})
+  let withSecurity=true
+  t.setReviews((input:any)=>{const b=input.bots?.[key];return b===G(501)?(withSecurity?{[key]:dg(G(501),'資安審核',1,PASS)}:{}):{[key]:dg(G(500),'PR 審核',2,{})}})
+  await twoLinked(t)
+  const badge=()=>rowEl(t,1).querySelector('.badge.review') as any,sb=()=>rowEl(t,1).querySelector('[data-send]') as any
+  assert.match(badge().textContent,/需要修正/);assert.equal(badge().querySelector('.botmark'),null,'the default Bot\'s own result')
+  caretOf(t,1).click();await t.tick(0);menuItems(t)[1].click();await t.tick(0);await t.tick(0);await t.tick(0)
+  const asked=t.callsOf('dispatch.botStatus').at(-1)!.input
+  assert.equal(JSON.stringify(asked.items),JSON.stringify([{key,botId:G(501)}]))
+  assert.equal(t.callsOf('reviewHistory.digests').at(-1)!.input.bots[key],G(501),'the digest of the chosen Bot')
+  assert.match(badge().textContent,/審核通過/);assert.equal(/結論未取得/.test(badge().textContent),false)
+  assert.equal(badge().querySelector('.botmark').textContent,'資')
+  assert.equal(sb().querySelector('.botmark').textContent,'資');assert.match(sb().textContent,/審核完成/)
+  // 開啟審核 chat from the badge opens the chosen Bot's chat.
+  badge().click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.openChat').at(-1)!.input.botId,G(501))
+  // Its result not read yet (history still saving or on its way): 審核完成, never 結論未取得.
+  withSecurity=false;caretOf(t,1).click();await t.tick(0);t.win.document.querySelector('.sendmenu .smitem.reset').click();await t.tick(0);await t.tick(0)
+  caretOf(t,1).click();await t.tick(0);menuItems(t)[1].click();await t.tick(0);await t.tick(0);await t.tick(0)
+  assert.match(badge().textContent,/審核完成/);assert.equal(/結論未取得/.test(badge().textContent),false)
+  // Back to the default: the PR's newest request and its own result again.
+  caretOf(t,1).click();await t.tick(0);t.win.document.querySelector('.sendmenu .smitem.reset').click();await t.tick(0);await t.tick(0);await t.tick(0)
+  assert.match(badge().textContent,/需要修正/);assert.equal(badge().querySelector('.botmark'),null)
+ }finally{t.close()}
+})
+
+test('v0.8.0 another Bot\'s result: one round mark (type initial, colour per Bot, ? when not associated) instead of a text prefix; the card names the Bot',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  const [r1,r2,r3]=t.state.rows
+  const dg=(r:any,bot:string,name:string)=>({botId:bot,prUrl:r.web,latest:{sourceSha:'a'.repeat(40),targetSha:'b'.repeat(40)},current:view({requestId:'00000000-0000-4000-8000-0000000009'+r.id+'0',botId:bot,botName:name,prUrl:r.web,reviewedSourceSha:'a'.repeat(40),reviewedTargetSha:'b'.repeat(40),conclusion:'passed',issues:[],counts:{critical:0,high:0,medium:0,low:0},total:0}),lastValid:null,reviewCount:1})
+  t.setReviews({[r1.key]:dg(r1,G(501),'資安審核'),[r2.key]:dg(r2,G(502),'效能審核（名稱很長很長的審核 Bot）'),[r3.key]:dg(r3,G(500),'PR 審核')})
+  await twoLinked(t)
+  const b1=rowEl(t,1).querySelector('.badge.review'),m1=b1.querySelector('.botmark')
+  assert.ok(b1.classList.contains('foreign'));assert.equal(m1.textContent,'資');assert.notEqual(m1.dataset.tone,'slate')
+  assert.equal(/資安·|其他 Bot/.test(b1.textContent),false,'no text prefix')
+  assert.match(b1.getAttribute('aria-label'),/Bot「資安審核」（資安審核）的結果/)
+  const m2=rowEl(t,2).querySelector('.badge.review .botmark');assert.equal(m2.textContent,'?');assert.equal(m2.dataset.tone,'slate','a Bot that is not associated')
+  assert.equal(rowEl(t,3).querySelector('.badge.review .botmark'),null,'the default Bot\'s own result carries no mark')
+ }finally{t.close()}
+})
+
+// ---- v0.8.0 shared Skill guide: first-run setup, linking a Bot, the first-send reminder --------------------------------
+/** A fake worker for skills.status / skills.apply: one state per Bot; apply can be held to test what is locked meanwhile. */
+function skillWorld(states:Record<string,string>,o:{agent?:string;hold?:boolean;fail?:string}={}){
+ const applied:any[]=[];let release:(()=>void)|null=null
+ const info=(id:string)=>{const st=states[id]||'not_installed',installed=st!=='not_installed';return {ok:true,botId:id,name:'',agent:o.agent||'claude',busy:0,installing:false,official:{version:'1.1.0'},status:{state:st,message:st==='modified'?'檔案內容與安裝時的版本清單不同（SKILL.md）。':'',installedVersion:installed?(st==='update_available'?'1.0.0':'1.1.0'):null,availableVersion:'1.1.0',access:installed?{claude:{state:'available',via:'link',message:''},codex:{state:'missing',via:'',message:''}}:{claude:{state:'missing',via:'',message:''},codex:{state:'missing',via:'',message:''}}}}}
+ const handler=(name:string,input:any)=>{
+  if(name==='skills.status')return info(String(input.botId).toLowerCase())
+  if(name==='skills.apply')return (async()=>{applied.push(JSON.parse(JSON.stringify(input)));if(o.hold)await new Promise<void>(r=>{release=r});const it=input.items[0];if(o.fail)return {ok:true,results:[{botId:it.botId,ok:false,code:o.fail,message:'這個 Bot 還有 1 個進行中的審核任務；請在任務結束後再安裝。未變更。'}],succeeded:0,unchanged:0,failed:1};states[it.botId]='current';return {ok:true,results:[{botId:it.botId,ok:true,code:'installed',message:'已安裝 1.1.0。已開啟的 Chat 需要開新 Chat 才會載入新版。'}],succeeded:1,unchanged:0,failed:0}})()
+  if(name==='skills.list')return {ok:true,official:{name:'tfspr-review',version:'1.1.0',schemaVersion:2},states:{},bots:[],soulSnippet:'x'}
+  return undefined
+ }
+ return {handler,applied,release:()=>release?.()}
+}
+
+test('首次設定（v0.8.0）：選擇未安裝 Skill 的 Bot 會自動檢查並說明用途；一鍵安裝期間鎖住完成，安裝後重新檢查完整性與 Agent 可讀取',async()=>{
+ const w=skillWorld({},{hold:true})
+ const t=await setup({...FRESH,skills:w.handler,bots:{ok:true,bots:[{id:G(500),name:'審核助手',paused:false}],selected:'',relay:{running:false}}})
+ try{
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  t.by('wzNext').click();await t.tick(0);assert.equal(wzStep(t),3)
+  assert.equal(t.by('wzSkill').hidden,true,'no Bot chosen: nothing checked');assert.equal(t.callsOf('skills.status').length,0)
+  assert.equal(t.by('wzSteps').children.length,3,'still three steps')
+  t.by('wzBot').value=G(500);t.by('wzBot').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.equal(t.callsOf('skills.status').at(-1)?.input.botId,G(500))
+  const box=t.by('wzSkill');assert.equal(box.hidden,false);assert.match(box.textContent,/尚未安裝共用審核 Skill/);assert.match(box.textContent,/送審協議與結構化回報格式/)
+  assert.match(box.textContent,/也可以暫不安裝/)
+  t.buttons(box,'安裝 Skill 1.1.0')[0].click();await t.tick(0)
+  assert.deepEqual(w.applied[0],{items:[{botId:G(500),expect:'not_installed',confirm:false}]})
+  for(const id of ['wzNext','wzBack','wzLater'])assert.equal(t.by(id).disabled,true,id+' locked while installing')
+  assert.equal(t.by('dismissIntro').disabled,true);assert.ok(t.buttons(box,'安裝中…').length)
+  t.buttons(box,'安裝中…')[0].click();await t.tick(0);assert.equal(w.applied.length,1,'no second install')
+  w.release();await t.tick(0);await t.tick(0)
+  assert.equal(t.callsOf('skills.status').at(-1)?.input.fresh,true,'checked again after installing')
+  assert.match(box.textContent,/已安裝 1\.1\.0（最新版本，檔案完整）/);assert.match(box.textContent,/Claude 可讀取（連結）/);assert.match(box.textContent,/已安裝 1\.1\.0。已開啟的 Chat/)
+  assert.equal(box.dataset.state,'ok');assert.equal(t.by('wzNext').disabled,false)
+  t.by('wzNext').click();await t.tick(0)
+  assert.equal(t.callsOf('bot.select').at(-1)?.input.botId,G(500));assert.equal(t.by('onboarding').hidden,true);assert.equal(t.storage.get('setup.v1')?.completed,true)
+ }finally{t.close()}
+})
+
+test('首次設定（v0.8.0）：可略過 Skill 安裝直接完成，也可不設定 Bot；安裝失敗顯示實際原因',async()=>{
+ const w=skillWorld({},{fail:'bot_busy'})
+ const t=await setup({...FRESH,skills:w.handler,bots:{ok:true,bots:[{id:G(500),name:'審核助手',paused:false}],selected:'',relay:{running:false}}})
+ try{
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  t.by('wzNext').click();await t.tick(0)
+  t.by('wzBot').value=G(500);t.by('wzBot').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  t.buttons(t.by('wzSkill'),'安裝 Skill 1.1.0')[0].click();await t.tick(0);await t.tick(0)
+  assert.match(t.by('wzSkill').textContent,/安裝失敗：這個 Bot 還有 1 個進行中的審核任務/)
+  // Back to "no Bot": the guide goes away; 稍後設定 finishes without a Bot and without installing anything.
+  t.by('wzBot').value='';t.by('wzBot').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.equal(t.by('wzSkill').hidden,true)
+  t.by('wzLater').click();await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,true);assert.equal(t.callsOf('bot.select').length,0);assert.equal(w.applied.length,1)
+ }finally{t.close()}
+ // Skipping the Skill: choose the Bot and finish; nothing is installed.
+ const w2=skillWorld({})
+ const t2=await setup({...FRESH,skills:w2.handler,bots:{ok:true,bots:[{id:G(500),name:'審核助手',paused:false}],selected:'',relay:{running:false}}})
+ try{
+  typeConn(t2,'https://tfs.example.com/tfs/DefaultCollection');t2.by('wzNext').click();await t2.tick(0)
+  t2.by('wzNext').click();await t2.tick(0)
+  t2.by('wzBot').value=G(500);t2.by('wzBot').dispatchEvent(new t2.win.Event('change'));await t2.tick(0)
+  t2.by('wzNext').click();await t2.tick(0)
+  assert.equal(t2.by('onboarding').hidden,true);assert.equal(t2.callsOf('bot.select').at(-1)?.input.botId,G(500));assert.equal(w2.applied.length,0,'skipped: nothing installed')
+ }finally{t2.close()}
+})
+
+test('既有使用者升級（v0.8.0）：不重新顯示首次設定，也不在開啟時檢查或安裝 Skill',async()=>{
+ const w=skillWorld({})
+ const t=await setup({skills:w.handler})
+ try{
+  assert.equal(t.by('onboarding').hidden,true);assert.equal(t.storage.get('setup.v1')?.via,'upgrade')
+  assert.equal(t.callsOf('skills.status').length,0);assert.equal(w.applied.length,0)
+ }finally{t.close()}
+})
+
+test('新增 Bot 關聯（v0.8.0）：未安裝顯示安裝引導、有新版顯示更新、已安裝且正常不打擾；每個 Bot 各自檢查',async()=>{
+ const w=skillWorld({[G(502)]:'update_available',[G(503)]:'current'})
+ const t=await setup({introDismissed:true,skills:w.handler,bots:{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false},{id:G(501),name:'資安審核',paused:false},{id:G(502),name:'效能審核',paused:false},{id:G(503),name:'測試審核',paused:false}],selected:G(500),relay:{running:false}}})
+ try{
+  await t.complete();await openSettings(t,'botPanel')
+  const link=async(id:string)=>{t.by('linkBot').value=id;t.by('linkGo').click();await t.tick(0);await t.tick(0)}
+  await link(G(501))
+  assert.equal(t.callsOf('skills.status').at(-1)?.input.botId,G(501))
+  assert.equal(t.by('linkSkill').hidden,false);assert.match(t.by('linkSkill').textContent,/尚未安裝共用審核 Skill/)
+  t.buttons(t.by('linkSkill'),'安裝 Skill 1.1.0')[0].click();await t.tick(0);await t.tick(0)
+  assert.equal(w.applied.at(-1).items[0].botId,G(501));assert.match(t.by('linkSkill').textContent,/已安裝 1\.1\.0（最新版本/)
+  await link(G(502))
+  assert.match(t.by('linkSkill').textContent,/已安裝 1\.0\.0，可更新到 1\.1\.0/);assert.ok(t.buttons(t.by('linkSkill'),'更新到 1.1.0').length)
+  await link(G(503))
+  assert.equal(t.by('linkSkill').hidden,true,'installed, current and readable: no extra step')
+ }finally{t.close()}
+})
+
+const SKILL_ASK=(extra:any={})=>({state:'skill',bot:{id:G(500),name:'PR 審核',label:'綜合 PR 審核'},skill:{state:'not_installed',message:'未安裝',installedVersion:null,availableVersion:'1.1.0',access:null},busy:0,...extra})
+test('首次送審提醒（v0.8.0）：三個選項；安裝並繼續只送一次，處理中不能重按，完成後關閉',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key
+  let release:(v:any)=>void=()=>{}
+  t.sendReplies.push(SKILL_ASK())
+  t.sendReplies.push(new Promise(r=>{release=r}))
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,false);assert.match(t.by('skillAskTitle').textContent,/Bot「PR 審核」尚未安裝共用審核 Skill/)
+  assert.match(t.by('skillAskLead').textContent,/第一次正式送審/)
+  assert.equal(t.win.document.activeElement,t.by('skillAskTitle'))
+  for(const [id,text] of [['skillAskInstall','安裝 Skill 並繼續審核（推薦）'],['skillAskSkip','暫不安裝，使用完整審核內容繼續'],['skillAskCancel','取消送審']])assert.equal(t.by(id).textContent,text)
+  assert.ok([...t.by('app').children].filter((el:any)=>el.id!=='skillAsk'&&el.tagName!=='SCRIPT').every((el:any)=>el.inert===true),'everything behind the reminder is inert')
+  t.by('skillAskInstall').click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send').length,2);assert.equal(t.callsOf('dispatch.send')[1].input.skill,'install');assert.equal(t.callsOf('dispatch.send')[1].input.key,key)
+  for(const id of ['skillAskInstall','skillAskSkip','skillAskCancel'])assert.equal(t.by(id).disabled,true,id)
+  assert.match(t.by('skillAskStatus').textContent,/正在安裝 Skill，完成並驗證後才會送出審核/)
+  t.by('skillAskInstall').click();t.by('skillAskSkip').click();[...t.by('rows').querySelectorAll('button[data-send]')].find((x:any)=>x.dataset.send===key).click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send').length,2,'no second request while installing')
+  release({state:'accepted',entry:{prKey:key,botId:G(500),state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',chatId:'c1',sha:'a'.repeat(40),replies:[]},skillNote:{state:'installed',message:'已安裝 1.1.0。'}});await t.tick(0);await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,true);assert.ok([...t.by('app').children].every((el:any)=>el.inert!==true),'inert lifted')
+  assert.match(t.by('copyStatus').textContent,/已為 Bot「PR 審核」安裝共用審核 Skill，審核已送出/)
+ }finally{t.close()}
+})
+
+test('首次送審提醒（v0.8.0）：安裝失敗顯示原因、不自動派送，可改用完整審核內容繼續；取消送審不送出',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key
+  t.sendReplies.push(SKILL_ASK(),SKILL_ASK({failed:{code:'install_failed',message:'安裝失敗（寫入被拒）。未留下任何檔案。'}}),{state:'accepted',entry:{prKey:key,botId:G(500),state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',sha:'a'.repeat(40),replies:[]},skillNote:{state:'skipped',message:''}})
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  t.by('skillAskInstall').click();await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,false);assert.match(t.by('skillAskTitle').textContent,/Skill 安裝失敗，尚未送審/)
+  assert.equal(t.by('skillAskStatus').textContent,'安裝失敗（寫入被拒）。未留下任何檔案。','the actual reason, not repeated');assert.equal(t.by('skillAskInstall').hidden,true)
+  assert.equal(t.by('skillAskSkip').textContent,'使用完整審核內容繼續')
+  assert.equal(t.callsOf('dispatch.send').length,2,'nothing sent automatically after the failure')
+  t.by('skillAskSkip').click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send')[2].input.skill,'skip');assert.equal(t.by('skillAsk').hidden,true)
+  // Cancel: the reminder closes, nothing is sent, the button gets focus back.
+  t.sendReplies.push(SKILL_ASK())
+  const send=t.buttons(t.by('rows'),'送審')[1],sendKey=send.dataset.send;send.focus();send.click();await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,false)
+  t.by('skillAskCancel').click();await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,true);assert.equal(t.callsOf('dispatch.send').length,4);assert.equal(t.win.document.activeElement.dataset.send,sendKey,'focus back on the PR\'s send button')
+  // Escape cancels too.
+  t.sendReplies.push(SKILL_ASK());send.click();await t.tick(0)
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await t.tick(0)
+  assert.equal(t.by('skillAsk').hidden,true);assert.equal(t.callsOf('dispatch.send').length,5)
+ }finally{t.close()}
+})
+
+test('首次送審提醒（v0.8.0）：Bot 正在審核時不提供安裝（不強制），可用完整審核內容送出；Skill 有新版只提示一次',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key
+  const ok=(extra:any={})=>({state:'accepted',entry:{prKey:key,botId:G(500),state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',sha:'a'.repeat(40),replies:[]},...extra})
+  t.sendReplies.push(SKILL_ASK({busy:2}))
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.equal(t.by('skillAskInstall').disabled,true);assert.match(t.by('skillAskStatus').textContent,/還有 2 個進行中的審核，現在不能安裝 Skill（不會強制中斷）/)
+  t.sendReplies.push(ok({skillNote:{state:'update_available',message:'已安裝 1.0.0，可更新到 1.1.0。'}}))
+  t.by('skillAskSkip').click();await t.tick(0)
+  assert.match(t.by('copyStatus').textContent,/Skill：已安裝 1\.0\.0，可更新到 1\.1\.0。 可到「設定 → 審核 Bot → 共用審核 Skill」處理；本次送審照常進行/)
+  t.by('copyStatus').textContent=''
+  t.sendReplies.push(ok({skillNote:{state:'update_available',message:'已安裝 1.0.0，可更新到 1.1.0。'}}))
+  t.buttons(t.by('rows'),'送審')[1].click();await t.tick(0)
+  assert.equal(t.by('copyStatus').textContent,'','the same hint once per Bot and session')
+ }finally{t.close()}
 })

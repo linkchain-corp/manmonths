@@ -39,7 +39,7 @@ html.dark{color-scheme:dark}
 .linkrow.state-linked>strong{color:var(--repo-ink,var(--proj))}
 .linkmore{position:relative}.linkmore>summary{cursor:pointer;padding:4px 8px;list-style:none;color:var(--muted)}
 .linkmore[open]{display:flex;flex-direction:column;gap:6px;max-width:230px}
-#onboarding{position:fixed;z-index:100;inset:0;margin:auto;box-sizing:border-box;width:min(560px,calc(100% - 32px));height:fit-content;max-height:calc(100dvh - 32px);overflow:auto;padding:24px;text-align:left;color:var(--fg);background:var(--card);box-shadow:0 0 0 100vmax #0008,0 12px 50px #0005;border:1px solid var(--line);border-radius:var(--radius)}
+#onboarding,#skillAsk{position:fixed;z-index:100;inset:0;margin:auto;box-sizing:border-box;width:min(560px,calc(100% - 32px));height:fit-content;max-height:calc(100dvh - 32px);overflow:auto;padding:24px;text-align:left;color:var(--fg);background:var(--card);box-shadow:0 0 0 100vmax #0008,0 12px 50px #0005;border:1px solid var(--line);border-radius:var(--radius)}
 #onboarding .introhead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 #onboarding .introeyebrow{font-size:11px;letter-spacing:.06em;color:var(--sub)}
 #onboarding h2{font-size:21px;line-height:1.35;margin:5px 0 0;font-weight:650}
@@ -1099,3 +1099,95 @@ html.light{--t-blue:#0969da;--t-teal:#0f7b75;--t-violet:#8250df;--t-amber:#9a670
 .skillsnippet{margin:6px 0;padding:6px 8px;border-left:3px solid var(--t-green);background:color-mix(in srgb,var(--t-green) 8%,transparent);border-radius:0 6px 6px 0;font-size:12.5px;overflow-wrap:anywhere}
 @media (max-width:480px){.skhead{grid-template-columns:auto minmax(0,1fr)}.skctl{grid-column:2;justify-content:flex-start}.skmore{padding-left:8px}}
 @media (forced-colors:active){.skrow,.skstate,.skillcounts li{border-color:CanvasText}}
+
+/* v0.8.0 multi-Bot: associated Bots, the split send button and its menu, Bot / type tags, history filters. Long names
+   are cut with an ellipsis (full name in the tooltip); everything wraps at 400px. */
+.bphead2{margin:10px 0 4px;font-size:12px;font-weight:600;color:var(--sub)}
+.botprofiles{list-style:none;margin:0 0 6px;padding:0;display:grid;gap:6px}
+.bprof{border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:var(--card);min-width:0}
+.bprof.global{border-color:color-mix(in srgb,var(--t-violet) 45%,var(--line))}
+.bprof.bad{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
+.bphead{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.bphead .ic{width:13px;height:13px;color:var(--t-violet);flex:none}
+.bpname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:100%;flex:0 1 auto}
+.bptag{display:inline-block;font-size:10.5px;line-height:16px;padding:0 6px;border-radius:999px;border:1px solid var(--line);color:var(--sub);white-space:nowrap;max-width:14em;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+.bptag.g{color:var(--t-violet);border-color:color-mix(in srgb,var(--t-violet) 40%,transparent);background:color-mix(in srgb,var(--t-violet) 10%,transparent)}
+.bptag.t{color:var(--t-teal);border-color:color-mix(in srgb,var(--t-teal) 40%,transparent)}
+.bptag.t.legacy{color:var(--muted);border-style:dashed;border-color:var(--line)}
+.bptag.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent)}
+.bpfacts{display:flex;flex-wrap:wrap;gap:2px 10px;margin:4px 0 0;font-size:11.5px;color:var(--muted)}
+.bpacts{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.btn.danger{color:var(--bad)!important;border-color:color-mix(in srgb,var(--bad) 55%,var(--field))!important}
+.bpunlink{margin-top:6px;padding:6px 8px;border-radius:6px;border:1px dashed color-mix(in srgb,var(--warn) 55%,transparent)}
+.bpunlink .row{flex-wrap:wrap;gap:4px}.bpunlink select{max-width:220px;min-width:0}
+.botlinkform{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:flex-end;margin:6px 0}
+.botlinkform label{display:flex;flex-direction:column;gap:2px;font-size:11.5px;min-width:0}
+.botlinkform select,.botlinkform input{max-width:240px;min-width:0}
+.commtype{display:flex;flex-wrap:wrap;gap:6px 10px;margin:0 0 8px}.commtype label{display:flex;flex-direction:column;gap:2px;font-size:11.5px}
+.commbotbar select{max-width:320px}
+.sendgroup{display:inline-flex;align-items:stretch;min-width:0;flex:none}
+.sendgroup>.btn.send:not(:last-child){border-top-right-radius:0;border-bottom-right-radius:0}
+.sendgroup>.sendcaret{border-top-left-radius:0;border-bottom-left-radius:0;margin-left:-1px;padding:0 4px;min-width:20px}
+.sendgroup>.sendcaret .chevron{width:12px;height:12px}
+.sendgroup>.sendcaret.picked{color:var(--t-violet);border-color:color-mix(in srgb,var(--t-violet) 55%,var(--field))}
+.sendgroup.full{flex-wrap:wrap;gap:0 0}.sendgroup.full .sendcaret{padding:0 6px}
+.sendgroup.picked>.btn{border-color:color-mix(in srgb,var(--t-violet) 60%,var(--field))}.btn.send.picked .botmark{order:0;margin:0;background:var(--card);border-color:var(--tone,var(--t-slate))}.btn.send .slong{max-width:8em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.btn.send .sshort{display:none}
+.smitem .botmark{order:0;margin:0 2px 0 0}
+.sendpick{align-self:center;margin-left:8px;font-size:11.5px;color:var(--t-violet);max-width:14em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sendmenu{position:fixed;z-index:60;background:var(--pop);color:var(--pop-fg);border:1px solid var(--line);border-radius:8px;box-shadow:var(--tip-shadow);padding:4px;max-height:min(360px,70vh);overflow:auto}
+.sendmenu[hidden]{display:none}
+.smhead,.smfoot{margin:4px 6px;font-size:11px;color:var(--muted)}
+.smitem{display:flex;align-items:center;gap:6px;width:100%;border:0;background:none;color:inherit;font:inherit;font-size:12px;text-align:left;padding:5px 6px;border-radius:6px;cursor:pointer;min-width:0}
+.smitem:hover:not(:disabled),.smitem:focus-visible{background:var(--acc);outline:none}
+.smitem:disabled{opacity:.55;cursor:not-allowed}
+.smitem.on{font-weight:600}.smitem.reset{color:var(--sub);border-top:1px solid var(--line);border-radius:0 0 6px 6px}
+.smmark{width:10px;flex:none;color:var(--t-violet);font-size:9px}
+.smname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto}
+.smtype{flex:none;font-size:10.5px;color:var(--t-teal)}
+.smtag{flex:none;font-size:10px;color:var(--t-violet);border:1px solid color-mix(in srgb,var(--t-violet) 35%,transparent);border-radius:999px;padding:0 5px;line-height:15px}
+.smtag.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
+.gbottype{flex:none;font-size:10px;opacity:.85;padding-left:3px;border-left:1px solid color-mix(in srgb,currentColor 35%,transparent)}
+.badge.review.foreign{border-style:dashed}
+.botmark{order:-1;display:inline-grid;place-items:center;flex:none;width:15px;height:15px;margin-right:1px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;color:var(--tone,var(--t-slate));background:color-mix(in srgb,var(--tone,var(--t-slate)) 18%,transparent);border:1px solid color-mix(in srgb,var(--tone,var(--t-slate)) 45%,transparent)}
+.rt-others li{overflow-wrap:anywhere}
+.droute{display:block}
+.drline{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin:2px 0;min-width:0}
+.drline .ic{width:13px;height:13px;color:var(--t-violet);flex:none}
+.drline.pick .droutename{color:var(--t-violet)}
+.hfilters{display:flex;flex-wrap:wrap;gap:4px 6px;margin:4px 0 6px}
+.hfsel{max-width:11em;min-width:0;font-size:11.5px;min-height:24px}
+.hfsel.set{border-color:var(--ring);color:var(--fg)}
+.hwho{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;flex-wrap:wrap}
+.hbot{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:12em}
+.hround{font-size:10.5px;color:var(--muted)}
+.hsha{font-size:10.5px;color:var(--muted)}
+.hsev{display:inline-flex;gap:4px;font-size:10.5px;font-variant-numeric:tabular-nums}
+.hsev .zero{opacity:.55}.hsev .sv-critical:not(.zero){color:var(--bad);font-weight:600}.hsev .sv-high:not(.zero){color:var(--bad)}.hsev .sv-medium:not(.zero){color:var(--warn)}
+@media(max-width:420px){.btn.send .slong{display:none}.btn.send .sshort{display:inline}.bpname{max-width:60vw}.hbot{max-width:8em}.sendpick{display:none}.hfsel{max-width:46%}}
+
+/* v0.8.0 shared Skill guide (first-run setup, linking a Bot, the send reminder): one component, one look. */
+.skguidebox{margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;min-width:0}
+.skguidebox[data-state=ok]{border-color:color-mix(in srgb,var(--ok) 50%,var(--line))}
+.skguidebox[data-state=warn]{border-color:color-mix(in srgb,var(--warn) 55%,var(--line))}
+.skguidebox[data-state=bad]{border-color:color-mix(in srgb,var(--bad) 55%,var(--line))}
+.skguide>p{margin:4px 0 0;line-height:1.6;overflow-wrap:anywhere}
+.skguide>.skghead{margin:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.skghead strong{font-size:12.5px;min-width:0;overflow-wrap:anywhere}
+.skghead .ic{color:var(--sub)}
+.skgchip{margin-left:auto;font-size:11px;line-height:16px;padding:0 6px;border-radius:999px;border:1px solid var(--line);color:var(--sub);white-space:nowrap}
+.skgchip[data-state=ok]{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent);background:color-mix(in srgb,var(--ok) 10%,transparent)}
+.skgchip[data-state=warn]{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 10%,transparent)}
+.skgchip[data-state=bad]{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent);background:color-mix(in srgb,var(--bad) 10%,transparent)}
+.skgchip[data-state=busy]{color:var(--b-send);border-color:color-mix(in srgb,var(--b-send) 40%,transparent)}
+.skgdetail{color:var(--sub)}
+.skgreach{color:var(--warn)}.skgreach.ok{color:var(--ok)}
+.skgacts{margin-top:6px;flex-wrap:wrap;gap:6px}
+/* The reminder shares the wizard's dialog frame (#onboarding rule above); only its size and layer differ. */
+#skillAsk{z-index:110;width:min(520px,calc(100% - 24px));max-height:calc(100dvh - 24px);padding:20px}
+#skillAsk .introeyebrow{font-size:11px;letter-spacing:.06em;color:var(--sub)}
+#skillAsk h2{font-size:17px;line-height:1.4;margin:4px 0 0;font-weight:650;overflow-wrap:anywhere}
+#skillAskLead{font-size:12.5px;line-height:1.7;color:var(--sub);margin:8px 0 0}
+.skillaskacts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.skillaskacts .btn{white-space:normal;text-align:center}
+#skillAskFoot{margin:10px 0 0;font-size:11.5px}
+@media (max-width:420px){#skillAsk{padding:14px}.skillaskacts{flex-direction:column}.skillaskacts .btn{width:100%}}

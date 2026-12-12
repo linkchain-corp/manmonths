@@ -12,9 +12,9 @@ import { scopeOf } from './layout'
  * Repository ID); names and aliases are never keys, so renaming a project, a repository or a Bot keeps the choice.
  * Removing a choice ("恢復繼承") deletes the entry; the level then inherits again.
  *
- * Dispatch is not changed in this version: the relay sends to the global default Bot only. A PR whose resolved Bot is
- * another one is reported as not dispatchable (panel and worker both), so the plugin never shows one Bot and sends to
- * another. Multi-Bot dispatch comes later.
+ * v0.8.0: dispatch follows this resolution (a one-off choice in the panel comes first). The resolved Bot must be one
+ * of the associated Bots (bot-profiles.ts) that Orca lists unpaused; otherwise nothing is sent and no other level is
+ * tried in its place (the person restores inheritance or picks another Bot).
  */
 export const ROUTING_KEY = 'botRouting.v1'
 export const ROUTING_LIMITS = { projects: 2000, repos: 5000, scopes: 20 }
@@ -147,6 +147,44 @@ export class BotRoutingStore {
       this.doc = doc; this.scopes = routingStoreOf(doc)
       this.onChange(key)
       return this.dto(key)
+    })
+  }
+  /** v0.8.0: every project / repository choice that names this Bot, per collection (valid entries only). */
+  refs(botId: string): { scope: string; projects: string[]; repos: { repoId: string; projectId: string }[] }[] {
+    const id = lower(botId), out: { scope: string; projects: string[]; repos: { repoId: string; projectId: string }[] }[] = []
+    for (const [scope, r] of Object.entries(this.scopes)) {
+      const projects = Object.entries(r.projects).filter(([, b]) => b === id).map(([p]) => p)
+      const repos = Object.entries(r.repos).filter(([, v]) => v.botId === id).map(([repoId, v]) => ({ repoId, projectId: v.projectId }))
+      if (projects.length || repos.length) out.push({ scope, projects, repos })
+    }
+    return out
+  }
+  /** Every Bot ID any collection names (for the v0.8.0 profile migration). */
+  botIds(): string[] { return [...new Set(Object.values(this.scopes).flatMap(r => [...Object.values(r.projects), ...Object.values(r.repos).map(x => x.botId)]))] }
+  /**
+   * v0.8.0 unlinking a Bot: each choice naming `from` is cleared (`to` '' → the level inherits again) or moved to `to`,
+   * in every collection, in one write. Malformed or unknown stored entries stay exactly as they were. Returns how many
+   * choices changed. Refused while the stored choices cannot be read.
+   */
+  replaceBot(from: string, to: string): Promise<number> {
+    const a = lower(from), b = lower(to)
+    if (!GUID.test(a) || (b && !GUID.test(b))) return Promise.reject(Object.assign(new Error('Bot ID 格式不正確'), { code: 'invalid_params' }))
+    return this.serial(async () => {
+      await this.load(true)
+      if (!this.loaded) throw new Error(this.error || 'Bot 關聯設定尚未讀取完成，未變更。')
+      const doc = JSON.parse(JSON.stringify(this.doc)), scopes = isObj(doc.scopes) ? doc.scopes : {}
+      let n = 0
+      for (const sc of Object.values(scopes)) {
+        if (!isObj(sc)) continue
+        if (isObj(sc.projects)) for (const [k, v] of Object.entries(sc.projects)) if (lower(v) === a && GUID.test(lower(k))) { if (b) sc.projects[k] = b; else delete sc.projects[k]; n++ }
+        if (isObj(sc.repos)) for (const [k, v] of Object.entries(sc.repos)) if (isObj(v) && lower(v.botId) === a && GUID.test(lower(k))) { if (b) (v as any).botId = b; else delete sc.repos[k]; n++ }
+      }
+      if (!n) return 0
+      doc.scopes = scopes; doc.version = 1
+      await this.storage.set(ROUTING_KEY, doc)
+      this.doc = doc; this.scopes = routingStoreOf(doc)
+      for (const k of Object.keys(this.scopes)) this.onChange(k)
+      return n
     })
   }
   /**

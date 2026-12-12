@@ -50,25 +50,35 @@ Home Chat 只負責交辦，**不自己審核、不改寫交辦檔、不等待�
 1. 依 SOUL.md 決定審核 chat 的 agent、model、effort；SOUL.md 沒有規定時照 brief 的預設。
 2. 用 brief 給的 `orca agent launch … --surface chat … --json` 在本 Bot 的 Home 工作區建立**一個**審核 chat，記下 `result.outcome.sessionId`。
 3. 把 brief 指定的交辦檔完整內容（UTF-8，一字不改）用 `orca agent send orca_session_id:<sessionId> <內容> --json` 送出，記下 `result.receipt.requestId`。
-4. 立刻只回覆一行，然後結束回合：
+4. 立刻回覆兩行，然後結束回合。第一行是給使用者看的一句話（Orca 的通知會顯示它），第二行是交辦回報：
 
 ```
+已建立 PR #<編號> 的審核 chat，交給「<Bot 名稱>」審核中。
 [TFSPR-DELEGATED] {"schemaVersion":2,"requestId":"<外掛請求 ID>","childSessionId":"<sessionId>","childRequestId":"<requestId>"}
 ```
 
-任一步失敗時只回覆一行：
+任一步失敗時同樣回覆兩行：
 
 ```
+PR #<編號> 審核交辦失敗：<原因>
 [TFSPR-DELEGATED] {"schemaVersion":2,"requestId":"<外掛請求 ID>","error":"<錯誤代碼與原因>"}
 ```
+
+複審時把「審核」換成「複審」。`[TFSPR-DELEGATED]` 那一行放在最後，單獨一行，不放在引用或程式碼區塊裡。
 
 不要重試建立第二個 chat，也不要改用其他方式審核。
 
 ## 結果回報
 
-審核 chat 最後一則回覆：**第一行**是單行 `[TFSPR-STATUS]` JSON，第二行起是給使用者看的繁體中文完整結果。不要把狀態行放在引用、程式碼區塊或其他文字之後。
+審核 chat 最後一則回覆的結構：
 
-三種狀態擇一（`requestId`、`prId`、`round` 照抄 brief）：
+1. **第一行**：一句給使用者看的繁體中文摘要。Orca 的通知只顯示回覆的開頭，所以這句要讓人一眼看懂，例如「PR #123 審核完成：需要修正（高 2、中 1）」「PR #123 審核完成：通過」「PR #123 無法完成審核：缺少建置工具」「PR #123 需要你確認：<要確認的事>」。
+2. 接著是給使用者看的繁體中文完整結果。
+3. **最後一行**：單行 `[TFSPR-STATUS]` JSON。單獨一行，之後不再有任何文字，不放在引用或程式碼區塊裡。
+
+（外掛也接受舊格式：狀態行放在第一行。新回覆請用上面的結構。）
+
+最後一行的三種狀態擇一（`requestId`、`prId`、`round` 照抄 brief）：
 
 已審核並發布（未通過也算）：
 
@@ -108,14 +118,14 @@ Home Chat 只負責交辦，**不自己審核、不改寫交辦檔、不等待�
 - `limitations`：未驗證事項，沒有填 `[]`。
 - 選填（外掛只記錄，不影響驗證）：
   - `reviewType`：本 Bot 的審核類型，依 SOUL.md，例如 `comprehensive`、`security`、`logic`、`performance`、`architecture`、`testing`，或 40 字以內的自訂名稱。
-  - `skill`：`"tfspr-review@1.0.0"`，表示你依本 Skill 回報。
+  - `skill`：`"tfspr-review@1.1.0"`，表示你依本 Skill 回報。
 
 外掛會檢查 `schemaVersion`、`requestId`、`prId`、`round` 與 SHA；不符的結果不會保存。
 
 ## 異常與需要人工確認
 
 - PR 無效、已關閉、是草稿，或缺少工具、權限：回報 `failed`，`failureReason` 寫清楚原因。
-- 需要使用者決定才能繼續（例如需要額外授權、範圍不明）：回報 `needs_confirmation`，第二行起寫清楚要確認什麼。使用者確認後在同一個審核 chat 繼續，完成時再回報 `completed` 或 `failed`。
+- 需要使用者決定才能繼續（例如需要額外授權、範圍不明）：回報 `needs_confirmation`，在狀態行之前寫清楚要確認什麼。使用者確認後在同一個審核 chat 繼續，完成時再回報 `completed` 或 `failed`。
 - 審核途中 PR 又更新：以實際審核的版本回報 SHA，並在 `limitations` 說明。
 - 不確定的事寫進 `limitations`，不要寫成問題，也不要猜。
 
