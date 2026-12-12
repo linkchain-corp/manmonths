@@ -11,22 +11,54 @@
   <div class="topend">
     <div id="sync" class="sync" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="syncText">準備連線</span><span id="lastSync" class="muted"></span></div>
     <button type="button" id="refresh" class="btn icon" aria-label="重新整理" title="向 TFS 查詢最新資料"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <button type="button" id="botChip" class="chip" aria-controls="botPanel" aria-expanded="false" title="審核 Bot 與中繼狀態"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6h9v6.5h-9zM8 3.2V6M6 9.2v.6M10 9.2v.6M1.8 8.5v2.5M14.2 8.5v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="sr">審核 Bot：</span><span id="botSummary">讀取中…</span><span id="botRelaySummary">中繼未知</span><span id="relayDot" class="relaydot" aria-hidden="true"></span></button>
+    <button type="button" id="botChip" class="chip" aria-controls="botPanel" aria-expanded="false" title="審核 Bot 與中繼狀態"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6h9v6.5h-9zM8 3.2V6M6 9.2v.6M10 9.2v.6M1.8 8.5v2.5M14.2 8.5v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="chipk" aria-hidden="true">預設</span><span class="sr">全域預設審核 Bot：</span><span id="botSummary">讀取中…</span><span id="botRelaySummary">中繼未知</span><span id="relayDot" class="relaydot" aria-hidden="true"></span></button>
     <button type="button" id="settingsBtn" class="btn icon" aria-controls="settingsPanel" aria-expanded="false" aria-label="設定與診斷" title="設定與診斷"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.6a2.4 2.4 0 1 1 0 4.8 2.4 2.4 0 0 1 0-4.8zM8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
     <button type="button" id="helpBtn" class="btn icon" aria-label="使用說明與快速入門" title="使用說明與快速入門" aria-expanded="false" aria-controls="helpPanel">?</button>
   </div>
 </header>
-<section id="management" hidden><nav class="pagehead crumbs" aria-label="目前位置"><button id="pageBack" class="crumb" type="button" title="返回 PR 清單（Esc）">PR 清單</button><span class="crumbsep" aria-hidden="true">›</span><strong id="pageTitle" tabindex="-1" aria-current="page"></strong></nav><nav id="settingsNav" aria-label="設定分類"><button class="btn" data-settings="linksPanel">Orca 專案關聯</button><button class="btn" data-settings="botPanel">審核 Bot</button><button class="btn" data-settings="settingsPanel">TFS 連線與偏好</button></nav><div id="managementBody"></div></section>
-<section role="dialog" aria-modal="true" id="onboarding" class="onboarding" aria-labelledby="introTitle" aria-describedby="introPurpose" hidden>
-  <div class="introhead"><div><span class="introeyebrow">TFS PR 外掛</span><h2 id="introTitle" tabindex="-1">歡迎使用 TFS PR</h2></div><button id="dismissIntro" type="button" class="btn icon small" title="關閉快速入門，下次不再自動顯示" aria-label="關閉快速入門，下次不再自動顯示">×</button></div>
-  <p id="introPurpose">集中瀏覽與搜尋 TFS Pull Request，查看審核狀態，快速找到需要你處理的 PR。</p>
-  <form id="introConnectionForm" hidden><label for="introCollectionUrl">TFS Collection 網址（必填）</label><input id="introCollectionUrl" type="url" required maxlength="300" placeholder="https://tfs.example.com/tfs/DefaultCollection" autocomplete="url" aria-describedby="introConnectionStatus"><button id="introSaveConnection" type="submit" class="btn">儲存連線</button><p id="introConnectionStatus" role="status"></p></form>
-  <div class="introstatus" aria-live="polite" aria-atomic="true">
-    <div class="introitem" id="introTfsRow"><span class="ic i-repo introicon" aria-hidden="true"></span><div class="introcopy"><div class="introline"><h3>TFS 連線</h3><span id="introTfsState" class="introstate">查詢中</span></div><p id="introTfsText">正在查詢 TFS，結果會自動更新。</p></div><button id="introTfsAction" type="button" class="btn small" data-guide="connection" hidden>設定連線</button></div>
-    <div class="introitem" id="introBotRow"><span class="ic i-bot introicon" aria-hidden="true"></span><div class="introcopy"><div class="introline"><h3>審核 Bot</h3><span class="introoptional">選用</span><span id="introBotState" class="introstate">讀取中</span></div><p id="introBotText">將 PR 交給 Bot 協助審核；不影響搜尋與瀏覽。</p></div><button id="introBotAction" type="button" class="btn small" data-guide="bot">設定 Bot</button></div>
-    <div class="introitem" id="introLinksRow"><span class="ic i-project introicon" aria-hidden="true"></span><div class="introcopy"><div class="introline"><h3>Orca 專案關聯</h3><span class="introoptional">選用</span><span id="introLinksState" class="introstate">尚未載入</span></div><p id="introLinksText">需要時再關聯，即可依 Orca 專案或 Workspace 縮小查詢範圍。</p></div><button id="introLinksAction" type="button" class="btn small" data-guide="links">管理關聯</button></div>
+<section id="management" hidden><nav class="pagehead backhead" aria-label="目前位置"><button id="pageBack" class="backbtn" type="button" title="返回 PR 清單（Esc）"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.5 5 8l4.5 4.5M5.5 8H13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>返回 PR 清單</span><kbd aria-hidden="true">Esc</kbd></button><span class="backsep" aria-hidden="true"></span><strong id="pageTitle" tabindex="-1" aria-current="page"></strong></nav><nav id="settingsNav" class="tabs" aria-label="設定分類"><button class="tab" type="button" data-settings="settingsPanel" data-tone="blue"><span class="ic i-sliders" aria-hidden="true"></span><span>一般設定</span></button><button class="tab" type="button" data-settings="botPanel" data-tone="violet"><span class="ic i-bot" aria-hidden="true"></span><span>審核 Bot</span></button><button class="tab" type="button" data-settings="linksPanel" data-tone="teal"><span class="ic i-project" aria-hidden="true"></span><span>專案關聯</span></button><button class="tab" type="button" data-settings="soulPanel" data-tone="amber"><span class="ic i-doc" aria-hidden="true"></span><span>Soul 範本</span></button></nav><div id="managementBody"></div></section>
+<section role="dialog" aria-modal="true" id="onboarding" class="onboarding wizard" aria-labelledby="introTitle" aria-describedby="introPurpose" hidden>
+  <div class="introhead"><div><span class="introeyebrow">TFS PR 外掛 · 首次設定</span><h2 id="introTitle" tabindex="-1">歡迎使用 TFS PR</h2></div><button id="dismissIntro" type="button" class="btn icon small" title="關閉首次設定" aria-label="關閉首次設定">×</button></div>
+  <p id="introPurpose">三個步驟完成設定：連線 TFS、決定資料存放位置，再選擇是否使用審核 Bot。</p>
+  <ol id="wzSteps" class="wzsteps" aria-label="設定步驟">
+    <li data-step="1"><span class="wzn" aria-hidden="true">1</span><span class="wzl">TFS 連線</span></li>
+    <li data-step="2"><span class="wzn" aria-hidden="true">2</span><span class="wzl">資料儲存</span></li>
+    <li data-step="3"><span class="wzn" aria-hidden="true">3</span><span class="wzl">審核 Bot<small>選用</small></span></li>
+  </ol>
+  <div id="wzPage1" class="wzpage" data-step="1">
+    <form id="introConnectionForm" class="connfields" novalidate>
+      <label for="introUrl">TFS 網址</label><input id="introUrl" type="url" maxlength="420" placeholder="https://tfs.example.com/tfs/DefaultCollection" autocomplete="url" spellcheck="false" aria-describedby="introUrlHint">
+      <p id="introUrlHint" class="hint urlhint">包含 Collection 的網址，例如 <code>https://tfs.example.com/tfs/DefaultCollection</code></p>
+      <p class="hint authline"><span class="ic i-person" aria-hidden="true"></span>驗證方式：沿用目前的 Windows 帳號（整合驗證），不需輸入密碼或 PAT。</p>
+      <div class="row"><button id="introTest" type="button" class="btn small">測試連線</button></div>
+      <p id="introConnectionStatus" class="wzstatus" role="status" aria-live="polite"></p>
+      <button id="introSaveConnection" type="submit" hidden>儲存</button>
+    </form>
   </div>
-  <div class="introfooter"><p id="introReadiness">可先進入清單，TFS 查詢會繼續進行。</p><button id="startIntro" type="button" class="btn primary">開始使用 TFS PR</button><p class="introfootnote">Bot 與專案關聯可稍後設定。日後可從右上角「?」重開此引導。</p></div>
+  <div id="wzPage2" class="wzpage" data-step="2" hidden>
+    <fieldset class="wzchoices"><legend>外掛設定與 PR 審核歷程要存放在哪裡？</legend>
+      <label class="wzchoice"><input type="radio" name="wzStore" value="default"><span><strong>使用預設位置</strong><code id="wzDefaultPath" class="dc-path">—</code></span></label>
+      <label class="wzchoice"><input type="radio" name="wzStore" value="custom"><span><strong>自訂資料儲存位置</strong><span class="muted">選擇空資料夾，或輸入新資料夾的路徑（C、D、E 等本機磁碟）。目前的設定會複製過去並逐一驗證。</span></span></label>
+      <label class="wzchoice"><input type="radio" name="wzStore" value="existing"><span><strong>使用既有資料中心</strong><span class="muted">重新安裝或換到另一個安裝時，恢復先前的設定與審核歷程；不覆蓋、不合併。</span></span></label>
+    </fieldset>
+    <div id="wzPathBox" class="wzpath" hidden>
+      <label for="wzPath">資料夾完整路徑</label>
+      <div class="row"><input id="wzPath" type="text" maxlength="400" spellcheck="false" autocomplete="off" placeholder="例如 D:\Orca\TFS-PR-Browser"><button id="wzBrowse" type="button" class="btn small" aria-expanded="false" aria-controls="wzBrowser">瀏覽…</button><button id="wzCheck" type="button" class="btn small">檢查</button></div>
+      <div id="wzBrowser" class="fbrowser" hidden></div>
+    </div>
+    <div id="wzCheckResult" class="wzcheck" role="status" aria-live="polite" hidden></div>
+    <p class="hint wzcurrent">目前使用：<code id="wzCurrent" class="dc-path">讀取中…</code></p>
+    <p id="wzStorageStatus" class="wzstatus" role="status" aria-live="polite"></p>
+  </div>
+  <div id="wzPage3" class="wzpage" data-step="3" hidden>
+    <p class="hint">選擇已在 Orca 建立的 Bot，之後按「送 Bot 審核」會交給它。外掛不會建立 Bot、安裝 Skill 或修改 SOUL.md；不設定 Bot 也能瀏覽與搜尋 PR。</p>
+    <label for="wzBot" class="wzlabel">預設審核 Bot</label>
+    <div class="row"><select id="wzBot"><option value="">讀取 Bot 中…</option></select><button id="wzReloadBots" type="button" class="btn small">重新讀取 Bot</button></div>
+    <p id="wzBotStatus" class="wzstatus" role="status" aria-live="polite"></p>
+    <p class="hint">還沒有 Bot？在 Orca 新增一個 Bot，把「設定 → Soul 範本」的參考內容貼到它的 SOUL.md，再回到這裡按「重新讀取 Bot」；也可以先按「稍後設定」。</p>
+  </div>
+  <div class="wzfooter"><button id="wzBack" type="button" class="btn">上一步</button><span class="wzspacer"></span><button id="wzLater" type="button" class="btn" hidden>稍後設定</button><button id="wzNext" type="button" class="btn primary">下一步</button></div>
+  <p class="introfootnote">日後可從右上角「?」重新執行首次設定；所有項目也都能在「設定」中修改。</p>
 </section>
 <section id="orcaAlert" class="alert bad" hidden role="alert"><strong>Orca 版本過低</strong> <span id="orcaAlertText"></span> <button type="button" id="orcaAlertClose" class="btn small">知道了</button></section>
 <section id="dataCenterAlert" class="alert bad" hidden role="alert"><strong>資料中心無法使用</strong> <span id="dataCenterAlertText"></span> <button type="button" class="btn small" data-guide="storage">前往資料儲存設定</button></section>
@@ -36,38 +68,38 @@
   <summary hidden>審核 Bot</summary>
   <div class="drawerbody">
     <div class="drawerhead"><strong>審核 Bot 與中繼</strong><button type="button" class="btn ghost small" data-close="botPanel">返回 PR 清單</button></div>
-    <div class="botbar"><label>Bot<select id="bot"><option value="">讀取 Bot 中…</option></select></label><span id="relayStatus" class="muted" role="status">中繼狀態未知</span><span class="botbtns"><button type="button" id="relayReset" class="btn small" hidden>重設中繼</button><button type="button" id="relayClose" class="btn small" hidden>關閉中繼</button><button type="button" id="reloadBots" class="btn small">重新讀取 Bot</button></span></div>
-    <section id="orcaIssue" class="alert warn" hidden role="status"><span id="orcaIssueText"></span></section>
-    <section id="botIssue" class="alert warn" hidden role="status"><span id="botIssueText"></span> <button type="button" id="botIssueHelp" class="btn small">查看 Bot 設定</button></section>
-    <section id="relayIssue" class="alert warn" hidden role="status"><span id="relayIssueText"></span><p class="hint">先檢查 Bot 工作區的「TFSPR-Bot-Relay」分頁與 Bot chat，確認是否已收件，避免重複送審。可重新檢查；已知中繼停止時可關閉後再送出，讓外掛重建。建立結果不明時，先檢查並關閉多餘分頁，再按「重設中繼」。</p><button type="button" id="relayRecheck" class="btn small">重新檢查中繼</button></section>
-    <p class="hint">送 Bot 審核會經由「TFSPR-Bot-Relay」送到 Bot Home Chat，由 Home Chat 主控，在該 Bot 底下為每次審核開獨立審核 chat，再將進度與結果回覆清單。外掛對 TFS 只讀取；已接單不代表審核完成。</p>
-    <section id="botGuide" class="botguide" hidden aria-labelledby="botGuideTitle"><strong id="botGuideTitle">還沒有可用的審核 Bot</strong><p class="hint">建立 Bot 之前無法「送 Bot 審核」；仍可用「複製審核訊息」。建議用下方「建立 Bot」從「<span id="botGuideName">PR 審核</span>」範本建立。</p><details class="manualsetup"><summary>手動設定（不使用範本）</summary><ol><li>在 Orca 新增一個 Bot，選擇要使用的 agent。</li><li>打開這個 Bot 的 <code>SOUL.md</code>（在 Orca 的 Bot 資料夾），換成下方的預設 SOUL 後存檔。</li><li>確認 Bot 能存取 TFS（例如已加入 TFS MCP 工具），否則 Bot 會回報「無法完成審核」。</li><li>回到這裡按「重新讀取 Bot」，選擇剛建立的 Bot。</li></ol><p class="hint">手動設定的 Bot 不會與資料中心關聯，也沒有範本的 Skills。</p><div class="row"><button type="button" id="copySoul" class="btn">複製預設 SOUL</button></div><div id="soulSlot"></div><details><summary>預設 SOUL 內容</summary><textarea id="soulText" readonly aria-label="預設 SOUL"></textarea></details></details></section>
-    <section id="botFactory" class="botfactory" aria-labelledby="botFactoryTitle">
-      <div class="factoryhead"><div><strong id="botFactoryTitle">Bot 範本與建立</strong><p class="hint">從範本建立的 Bot 會取得範本的 SOUL.md 與 Skills，並與目前的資料中心關聯。同一個範本可以建立多個獨立的 Bot；既有的 Bot、Soul、Skills 與設定不會被變更。</p></div><button type="button" id="botCreateOpen" class="btn small primary" aria-controls="botCreateForm" aria-expanded="false">建立 Bot</button></div>
-      <section id="botFactoryIssue" class="alert warn" hidden role="status"></section>
-      <ul id="botTemplateList" class="templatelist" aria-label="Bot 範本"></ul>
-      <form id="botCreateForm" class="createform" hidden aria-labelledby="botCreateTitle" novalidate>
-        <strong id="botCreateTitle">建立 Bot</strong>
-        <div class="formgrid">
-          <label for="bcTemplate">範本</label><div><select id="bcTemplate"></select><p id="bcTemplateDesc" class="hint"></p></div>
-          <label for="bcName">Bot 名稱</label><div><input id="bcName" type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-describedby="bcNameHint"><p id="bcNameHint" class="hint">在 Orca 新增 Bot 時要用同一個名稱；不可與既有的 Bot 同名。</p></div>
-          <label for="bcAgent">Agent</label><div><select id="bcAgent"></select><p class="hint">在 Orca 新增 Bot 時選擇同一個 agent；建立後以 Orca 的設定為準。</p></div>
-          <label for="bcModel">Model</label><div><select id="bcModel" disabled><option>依 agent 預設模型</option></select><p class="hint">Orca 目前沒有提供 Bot 的模型設定，審核使用 agent 自己的預設模型。</p></div>
-        </div>
-        <dl id="bcDataCenter" class="diag dc-status" aria-label="即將使用的資料中心">
-          <dt>資料中心</dt><dd><code id="bcDcRoot" class="dc-path">讀取中…</code></dd>
-          <dt>storageId</dt><dd><code id="bcDcId">—</code></dd>
-          <dt>審核歷程</dt><dd><code id="bcDcHistory" class="dc-path">—</code></dd>
-          <dt>Bot 關聯設定</dt><dd><code id="bcDcBots" class="dc-path">—</code></dd>
-        </dl>
-        <p class="hint">Bot 不記錄上面的絕對路徑；資料中心搬移後，Bot 依 storageId 與 manifest 重新取得位置。</p>
-        <div id="bcInstall" class="bcinstall"></div>
-        <ul id="bcRequirements" class="hint requirements"></ul>
-        <p id="bcError" class="alert bad" role="alert" hidden></p>
-        <div class="row"><button type="submit" id="bcSubmit" class="btn primary">保留名稱並繼續</button><button type="button" id="bcCancel" class="btn">取消</button></div>
-      </form>
-      <div id="botReservations" class="reservations" aria-live="polite"></div>
-      <div id="botBindings" class="bindings"></div>
+    <section class="card" data-tone="violet" aria-labelledby="botCardTitle">
+      <header class="cardhead"><span class="cardicon"><span class="ic i-bot" aria-hidden="true"></span></span><span class="cardtext"><strong id="botCardTitle">全域預設 Bot</strong><small>未個別指定的專案與存放庫都使用這個 Bot；送 Bot 審核目前只送給它</small></span><span id="botState" class="cardstate" data-state="none">讀取中</span></header>
+      <div class="cardbody">
+        <div class="botbar"><label>全域預設<select id="bot"><option value="">讀取 Bot 中…</option></select></label><span class="botbtns"><button type="button" id="reloadBots" class="btn small">重新讀取 Bot</button></span></div>
+        <section id="orcaIssue" class="alert warn" hidden role="status"><span id="orcaIssueText"></span></section>
+        <section id="botIssue" class="alert warn" hidden role="status"><span id="botIssueText"></span> <button type="button" id="botIssueHelp" class="btn small">查看 Bot 設定</button></section>
+      </div>
+    </section>
+    <section id="routingCard" class="card" data-tone="teal" aria-labelledby="routingTitle">
+      <header class="cardhead"><span class="cardicon"><span class="ic i-layers" aria-hidden="true"></span></span><span class="cardtext"><strong id="routingTitle">專案與存放庫的預設 Bot</strong><small>存放庫 &gt; 專案 &gt; 全域；未指定時繼承上一層。與「專案關聯」（Orca 工作區）無關</small></span><span id="routingState" class="cardstate" data-state="none">—</span></header>
+      <div class="cardbody">
+        <p class="hint">以 TFS 專案與存放庫的 ID 記錄，改名或改別名不影響。選「繼承」即恢復繼承。目前版本送 Bot 審核只送給全域預設 Bot：指定其他 Bot 的專案或存放庫，清單會標示「尚未支援派送」，不會改送其他 Bot。</p>
+        <div class="routingbar"><input id="routingFilter" type="search" placeholder="篩選專案或存放庫" aria-label="篩選專案或存放庫" autocomplete="off"><button type="button" id="routingReload" class="btn small" title="重新向 TFS 讀取專案與存放庫">重新讀取</button></div>
+        <p id="routingStatus" class="muted" role="status"></p>
+        <ul id="routingList" class="routinglist" aria-label="專案與存放庫的預設 Bot"></ul>
+      </div>
+    </section>
+    <section class="card" data-tone="blue" aria-labelledby="relayCardTitle">
+      <header class="cardhead"><span class="cardicon"><span class="ic i-link" aria-hidden="true"></span></span><span class="cardtext"><strong id="relayCardTitle">通訊與中繼</strong><small>經「TFSPR-Bot-Relay」送到 Bot Home Chat，再把進度與結果回報清單</small></span><span id="relayState" class="cardstate" data-state="none">未知</span></header>
+      <div class="cardbody">
+        <div class="botbar"><span id="relayStatus" class="muted" role="status">中繼狀態未知</span><span class="botbtns"><button type="button" id="relayReset" class="btn small" hidden>重設中繼</button><button type="button" id="relayClose" class="btn small" hidden>關閉中繼</button></span></div>
+        <section id="relayIssue" class="alert warn" hidden role="status"><span id="relayIssueText"></span><p class="hint">先檢查 Bot 工作區的「TFSPR-Bot-Relay」分頁與 Bot chat，確認是否已收件，避免重複送審。可重新檢查；已知中繼停止時可關閉後再送出，讓外掛重建。建立結果不明時，先檢查並關閉多餘分頁，再按「重設中繼」。</p><button type="button" id="relayRecheck" class="btn small">重新檢查中繼</button></section>
+        <p class="hint">Home Chat 主控，在該 Bot 底下為每次審核或複審開獨立審核 chat。外掛對 TFS 只讀取；已接單不代表審核完成。中繼不需要另外啟動：送出時自動開啟，閒置 60 分鐘後自行結束。</p>
+      </div>
+    </section>
+    <section id="botGuide" class="card botguide" data-tone="amber" aria-labelledby="botGuideTitle">
+      <header class="cardhead"><span class="cardicon"><span class="ic i-doc" aria-hidden="true"></span></span><span class="cardtext"><strong id="botGuideTitle" tabindex="-1">在 Orca 建立審核 Bot</strong><small>外掛只關聯既有 Bot，不會建立 Bot、安裝 Skill 或修改 SOUL.md</small></span></header>
+      <div class="cardbody">
+        <p id="botGuideLead" class="hint">還沒有可用的審核 Bot 時無法「送 Bot 審核」；仍可用「複製審核訊息」。</p>
+        <ol class="steps"><li>在 Orca 新增一個 Bot，選擇要使用的 agent。</li><li>到「Soul 範本」選一份參考範本複製，貼到這個 Bot 的 <code>SOUL.md</code>，依團隊需求調整後存檔。</li><li>確認 Bot 能讀取並留言 TFS PR（例如在 Orca 為它加入 TFS MCP 工具），否則 Bot 會回報「無法完成審核」。</li><li>回到這裡按「重新讀取 Bot」，選擇剛建立的 Bot。</li></ol>
+        <div class="row"><button type="button" id="openSoulTemplates" class="btn small">查看 Soul 範本</button></div>
+      </div>
     </section>
   </div>
 </details>
@@ -76,8 +108,16 @@
   <summary hidden>設定與診斷</summary>
   <div class="drawerbody">
     <div class="drawerhead"><strong>設定與診斷</strong><span id="account" class="muted"></span><button type="button" class="btn ghost small" data-close="settingsPanel">返回 PR 清單</button></div>
-    <details class="settingsection" id="connectionSection" open><summary>TFS 連線</summary><form id="connectionForm" class="connectionform"><label for="collectionUrl">TFS Collection 網址</label><div class="row"><input id="collectionUrl" type="url" maxlength="300" placeholder="https://tfs.example.com/tfs/DefaultCollection" autocomplete="off" spellcheck="false" required aria-describedby="connectionHint"><button type="submit" id="saveConnection" class="btn small">儲存並連線</button></div><p id="connectionHint" class="hint">填入 TFS／Azure DevOps Server 的 Collection 網址（不是單一 PR 網址）。使用目前 Windows 帳號驗證，不需填入密碼或 PAT；網址存放在資料中心。</p><p id="connectionStatus" role="status"></p></form>
-    </details><details class="settingsection" id="storageSection"><summary>資料儲存</summary>
+    <details class="settingsection card" id="connectionSection" data-tone="blue" open><summary><span class="cardicon"><span class="ic i-globe" aria-hidden="true"></span></span><span class="cardtext"><strong>TFS 連線</strong><small>TFS 網址與 Windows 驗證</small></span><span id="connState" class="cardstate" data-state="none">—</span></summary>
+    <form id="connectionForm" class="connfields cardbody" novalidate>
+      <label for="connUrl">TFS 網址</label><input id="connUrl" type="url" maxlength="420" placeholder="https://tfs.example.com/tfs/DefaultCollection" autocomplete="off" spellcheck="false" aria-describedby="connUrlHint">
+      <p id="connUrlHint" class="hint urlhint">包含 Collection 的網址，例如 <code>https://tfs.example.com/tfs/DefaultCollection</code></p>
+      <p id="connectionHint" class="hint authline"><span class="ic i-person" aria-hidden="true"></span>使用目前的 Windows 帳號（整合驗證），不需填入密碼或 PAT；網址存放在資料中心。</p>
+      <div class="row"><button type="button" id="connTest" class="btn small">測試連線</button><button type="submit" id="saveConnection" class="btn small primary">儲存並連線</button></div>
+      <p id="connectionStatus" class="wzstatus" role="status" aria-live="polite"></p>
+    </form>
+    </details><details class="settingsection card" id="storageSection" data-tone="teal"><summary><span class="cardicon"><span class="ic i-db" aria-hidden="true"></span></span><span class="cardtext"><strong>資料儲存</strong><small>設定與 PR 審核歷程的資料中心、備份與還原</small></span><span id="storageState" class="cardstate" data-state="none">—</span></summary>
+    <div class="cardbody">
     <p class="hint">外掛設定（TFS 連線、偏好與收藏、配色、專案別名與排序、Orca 專案關聯、審核 Bot）與 PR 審核歷程都存放在「資料中心」資料夾。重新安裝外掛後，選擇原本的資料夾即可恢復。資料中心不含密碼或 Token。</p>
     <dl class="diag dc-status">
       <dt>目前使用位置</dt><dd><code id="dcRoot" class="dc-path">讀取中…</code></dd>
@@ -108,8 +148,9 @@
     </div>
     <div class="dc-change">
       <label for="dcPath">變更資料儲存位置（尚未套用）</label>
-      <div class="row"><input id="dcPath" type="text" maxlength="400" spellcheck="false" autocomplete="off" placeholder="例如 D:\Orca\TFS-PR-Browser" aria-describedby="dcPathHint"><button type="button" id="dcCheck" class="btn small">檢查資料夾</button></div>
-      <p id="dcPathHint" class="hint">請輸入完整路徑（可使用 C、D、E 等任何本機磁碟，路徑可含中文與空白）。Orca 外掛 API 目前沒有資料夾選擇視窗，請從檔案總管的網址列複製路徑貼上。<button type="button" id="dcDefault" class="btn small ghost">填入預設位置</button></p>
+      <div class="row"><input id="dcPath" type="text" maxlength="400" spellcheck="false" autocomplete="off" placeholder="例如 D:\Orca\TFS-PR-Browser" aria-describedby="dcPathHint"><button type="button" id="dcBrowse" class="btn small" aria-expanded="false" aria-controls="dcBrowser">瀏覽…</button><button type="button" id="dcCheck" class="btn small">檢查資料夾</button></div>
+      <div id="dcBrowser" class="fbrowser" hidden></div>
+      <p id="dcPathHint" class="hint">輸入完整路徑，或按「瀏覽…」從 C、D、E 等本機磁碟選擇資料夾（路徑可含中文與空白）；要建立新資料夾時，選好上層後在路徑後面補上名稱。<button type="button" id="dcDefault" class="btn small ghost">填入預設位置</button></p>
       <div id="dcResult" class="dc-result" hidden>
         <p id="dcCheckResult" role="status"></p>
         <fieldset id="dcModes" class="dc-modes" hidden><legend>要如何使用這個位置？</legend><div id="dcModeList"></div></fieldset>
@@ -118,14 +159,27 @@
       <div id="dcProgress" class="dc-progress" hidden><progress id="dcBar" max="1"></progress><span id="dcProgressText" role="status" aria-live="polite"></span></div>
       <p id="dcApplyStatus" role="status"></p>
     </div>
-    </details><details class="settingsection" id="performanceSection"><summary>效能、快取與個人偏好</summary><label class="inline"><span>快取模式</span><select id="cacheMode"><option value="low">低資源：不保留額外快取，查詢只保留符合的 PR</option><option value="balanced">平衡（預設）：500 筆／3 MiB</option><option value="performance">效能：2,000 筆／12 MiB</option></select></label>
+    </div>
+    </details><details class="settingsection card" id="performanceSection" data-tone="amber"><summary><span class="cardicon"><span class="ic i-gauge" aria-hidden="true"></span></span><span class="cardtext"><strong>效能及快取</strong><small>記憶體快取大小與清除</small></span><span id="cacheState" class="cardstate" data-state="none">—</span></summary>
+    <div class="cardbody">
+    <label class="inline"><span>快取模式</span><select id="cacheMode"><option value="low">低資源：不保留額外快取，查詢只保留符合的 PR</option><option value="balanced">平衡（預設）：500 筆／3 MiB</option><option value="performance">效能：2,000 筆／12 MiB</option></select></label>
     <p id="cacheModeHint" class="hint" role="status"></p>
-    <div class="row"><button type="button" id="clearCache" class="btn small">清除快取</button><button type="button" id="resetPrefs" class="btn small">恢復預設設定</button></div>
+    <div class="row"><button type="button" id="clearCache" class="btn small">清除快取</button><span id="clearCacheStatus" class="muted" role="status"></span></div>
     <p class="hint">PR 資料只放在記憶體，不寫入硬碟；閒置約 15 分鐘後自動清除。每次搜尋或切換篩選都會向 TFS 查詢完整最新資料，清單只保留符合條件的 PR。</p>
-    </details><details class="settingsection" id="layoutSection"><summary>專案與存放庫管理</summary>
+    </div>
+    </details><details class="settingsection card" id="prefsSection" data-tone="green"><summary><span class="cardicon"><span class="ic i-person" aria-hidden="true"></span></span><span class="cardtext"><strong>個人偏好</strong><small>檢視、排序、分組與收藏（在清單上直接調整）</small></span></summary>
+    <div class="cardbody">
+    <dl id="prefsSummary" class="diag prefs-summary"></dl>
+    <div class="row"><button type="button" id="resetPrefs" class="btn small">恢復預設設定</button></div>
+    <p class="hint">恢復預設會清除檢視、排序、分頁、分組、篩選與收藏等偏好；TFS 連線、Bot、專案關聯與審核歷程不受影響。</p>
+    </div>
+    </details><details class="settingsection card" id="layoutSection" data-tone="teal"><summary><span class="cardicon"><span class="ic i-layers" aria-hidden="true"></span></span><span class="cardtext"><strong>專案與存放庫管理</strong><small>專案別名、專案與存放庫的顯示順序</small></span></summary>
+    <div class="cardbody">
     <div class="lm-bar"><span id="layoutStatus" class="muted" role="status"></span><span class="lm-acts"><button type="button" id="layoutRefresh" class="btn small" title="重新讀取 TFS 可存取的專案與存放庫">重新整理</button><button type="button" id="layoutReset" class="btn small" title="專案與存放庫恢復預設順序（收藏優先，再依名稱）；別名保留">恢復預設排序</button></span></div>
     <ul id="layoutList" class="lm-list" aria-label="專案與存放庫（可拖拉或用上下按鈕調整順序）"></ul>
-    </details><details class="settingsection" id="transferSection"><summary>匯出／匯入設定</summary>
+    </div>
+    </details><details class="settingsection card" id="transferSection" data-tone="violet"><summary><span class="cardicon"><span class="ic i-transfer" aria-hidden="true"></span></span><span class="cardtext"><strong>匯出及匯入設定</strong><small>換安裝方式或換電腦時帶走設定</small></span></summary>
+    <div class="cardbody">
     <p class="hint">把這台電腦的外掛設定帶到另一個安裝（例如從資料夾安裝改成 Git 安裝，或換電腦）。包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或任何密碼。</p>
     <div class="row"><button type="button" id="exportSettings" class="btn small">匯出（複製 JSON）</button><button type="button" id="exportFile" class="btn small" title="選擇存放位置，把設定存成 .json 檔">另存 JSON 檔…</button><span id="exportStatus" class="muted" role="status"></span></div>
     <details id="exportBox" hidden><summary>顯示匯出內容</summary><textarea id="exportText" class="tx-text" readonly rows="8" aria-label="匯出的設定 JSON"></textarea></details>
@@ -133,24 +187,45 @@
     <textarea id="importText" class="tx-text" rows="5" spellcheck="false" autocomplete="off" placeholder='{"format":"orca-tfs-pr-settings", …}'></textarea>
     <div class="row"><button type="button" id="importPreview" class="btn small">預覽</button><button type="button" id="importFile" class="btn small" title="選擇先前另存的 .json 檔，內容會填入上方欄位">從檔案讀入…</button><input type="file" id="importFileInput" accept=".json,application/json" hidden><span id="importStatus" class="muted" role="status"></span></div>
     <div id="importPlan" class="tx-plan" hidden><p id="importMeta" class="hint"></p><ul id="importParts" class="tx-parts" aria-label="要匯入的項目"></ul><div class="row"><button type="button" id="importApply" class="btn small primary">確認匯入</button><button type="button" id="importCancel" class="btn small">取消</button></div></div>
-    </details><details class="settingsection"><summary>診斷資訊</summary><button type="button" id="diagnostics" class="btn small">更新診斷資訊</button><dl id="diagList" class="diag"></dl>
-    <details><summary>原始診斷資料</summary><pre id="diagnosticText"></pre></details></details>
+    </div>
+    </details><details class="settingsection card" id="diagSection" data-tone="slate"><summary><span class="cardicon"><span class="ic i-pulse" aria-hidden="true"></span></span><span class="cardtext"><strong>診斷資訊</strong><small>版本、查詢效能、快取、中繼與資料中心狀態</small></span></summary>
+    <div class="cardbody"><button type="button" id="diagnostics" class="btn small">更新診斷資訊</button><dl id="diagList" class="diag"></dl>
+    <details><summary>原始診斷資料</summary><pre id="diagnosticText"></pre></details></div></details>
   </div>
 </details>
 
 <details id="helpPanel" class="drawer"><summary hidden>使用說明</summary><div class="drawerbody helpbody">
-<div class="drawerhead"><strong>使用說明</strong><button type="button" class="btn small" id="replayIntro">重看快速入門</button><button type="button" class="btn ghost small" data-close="helpPanel">返回 PR 清單</button></div>
+<div class="drawerhead"><strong>使用說明</strong><button type="button" class="btn small" id="replayIntro">重新執行首次設定</button><button type="button" class="btn ghost small" data-close="helpPanel">返回 PR 清單</button></div>
 <p>先連線 TFS 並搜尋 PR，再選擇是否使用 Bot。Orca 專案關聯完全選用。</p>
 <details open><summary>基本操作與搜尋語法</summary><p>設定 Collection 後，以「專案 → 存放庫 → PR」瀏覽；點標題看詳情。可依專案、存放庫、狀態、建立者篩選（四個欄位皆可複選：同一欄位符合任一項即可，不同欄位須同時符合；勾選後關閉選單才查詢），切換排序、分頁及精簡／詳細／表格檢視。★ 只代表收藏，不代表 Orca 關聯。</p><p>拖拉專案或存放庫標題左側的握把（或在標題上按 Alt+↑／↓）可調整群組順序；排序選單只排列群組內的 PR。專案別名與完整順序在「設定 → 專案與存放庫管理」調整，別名只影響畫面顯示。</p><p><code>#12345</code> 只找編號完全相同的 PR；<code>12345</code> 會比對包含這段數字的編號或文字。<code>登入 修正</code> 代表兩個關鍵字都需符合，可跨標題、建立者、專案、存放庫比對，不分大小寫。已完成或已放棄的 PR 請切換「全部狀態」。</p><div class="row"><button type="button" class="btn small" data-search-example="#12345">試試 #12345 精確搜尋</button><button type="button" class="btn small" data-search-example="登入 修正">試試關鍵字搜尋</button></div><p class="hint">按範例會更新搜尋內容並立即查詢；不會送 Bot。</p></details>
-<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇可用 Bot。沒有 Bot 時，到「設定 → 審核 Bot」按「建立 Bot」從範本建立（或依引導手動設定預設 SOUL），確認 Bot 有 TFS 存取能力。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>「派送中」請等待；「已送達 Bot」代表收到，並不代表審核完成。點清單列的 Bot 狀態標籤可直接開啟審核 chat（多個時開最後活動的），或查看 TFS 審核結果。出現新 Commit 時可再送複審。</li></ol><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定引導</button></details>
+<details id="helpBot"><summary>Bot 設定與送審流程</summary><ol><li>從「審核 Bot」選單選擇已在 Orca 建立的 Bot。沒有 Bot 時，先在 Orca 新增 Bot，到「設定 → Soul 範本」複製參考範本貼到它的 SOUL.md，並確認 Bot 有 TFS 存取能力。外掛不會建立 Bot 或修改 SOUL.md。</li><li>找到 PR 後按「送審」。外掛會即時驗證 PR 狀態及 Commit；草稿或重複送審等情況需要確認。</li><li>「派送中」請等待；「已送達 Bot」代表收到，並不代表審核完成。點清單列的 Bot 狀態標籤可直接開啟審核 chat（多個時開最後活動的），或查看 TFS 審核結果。出現新 Commit 時可再送複審。</li></ol><p>「全域預設 Bot」之外，可在「審核 Bot → 專案與存放庫的預設 Bot」為 TFS 專案或存放庫指定其他 Bot（存放庫 &gt; 專案 &gt; 全域，未指定時繼承）。本版送審只送給全域預設 Bot；預計由其他 Bot 審核的 PR 會標示「尚未支援派送」，不會改送。</p><p>Bot 不是查詢的必要條件。尚未設定時仍可搜尋 TFS，或複製審核訊息供手動使用。</p><button type="button" class="btn small" data-guide="bot">開啟 Bot 設定</button> <button type="button" class="btn small" data-guide="soul">查看 Soul 範本</button></details>
 <details><summary>Orca 專案關聯（選用）</summary><p>預設「全部 TFS」可搜尋所有可讀取 PR。「Orca 專案」只查已關聯的存放庫；「目前 Workspace」只查目前工作區對應的存放庫。按「專案關聯」可偵測、手動選擇 TFS Project／Repository、解除及重新確認。名稱相同只作候選，多個候選需自行選擇。</p><p>沒有 Git Remote、非 TFS 或遠端專案可維持未關聯；不會禁止送審。找不到關聯時不會自動擴大範圍，可主動選「瀏覽全部 TFS」。開啟 Workspace 只開啟既有工作區，不建立 Worktree、切分支或啟動 Agent。</p><button type="button" class="btn small" data-guide="links">管理專案關聯</button></details>
 <details><summary>如何選擇效能模式</summary><p><b>平衡（建議）</b>：適合大多數人，保留少量記憶體快取，切換搜尋更順暢。<b>低資源</b>：同時開很多工具或記憶體吃緊時使用，少留快取，查詢可能較慢。<b>效能</b>：經常跨大量 PR 搜尋時使用，保留較多快取並使用較多記憶體。</p><p>三種模式都會查詢完整符合範圍，保留歷史搜尋；不會因省記憶體而省略舊 PR。快取只在記憶體，閒置會釋放。</p><button type="button" class="btn small" data-guide="performance">選擇快取模式</button></details>
 <details><summary>匯出／匯入設定（換安裝方式或換電腦）</summary><p>Orca 依安裝來源分開保存外掛資料，從資料夾安裝改成 Git 安裝（或換電腦）時，設定不會自動帶過去。先在舊的安裝開「設定 → 匯出／匯入設定」按「匯出（複製 JSON）」，或按「另存 JSON 檔…」選位置存成檔案；再到新的安裝貼上（或按「從檔案讀入…」選那個檔），按「預覽」、勾選項目後「確認匯入」。</p><p>包含 TFS 連線、檢視偏好與收藏、存放庫配色、專案別名與排序、審核 Bot、Orca 專案關聯；不含 PR 資料、送審紀錄或密碼。格式錯誤時不會變更任何設定；Orca 專案關聯只匯入這台電腦找得到的專案。</p></details>
-<details id="helpStorage"><summary>資料儲存、備份與重新安裝</summary><p>外掛設定與 PR 審核歷程放在「資料中心」資料夾（預設 <code>%LOCALAPPDATA%\Orca-TFSPR</code>），與外掛安裝目錄分開；重新安裝或更新外掛不會刪除它。可在「設定 → 資料儲存」改到 D 槽、E 槽等其他本機資料夾。</p><p>改位置時可選「搬移目前資料」（先複製、逐一驗證後才切換，原位置保留不刪除）、「建立空的資料中心」或「使用此位置已有的資料」；已有資料的資料夾不會被覆蓋或合併。審核 Bot 中繼執行中時不能切換，請先在 Bot 面板關閉中繼。</p><p>備份：關閉 Orca（或確認沒有進行中的審核）後，複製整個資料中心資料夾即可。重新安裝後，在「資料儲存」輸入原本的資料夾，選「使用此位置已有的資料」即可恢復；同一台電腦上通常會自動找到上次的位置。資料中心不含密碼或 Token；Bot 與 Orca 專案關聯以這台電腦的 Orca 為準。</p><button type="button" class="btn small" data-guide="storage">開啟資料儲存設定</button></details>
+<details id="helpStorage"><summary>資料儲存、備份與重新安裝</summary><p>外掛設定與 PR 審核歷程放在「資料中心」資料夾（預設 <code>%LOCALAPPDATA%\Orca-TFSPR</code>），與外掛安裝目錄分開；重新安裝或更新外掛不會刪除它。可在首次設定或「設定 → 一般設定 → 資料儲存」改到 D 槽、E 槽等其他本機資料夾，並可用「瀏覽…」選擇資料夾。</p><p>改位置時可選「搬移目前資料」（先複製、逐一驗證後才切換，原位置保留不刪除）、「建立空的資料中心」或「使用此位置已有的資料」；已有資料的資料夾不會被覆蓋或合併。審核 Bot 中繼執行中時不能切換，請先在 Bot 面板關閉中繼。</p><p>備份：關閉 Orca（或確認沒有進行中的審核）後，複製整個資料中心資料夾即可。重新安裝後，在首次設定選「使用既有資料中心」（或在「資料儲存」選原本的資料夾、「使用此位置已有的資料」）即可恢復設定與審核歷程；同一台電腦上通常會自動找到上次的位置。資料中心不含密碼或 Token；Bot 與 Orca 專案關聯以這台電腦的 Orca 為準。</p><button type="button" class="btn small" data-guide="storage">開啟資料儲存設定</button></details>
 <details id="helpTroubleshooting"><summary>常見問題與復原操作</summary><dl><dt>尚未設定</dt><dd>尚未填入 TFS Collection 時請先設定連線；尚未設定 Bot 只影響送審。</dd><dt>尚未關聯</dt><dd>在「專案關聯」手動選擇存放庫，或主動改用全部 TFS，不需完成關聯才能使用。</dd><dt>沒有 PR</dt><dd>只在成功查詢後表示目前條件無結果；先清除搜尋／篩選或改查全部狀態。</dd><dt>權限不足</dt><dd>401／403 請確認目前 Windows 帳號可讀取該 TFS Collection、Project 與 Repository，必要時聯絡管理員。</dd><dt>同步失敗</dt><dd>檢查網路、VPN、Collection 網址或 TFS 服務後按重試。仍有同範圍快取時會保留，資料可能不是最新，不代表沒有 PR。</dd><dt>中繼未啟動或閒置已結束</dt><dd>首次送審前、或中繼閒置 60 分鐘自行結束後都是正常狀態，送出時會自動啟動，不需另外啟動服務。</dd><dt>中繼異常或收件結果不明</dt><dd>先看 Bot chat 是否收到，別立即重送。於 Bot 面板重新檢查中繼；停止的已知分頁可關閉後重建；建立結果不明時先檢查多餘分頁再重設。重設不會自動重新送審。</dd></dl><button type="button" class="btn small" data-guide="connection">檢查連線設定</button></details>
 </div></details>
 <div class="rangebar" hidden><label for="queryRange">查詢範圍</label><select id="queryRange"><option value="all">全部 TFS</option><option value="orca">Orca 專案</option><option value="workspace">目前 Workspace</option></select><button id="linksToggle" type="button" class="btn small" aria-expanded="false" aria-controls="linksPanel">專案關聯</button></div>
-<details id="linksPanel" class="drawer"><summary hidden>Orca 專案關聯</summary><div class="drawerbody"><div class="drawerhead"><strong>Orca 專案關聯</strong><button id="redetect" type="button" class="btn small">重新偵測</button><button id="browseAll" type="button" class="btn small">瀏覽全部 TFS</button></div><p class="hint">收藏與關聯各自獨立；同名存放庫只作候選。解除後維持未關聯，選擇存放庫可重新關聯。</p><label class="linksearch"><span class="sr">搜尋專案關聯</span><input id="linksSearch" type="search" placeholder="搜尋 Orca 專案、TFS 專案或存放庫"></label><p id="linksStatus" role="status"></p><div id="linksRows"></div></div></details>
+<details id="linksPanel" class="drawer"><summary hidden>Orca 專案關聯</summary><div class="drawerbody"><div class="drawerhead"><strong>Orca 專案關聯</strong><button id="redetect" type="button" class="btn small">重新偵測</button><button id="browseAll" type="button" class="btn small">瀏覽全部 TFS</button></div><p class="hint">把 Orca 專案與 TFS 存放庫對應起來，就能依 Orca 專案或目前 Workspace 縮小查詢範圍。收藏與關聯各自獨立；同名存放庫只作候選。解除後維持未關聯，選擇存放庫可重新關聯。專案別名與排序在「一般設定 → 專案與存放庫管理」。</p><label class="linksearch"><span class="sr">搜尋專案關聯</span><input id="linksSearch" type="search" placeholder="搜尋 Orca 專案、TFS 專案或存放庫"></label><p id="linksStatus" role="status"></p><div id="linksRows"></div></div></details>
+<details id="soulPanel" class="drawer"><summary hidden>Soul 範本</summary><div class="drawerbody">
+<div class="drawerhead"><strong>Soul 範本</strong><button type="button" class="btn ghost small" data-close="soulPanel">返回 PR 清單</button></div>
+<p class="hint soulintro">參考範本只供閱讀與複製：在 Orca 自行建立 Bot，打開它的 <code>SOUL.md</code>，貼上範本後依團隊需求調整。範本只定義角色、審核範圍與行為原則；外掛不會建立 Bot、安裝 Skill 或修改 SOUL.md。建議先用「綜合 PR 審核」，其他專項範本可在需要深入檢查時另外使用，不需要建立多個 Bot。</p>
+<p id="soulError" class="alert warn" role="status" hidden></p>
+<div class="soulgrid">
+  <div id="soulList" class="soullist" role="radiogroup" aria-label="Soul 範本"></div>
+  <section id="soulView" class="card soulview" data-tone="amber" aria-labelledby="soulName" hidden>
+    <header class="soulhead">
+      <div class="soultitle"><strong id="soulName"></strong><span id="soulBadge" class="pill rec" hidden>推薦</span></div>
+      <p id="soulSummary" class="hint"></p>
+      <ul id="soulFocus" class="focuslist" aria-label="審核重點"></ul>
+      <div class="row soulacts"><button type="button" id="soulCopy" class="btn small primary"><span class="ic i-copy" aria-hidden="true"></span>複製 Markdown</button><div class="seg" role="group" aria-label="顯示方式"><button type="button" id="soulModePreview" aria-pressed="true">預覽</button><button type="button" id="soulModeSource" aria-pressed="false">Markdown 原文</button></div><span id="soulCopyStatus" class="muted" role="status" aria-live="polite"></span></div>
+      <div id="soulSlot"></div>
+    </header>
+    <div id="soulPreview" class="md soulmd"></div>
+    <textarea id="soulSource" class="soulsrc" readonly hidden aria-label="Markdown 原文"></textarea>
+  </section>
+</div>
+</div></details>
 <p id="rangeWarning" class="alert warn" role="status" hidden></p>
 <section class="filters" aria-label="搜尋與篩選">
   <div class="searchbox"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><label class="sr" for="search">搜尋標題、PR 編號、建立者、專案、存放庫</label><input type="search" id="search" placeholder="搜尋標題、#編號、建立者、專案、存放庫（/）" autocomplete="off" aria-describedby="searchHint"><div id="searchHint" class="searchhint">例如 <code>#12345</code> 精確找編號；<code>登入 修正</code> 搜尋同時符合的關鍵字。<button type="button" id="searchHelp" class="btn small">搜尋說明</button></div></div>

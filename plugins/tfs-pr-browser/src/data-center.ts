@@ -40,14 +40,18 @@ export const SETTING_FILES = {
   tfsCollectionUrl: { file: 'connection.json', field: 'tfsCollectionUrl' },
   prefs: { file: 'preferences.json', field: 'prefs' },
   'onboarding.v1.dismissed': { file: 'preferences.json', field: 'onboardingDismissed' },
+  /** v0.7.1 first-run setup: { completed: true, at, version, via } once the person finished (or an upgrade skipped) it. */
+  'setup.v1': { file: 'preferences.json', field: 'setup' },
   'layout.v1': { file: 'layout.json', field: 'layout' },
   'repoColors.v3': { file: 'appearance.json', field: 'repoColors' },
   'repositoryLinks.v1': { file: 'associations.json', field: 'repositoryLinks' },
   dispatchBot: { file: 'bots.json', field: 'dispatchBot' },
+  /** v0.7.1 project / repository default Bots (the global default stays `dispatchBot`). */
+  'botRouting.v1': { file: 'bots.json', field: 'routing' },
 } as const
 export type SettingKey = keyof typeof SETTING_FILES
 /** Keys the panel itself reads and writes through the worker. */
-export const PANEL_KEYS: readonly string[] = ['prefs', 'repoColors.v3', 'onboarding.v1.dismissed']
+export const PANEL_KEYS: readonly string[] = ['prefs', 'repoColors.v3', 'onboarding.v1.dismissed', 'setup.v1']
 /** Copied by a migration. cache, runtime and logs belong to one location and are not carried. */
 const PORTABLE_DIRS: DirName[] = ['settings', 'reviewHistory', 'bots', 'backups']
 /** Lock, election and temporary files of a writer are never copied; a live SQLite database is copied by the Backup API. */
@@ -278,6 +282,24 @@ export type Inspection = {
   storageId: string | null; schemaVersion: number | null; freeBytes: number | null; incomplete: boolean
   /** File-sync client the folder lies in (a warning; '' when none). */
   cloud: string
+  /** v0.7.1: what an existing data center holds (state 'center'), read only, so the person can confirm before using it. */
+  preview?: CenterPreview
+}
+export type CenterPreview = { createdAt: string; engine: 'sqlite' | 'json'; reviewHistory: string; settings: string[]; connection: string; historyRecords: number | null }
+/** Settings files and review history of an existing data center (manifest already valid). Never writes or repairs. */
+export function previewCenter(root: string, m: Manifest): CenterPreview {
+  const settingsDir = path.join(root, m.directories.settings), historyDir = path.join(root, m.directories.reviewHistory)
+  let settings: string[] = []
+  try { settings = fs.readdirSync(settingsDir).filter(n => /\.json$/i.test(n)).sort() } catch {}
+  let connection = ''
+  try { const d = JSON.parse(fs.readFileSync(path.join(settingsDir, 'connection.json'), 'utf8').replace(/^\uFEFF/, '')); if (d?.format === SETTINGS_FORMAT && typeof d.values?.tfsCollectionUrl === 'string') connection = d.values.tfsCollectionUrl.slice(0, 300) } catch {}
+  const engine = m.storage?.reviewHistory?.engine === 'sqlite' ? 'sqlite' : 'json'
+  let historyRecords: number | null = null
+  if (engine === 'sqlite') {
+    const s = sqliteModule(), file = path.join(historyDir, m.storage!.reviewHistory.file)
+    if (s && fs.existsSync(file)) try { const db = new s.DatabaseSync(file, { readOnly: true }); try { historyRecords = Number(db.prepare('SELECT count(*) AS n FROM reviews').get().n) } finally { db.close() } } catch {}
+  } else try { historyRecords = fs.readdirSync(path.join(historyDir, 'records')).filter(n => /^[0-9a-f-]{36}\.json$/i.test(n)).length } catch {}
+  return { createdAt: m.createdAt, engine, reviewHistory: m.directories.reviewHistory, settings, connection, historyRecords }
 }
 type Store = { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
 export type DataCenterDeps = {
@@ -628,6 +650,7 @@ export class DataCenter {
     const m = readManifest(p)
     if (m.state === 'ok') {
       r.storageId = m.manifest.storageId; r.schemaVersion = m.manifest.schemaVersion
+      r.preview = previewCenter(p, m.manifest)
       return { ...r, state: 'center', message: '這是既有的資料中心（建立於 ' + new Date(m.manifest.createdAt).toLocaleString('zh-TW', { hour12: false }) + '）。可直接使用其中的設定與審核歷程；不會覆蓋或合併。' + (r.writable ? '' : ' 注意：目前沒有寫入權限，只能讀取。'), modes: ['use'] }
     }
     if (m.state !== 'missing') return stop(m.state === 'unreadable' ? 'unreadable' : m.state, m.error + (m.state === 'corrupt' || m.state === 'foreign' ? ' 外掛不會覆蓋或重建；請修正 manifest.json，或選擇其他資料夾。' : ''))

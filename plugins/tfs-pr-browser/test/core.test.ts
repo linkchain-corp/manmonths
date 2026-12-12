@@ -1,7 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { setBase, normalize as norm, defaultQuery, creators, matches, pages, latestActivity, Gate, reviewText, queryOf } from '../src/core'
 import { writeClipboard } from '../src/clipboard'
-import { DEFAULT_SOUL } from '../src/soul'
 import { readFile } from 'node:fs/promises'
 import { createQueryClock, personOptions, manualCopy, normalizePrefs, DEFAULT_PREFS, statText, botState, reviewPhase, shouldPollBot, prState, relTime, popupPosition } from '../src/ui-helpers.js'
 const normalize=(r:any,p:any)=>norm(r,p,'collection')
@@ -149,15 +148,6 @@ test('worker clipboard only accepts review text and reports copied only after an
   const refused=await writeClipboard('rm -rf / 請審核',async()=>{throw new Error('must not run')})
   assert.equal(refused.copied,false)
 })
-test('clipboard accepts the exact default SOUL and nothing similar',async()=>{
-  const calls:string[]=[]
-  const exec=async(file:string,_args:string[],input:Buffer|null)=>{if(input)calls.push(input.toString('utf16le'));return calls.at(-1)??''}
-  if(process.platform==='win32')assert.equal((await writeClipboard(DEFAULT_SOUL,exec)).copied,true)
-  assert.equal((await writeClipboard(DEFAULT_SOUL+' ',exec)).copied,false)
-  assert.equal(DEFAULT_SOUL.includes('LC-Orca-Agent'),false)
-  assert.equal(DEFAULT_SOUL.includes('Code Review'),true)
-})
-
 test('v0.3.1: PR number search keeps substring semantics; #number is exact; refines only narrows', async () => {
   const { idSearchOf, textMatches, refines } = await import('../src/core')
   const pr = (id: number, title = 'x') => normalize({ ...raw(id), title }, project)

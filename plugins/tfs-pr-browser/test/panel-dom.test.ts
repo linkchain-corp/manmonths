@@ -13,7 +13,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;factory?:(name:string,input:any)=>any}
+type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -32,6 +32,7 @@ async function setup(opts:Opts={}){
   const layoutStore=new LayoutStore({get:async(k:string)=>layoutData.has(k)?JSON.parse(JSON.stringify(layoutData.get(k))):null,set:async(k:string,v:any)=>{layoutData.set(k,JSON.parse(JSON.stringify(v)))}})
   if(opts.storedPrefs!==undefined)storage.set('prefs',opts.storedPrefs)
   if(opts.introDismissed!==undefined)storage.set('onboarding.v1.dismissed',opts.introDismissed)
+  if(opts.setup!==undefined)storage.set('setup.v1',opts.setup)
   for(const [k,v] of Object.entries(opts.legacyStorage||{}))storage.set(k,v)
   if(opts.storedRepoColors!==undefined)storage.set('repoColors.v3',opts.storedRepoColors)
   let extras:any={},historyReply:any=null,extraHook:null|((input:any)=>any)=null,detailHook:null|((input:any)=>any)=null
@@ -78,7 +79,10 @@ async function setup(opts:Opts={}){
       if(name==='dataCenter.inspect'&&state.inspectHook)return state.inspectHook(input)
       if(name==='dataCenter.apply'&&state.applyHook)return state.applyHook(input)
       if(name==='dataCenter.measure')return {stats:{settingsFiles:6,historyRecords:128,bytes:13107200,measuredAt:'2026-12-01T02:03:04Z'}}
-      if(name==='connection.get')return opts.connection??{configured:true,base:'https://tfs.example.com/tfs/DefaultCollection'}
+      if(name==='connection.get')return state.connectionAfter??opts.connection??{configured:true,base:'https://tfs.example.com/tfs/DefaultCollection'}
+      if(name==='connection.test')return state.testHook?state.testHook(input):{ok:true,user:'王小明',projects:2,base:input.base}
+      if(name==='folders.list')return state.foldersHook?state.foldersHook(input):{ok:true,path:'',parent:'',drives:[{root:'C:\\',label:'',type:'Fixed',usable:true,freeBytes:null}],folders:[],truncated:false,dataCenter:null}
+      if(name==='soul.templates')return opts.soul??{ok:true,templates:[{id:'comprehensive',name:'綜合 PR 審核',recommended:true,summary:'預設',focus:['正確性'],file:'comprehensive.md',markdown:'# 綜合 PR 審核\n'}]}
       if(name==='connection.save'){if(input.base==='bad')throw new Error('TFS Collection 網址格式不正確');return {configured:true,base:input.base}}
       if(name==='relay.status')return botList.relay
       if(name==='view.query'){state.lastRequest=input.requestId;state.lastQuery=input.query;const result={...summary(input.requestId),query:input.query,state:'loading',cached:state.cached,page:pageOf(input),progress:{done:0,total:2,pages:0,read:0}};if(state.holdQuery){state.holdQuery=false;await new Promise<void>(resolve=>{state.releaseQuery=resolve})}return result}
@@ -89,12 +93,13 @@ async function setup(opts:Opts={}){
       if(name==='meta.projects')return {projects:opts.projects||[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'}]}
       if(name==='meta.repos'){const all=[{id:G(11),name:'web',projectId:G(1)},{id:G(12),name:'api',projectId:G(1)},{id:G(21),name:'web',projectId:G(2)}];return {project:input.project,repos:input.project?all.filter(r=>r.projectId===input.project):all}}
       if(name==='people.list')return {state:'complete',people:[{id:G(101),name:'同名',account:'DOMAIN\\one'},{id:G(102),name:'同名',account:'DOMAIN\\two'}]}
-      if(name.startsWith('bots.factory.')&&opts.factory)return opts.factory(name,input)
       if(name==='bot.list')return botList
+      // v0.7.1 Bot routing: the same document the worker keeps (IDs only), per test.
+      if(name==='botRouting.get')return {...JSON.parse(JSON.stringify(state.routing||{projects:{},repos:{}})),scope:'',loaded:true,error:''}
+      if(name==='botRouting.set'){if(state.routingFails)throw new Error('資料中心無法寫入');const r=state.routing||(state.routing={projects:{},repos:{}});if(input.level==='project'){if(input.botId)r.projects[input.projectId]=input.botId;else delete r.projects[input.projectId]}else{if(input.botId)r.repos[input.repoId]={projectId:input.projectId,botId:input.botId};else delete r.repos[input.repoId]}return {...JSON.parse(JSON.stringify(r)),scope:'',loaded:true,error:''}}
       if(name==='settings.export')return {text:'{"format":"orca-tfs-pr-settings"}',copied:false,reason:''}
       if(name==='settings.importPreview')return {ok:false,error:'測試用'}
-      if(name==='bot.defaultSoul')return {name:'PR 審核',soul:'# PR 審核\n預設 SOUL'}
-      if(name==='clipboard.write'||name==='clipboard.writeSoul')return clipboard
+      if(name==='clipboard.write'||name==='clipboard.writeSoulTemplate')return clipboard
       if(name==='dispatch.send')return sendReplies.shift()
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
       if(name==='reviewHistory.digests')return reviews
@@ -460,27 +465,10 @@ test('DOM v0.4.1 associations use read-only summaries, search, edit/cancel/save 
  }finally{t.close()}
 })
 
-test('新手引導：初次非強制顯示、關閉保存、下次隱藏，說明可重開且不發出查詢',async()=>{
- const t=await setup()
- try{
-  assert.equal(t.by('onboarding').hidden,false)
-  assert.equal(t.callsOf('view.query').length,1)
-  t.by('dismissIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,true);assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
-  const queries=t.callsOf('view.query').length
-  t.by('helpBtn').click();await t.tick(0)
-  assert.equal(t.by('helpPanel').open,true)
-  t.by('replayIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.by('helpPanel').open,false)
-  assert.equal(t.callsOf('view.query').length,queries)
-  assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
-  const reopened=await setup({introDismissed:true});try{assert.equal(reopened.by('onboarding').hidden,true)}finally{reopened.close()}
- }finally{t.close()}
-})
-
-test('新手引導：儲存失敗仍可關閉、告知未保存，不阻止查詢',async()=>{
+test('首次設定：完成狀態儲存失敗仍可關閉、告知未保存，不阻止查詢',async()=>{
  const t=await setup({introWriteFails:true})
  try{
+  t.by('helpBtn').click();t.by('replayIntro').click();await t.tick(0)
   t.by('dismissIntro').click();await t.tick(0)
   assert.equal(t.by('onboarding').hidden,true)
   assert.equal(t.by('errorText').textContent.includes('無法儲存'),true)
@@ -507,29 +495,11 @@ test('內建說明：精確編號與關鍵字範例由使用者觸發，Escape �
  }finally{t.close()}
 })
 
-test('未設定連線：提供直接設定入口，不誤判無 PR；儲存後開始查詢',async()=>{
- const t=await setup({connection:{configured:false,base:''}})
- try{
-  assert.equal(t.by('connectionNotice').hidden,false)
-  assert.equal(t.callsOf('view.query').length,0)
-  assert.equal(t.by('count').textContent,'尚未連線')
-  t.win.document.querySelector('#connectionNotice [data-guide]').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.win.document.activeElement,t.by('introCollectionUrl'))
-  t.by('introCollectionUrl').value='bad';t.by('introConnectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
-  assert.equal(t.by('introConnectionStatus').textContent.includes('未儲存'),true);assert.equal(t.callsOf('view.query').length,0)
-  assert.equal(t.by('startIntro').disabled,true);assert.equal(t.by('onboarding').hidden,false)
-  t.by('introCollectionUrl').value='https://tfs.example.com/tfs/C';t.by('introConnectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
-  assert.equal(t.by('connectionNotice').hidden,true);assert.equal(t.callsOf('view.query').length,1)
-  assert.equal(t.by('startIntro').disabled,false);assert.equal(t.by('onboarding').hidden,false)
-  t.by('startIntro').click();await t.tick(0);assert.equal(t.by('onboarding').hidden,true)
- }finally{t.close()}
-})
-
 test('Bot 與中繼：未啟動為正常，異常給復原入口，Bot 讀取失敗不冒充未設定',async()=>{
  const t=await setup({bots:{ok:false,bots:[],selected:'',error:{message:'讀取失敗'},relay:{running:false,pendingCreate:true}}})
  try{
   assert.equal(t.by('botIssueText').textContent.includes('無法讀取 Bot'),true)
-  assert.equal(t.by('botGuide').hidden,true)
+  assert.equal(t.by('botGuide').classList.contains('attention'),false);assert.equal(t.by('botState').textContent,'讀取失敗')
   assert.equal(t.by('relayIssue').hidden,false);assert.equal(t.by('relayReset').hidden,false)
   assert.equal(t.callsOf('view.query').length,1)
   t.by('relayRecheck').click();await t.tick(0);assert.equal(t.callsOf('relay.status').length,1)
@@ -822,21 +792,6 @@ test('DOM send button: busy at once and disabled, then delivered or failed from 
   assert.match(sendBtn().title,/不代表審核完成/)
  }finally{t.close()}
 })
-test('DOM without a usable Bot keeps browsing visible; settings opens the guide on demand',async()=>{
- const t=await setup({bots:{ok:true,bots:[{id:G(501),name:'Paused',paused:true}],selected:'',relay:{running:false}}})
- try{
-  await t.complete()
-  assert.equal(t.by('botPanel').open,false);assert.equal(t.by('management').hidden,true)
-  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0)
-  assert.equal(t.by('botPanel').open,true);assert.equal(t.by('botGuide').hidden,false)
-  assert.equal(t.by('soulText').value.startsWith('# PR 審核'),true)
-  const send=t.buttons(t.by('rows'),'送審')[0];assert.equal(send.disabled,true)
-  t.setBots({ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:true}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('botGuide').hidden,true);assert.equal(t.buttons(t.by('rows'),'送審')[0].disabled,false)
-  assert.equal(t.by('botSummary').textContent,'PR 審核')
- }finally{t.close()}
-})
 test('DOM combobox keyboard ticks exact identities (same names apart); IME does not issue intermediate searches',async()=>{
  const t=await setup({introDismissed:true})
  try{
@@ -957,111 +912,6 @@ test('DOM a delayed initial response cannot roll back a completed page of the sa
  } finally {t.close()}
 })
 
-
-test('Welcome shows live TFS results, optional states and a single primary start action without extra requests',async()=>{
- const t=await setup()
- try {
-  assert.equal(t.by('introTfsState').textContent,'查詢中')
-  assert.equal(t.by('introTfsAction').hidden,true)
-  assert.equal(t.win.document.activeElement,t.by('introTitle'))
-  assert.equal(t.by('onboarding').querySelectorAll('.introoptional').length,2)
-  assert.equal(t.by('onboarding').querySelectorAll('.btn.primary').length,1)
-  assert.equal(t.by('onboarding').querySelector('[data-guide=search]'),null)
-  await t.complete()
-  assert.equal(t.by('introTfsState').textContent,'可使用')
-  assert.equal(t.by('introTfsAction').hidden,true)
-  assert.equal(t.by('introBotState').textContent,'已就緒')
-  assert.equal(t.by('introBotAction').textContent,'管理 Bot')
-  assert.equal(t.by('introLinksState').textContent,'尚未載入')
-  const before=t.remoteCalls()
-  t.by('startIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,true)
-  assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
-  assert.equal(t.win.document.activeElement,t.by('search'))
-  assert.equal(t.remoteCalls(),before)
-  t.by('helpBtn').click();t.by('replayIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,false)
-  assert.equal(t.by('introTfsState').textContent,'可使用')
-  assert.equal(t.remoteCalls(),before)
-  assert.equal(t.callsOf('connection.get').length,1);assert.equal(t.callsOf('bot.list').length,1)
-  assert.equal(t.callsOf('links.list').length,0);assert.equal(t.callsOf('view.query').length,1)
- } finally {t.close()}
-})
-
-test('Welcome requires a saved connection even if onboarding was dismissed before; Escape and navigation cannot bypass it',async()=>{
- const t=await setup({introDismissed:true,connection:{configured:false,base:''},bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
- try {
-  assert.equal(t.by('introTfsState').textContent,'尚未設定')
-  assert.equal(t.by('introTfsAction').hidden,true)
-  assert.equal(t.by('introTfsAction').textContent,'設定連線')
-  assert.equal(t.by('introBotState').textContent,'尚未設定')
-  assert.equal(t.by('introBotAction').textContent,'設定 Bot')
-  assert.equal(t.by('startIntro').disabled,true)
-  assert.equal(t.callsOf('view.query').length,0)
-  t.by('startIntro').click();await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,false)
-  assert.equal(t.by('connectionNotice').hidden,false)
-  t.by('dismissIntro').click();await t.tick(0);assert.equal(t.by('onboarding').hidden,false)
-  t.by('introCollectionUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,false)
-  t.by('settingsBtn').click();assert.equal(t.by('management').hidden,true)
-  assert.equal(t.by('introConnectionForm').hidden,false)
-  t.by('introCollectionUrl').focus();t.by('introCollectionUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true}))
-  assert.equal(t.win.document.activeElement,t.by('introSaveConnection'))
- } finally {t.close()}
-})
-
-test('Welcome reflects partial/error query results and existing links without fetching on replay',async()=>{
- const t=await setup()
- try {
-  await t.complete()
-  t.state.viewState='partial';await t.complete()
-  assert.equal(t.by('introTfsState').textContent,'部分可使用')
-  assert.equal(t.by('introTfsAction').hidden,false)
-  t.state.viewState='error';t.state.error='HTTP 403';await t.complete()
-  assert.equal(t.by('introTfsState').textContent,'查詢失敗')
-  assert.equal(t.by('startIntro').disabled,false)
-  await t.emit('links.changed',{rows:[{id:'p',state:'linked',link:{repoId:G(11),tfsProjectId:G(1)},workspaces:[]}]})
-  assert.equal(t.by('introLinksState').textContent,'已就緒 · 1 個')
-  assert.equal(t.by('introLinksAction').textContent,'管理關聯')
-  await t.emit('links.changed',{rows:[{id:'p',state:'invalid',link:{repoId:G(11),tfsProjectId:G(1)},workspaces:[]}]})
-  assert.equal(t.by('introLinksState').textContent,'關聯需確認')
-  assert.equal(t.callsOf('links.list').length,0)
- } finally {t.close()}
-})
-
-test('Welcome distinguishes Bot readiness from optional relay errors and paused Bots',async()=>{
- const t=await setup({bots:{ok:true,bots:[{id:G(500),name:'審核助手',paused:true}],selected:G(500),relay:{running:false}}})
- try {
-  assert.equal(t.by('introBotState').textContent,'尚未設定')
-  t.setBots({ok:true,bots:[{id:G(500),name:'審核助手',paused:false}],selected:G(500),relay:{running:false}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('introBotState').textContent,'已就緒')
-  assert.match(t.by('introBotText').textContent,/審核助手/)
-  t.setBots({ok:true,bots:[{id:G(500),name:'審核助手'}],selected:G(500),relay:{running:false,pendingCreate:true}})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('introBotState').textContent,'需檢查中繼')
-  t.setBots({ok:false,error:{message:'unavailable'},bots:[],selected:''})
-  t.by('reloadBots').click();await t.tick(0)
-  assert.equal(t.by('introBotState').textContent,'讀取失敗')
-  assert.equal(t.by('startIntro').disabled,false)
- } finally {t.close()}
-})
-
-test('Welcome keyboard trap excludes hidden actions; Escape dismisses and persists',async()=>{
- const t=await setup()
- try {
-  await t.complete()
-  t.by('dismissIntro').focus()
-  t.by('dismissIntro').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true}))
-  assert.equal(t.win.document.activeElement,t.by('startIntro'))
-  t.by('startIntro').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}))
-  assert.equal(t.win.document.activeElement,t.by('dismissIntro'))
-  t.by('dismissIntro').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await t.tick(0)
-  assert.equal(t.by('onboarding').hidden,true)
-  assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
- } finally {t.close()}
-})
 
 test('DOM: 30 PRs stay at 25/5 per page through project/repository collapse, expand-all and view changes',async()=>{
  const t=await setup({introDismissed:true})
@@ -2169,7 +2019,7 @@ test('v0.6.0 data storage: real status, the path in use apart from the one typed
   assert.equal(t.by('dataCenterAlert').hidden,true)
   assert.equal(t.by('dcPath').value,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR','prefilled with the path in use')
   assert.equal(t.by('dcApply').disabled,true,'nothing to apply before a check')
-  assert.equal(t.win.document.querySelector('#storageSection').textContent.includes('瀏覽'),false,'no folder picker button: the host API has none')
+  assert.equal(t.by('dcBrowse').textContent.trim(),'瀏覽…','v0.7.1: an in-panel folder browser (the host API has no folder picker)')
  }finally{t.close()}
 })
 
@@ -2239,123 +2089,423 @@ test('v0.6.0 data storage: after a switch the panel reads its preferences, colou
 
 test('v0.6.0 data storage styles use the theme variables only (light and dark follow Orca)',async()=>{
  const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8')
- const block=css.slice(css.indexOf('/* v0.6.0 data storage'))
+ const block=css.slice(css.indexOf('/* v0.6.0 data storage'),css.indexOf('/* ---- v0.7.1'))
  assert.ok(block.length>100)
  assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours: only var(--…)')
  assert.match(block,/var\(--line\)/);assert.match(block,/var\(--radius\)/)
 })
 
-// ---- v0.7.0 Bot templates and creation (panel side; the worker side is in bot-factory.test.ts) ----------------
-const FACTORY_TEMPLATE={id:'pr-review',name:'PR 審核',description:'審查 TFS Pull Request。',version:'1.0.0',defaults:{botName:'PR 審核',agent:'claude',agents:['claude','codex'],selectForDispatch:true},requirements:['Bot 要能讀取並留言 TFS PR。'],purpose:'你是資深 Code Reviewer，負責審查 TFS Pull Request。',setupNote:'',skills:['tfspr-data-center','tfspr-review-relay'],memory:[],agents:[{id:'claude',label:'Claude Code'},{id:'codex',label:'Codex'}],files:[{to:'SOUL.md',bytes:100},{to:'skills/tfspr-data-center/SKILL.md',bytes:10},{to:'skills/tfspr-review-relay/SKILL.md',bytes:10}]}
-const FACTORY_DC={ready:true,root:'D:\\Demo\\TFSPR-Data',isDefault:false,storageId:'11111111-2222-4333-8444-555555555555',botsDir:'D:\\Demo\\TFSPR-Data\\bots',bindingsDir:'D:\\Demo\\TFSPR-Data\\bots\\bindings',history:{dir:'D:\\Demo\\TFSPR-Data\\pr-logs',engine:'sqlite',file:'D:\\Demo\\TFSPR-Data\\pr-logs\\reviews.sqlite'}}
-function fakeFactory(){
-  const s:any={reservations:[] as any[],bindings:[] as any[],checks:[] as any[],applyReply:null as any,prepareReply:null as any}
-  const hook=(name:string,input:any)=>{
-    if(name==='bots.factory.status')return {templates:[FACTORY_TEMPLATE],templateErrors:[],dataCenter:FACTORY_DC,agentLabels:{claude:'Claude Code',codex:'Codex'},reservations:s.reservations,bindings:s.bindings,botsError:null,error:null}
-    if(name==='bots.factory.prepare'){if(s.prepareReply)return s.prepareReply;const r={id:'aaaaaaaa-0000-4000-8000-000000000001',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:input.botName,agent:input.agent,createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:FACTORY_TEMPLATE.purpose};s.reservations.push(r);return {reservation:r}}
-    if(name==='bots.factory.check')return s.checks.shift()||{state:'waiting',candidates:[]}
-    if(name==='bots.factory.apply'){const r=s.applyReply||{ok:true,bot:{id:G(700),name:'PR 審核',agent:'claude'},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},selected:input.select};if(r.ok){s.reservations=[];s.bindings=[{botId:G(700),botName:'PR 審核',savedName:'PR 審核',agent:'claude',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},installedAt:'2026-12-12T01:05:00Z',state:'ok',storageId:FACTORY_DC.storageId}]}return r}
-    if(name==='bots.factory.cancel'){s.reservations=s.reservations.filter((r:any)=>r.id!==input.reservationId);return {ok:true}}
-    return {}
+// ---- v0.7.1 first-run setup (three steps) ------------------------------------------------------------------------
+const FRESH={connection:{configured:false,base:''}}
+const typeConn=(t:any,url:string)=>{t.by('introUrl').value=url;t.by('introUrl').dispatchEvent(new t.win.Event('input'))}
+const wzStep=(t:any)=>[1,2,3].find(n=>!t.by('wzPage'+n).hidden)
+const pickStore=(t:any,value:string)=>{const r=t.win.document.querySelector('input[name=wzStore][value='+value+']');r.checked=true;r.dispatchEvent(new t.win.Event('change'))}
+
+test('首次設定：升級使用者（已有連線）不顯示設定，並明確記錄完成；說明可重新執行，關閉保存',async()=>{
+ const t=await setup()
+ try{
+  assert.equal(t.by('onboarding').hidden,true,'a saved connection from an earlier version never shows the setup')
+  assert.equal(t.storage.get('setup.v1')?.completed,true);assert.equal(t.storage.get('setup.v1')?.via,'upgrade')
+  assert.equal(t.callsOf('view.query').length,1)
+  const queries=t.callsOf('view.query').length
+  t.by('helpBtn').click();await t.tick(0)
+  t.by('replayIntro').click();await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(wzStep(t),1);assert.equal(t.by('helpPanel').open,false)
+  assert.equal(t.by('introUrl').value,'https://tfs.example.com/tfs/DefaultCollection')
+  assert.equal(t.by('dismissIntro').disabled,false)
+  t.by('dismissIntro').click();await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,true);assert.equal(t.storage.get('setup.v1')?.via,'closed');assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
+  assert.equal(t.callsOf('view.query').length,queries,'replaying the setup sends no query')
+  const again=await setup({introDismissed:true});try{assert.equal(again.by('onboarding').hidden,true);assert.equal(again.storage.has('setup.v1'),false,'a v0.4–v0.7.0 dismissal already counts as done')}finally{again.close()}
+  const done=await setup({setup:{completed:true,at:'2026-12-01T00:00:00Z',via:'wizard'},connection:{configured:true,base:'https://tfs.example.com/tfs/DefaultCollection'}});try{assert.equal(done.by('onboarding').hidden,true)}finally{done.close()}
+ }finally{t.close()}
+})
+
+test('首次設定：全新安裝必須先完成 TFS 連線；Escape、關閉與管理頁都無法略過，Tab 留在設定內',async()=>{
+ const t=await setup({...FRESH,bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
+ try{
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(wzStep(t),1)
+  assert.equal(t.by('connectionNotice').hidden,false);assert.equal(t.by('count').textContent,'尚未連線')
+  assert.equal(t.callsOf('view.query').length,0,'no TFS query without a connection')
+  assert.equal(t.by('dismissIntro').disabled,true);assert.equal(t.by('wzBack').hidden,true);assert.equal(t.by('wzLater').hidden,true)
+  t.by('dismissIntro').click();await t.tick(0);assert.equal(t.by('onboarding').hidden,false)
+  t.by('introUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false)
+  t.by('settingsBtn').click();assert.equal(t.by('management').hidden,true)
+  t.by('introUrl').focus();t.by('introUrl').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',shiftKey:true,bubbles:true,cancelable:true}))
+  assert.equal(t.win.document.activeElement,t.by('wzNext'),'Shift+Tab from the first field wraps to the last action')
+  t.by('wzNext').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}))
+  assert.equal(t.win.document.activeElement,t.by('introUrl'))
+  // Empty or invalid input is not saved and does not move on.
+  t.by('wzNext').click();await t.tick(0)
+  assert.match(t.by('introConnectionStatus').textContent,/請填入 TFS 網址（包含 Collection）/);assert.equal(wzStep(t),1);assert.equal(t.callsOf('connection.save').length,0)
+  typeConn(t,'bad');t.by('wzNext').click();await t.tick(0)
+  assert.match(t.by('introConnectionStatus').textContent,/未儲存/);assert.equal(wzStep(t),1);assert.equal(t.callsOf('view.query').length,0)
+  // A valid URL is saved, the list starts and step 2 shows.
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection/')
+  assert.equal(t.win.document.getElementById('introCollection'),null,'one TFS 網址 field, no separate Collection');assert.match(t.by('introUrlHint').textContent,/包含 Collection 的網址，例如 https:\/\/tfs\.example\.com\/tfs\/DefaultCollection/)
+  t.by('introConnectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.equal(t.callsOf('connection.save').at(-1)?.input.base,'https://tfs.example.com/tfs/DefaultCollection')
+  assert.equal(wzStep(t),2);assert.equal(t.by('connectionNotice').hidden,true);assert.equal(t.callsOf('view.query').length,1)
+  assert.equal(t.by('dismissIntro').disabled,false,'once connected the setup can be closed')
+ }finally{t.close()}
+})
+
+test('首次設定：測試連線顯示 TFS 的實際結果與失敗原因，測試不會儲存',async()=>{
+ const t=await setup(FRESH)
+ try{
+  t.by('introTest').click();await t.tick(0)
+  assert.match(t.by('introConnectionStatus').textContent,/請先填入/);assert.equal(t.callsOf('connection.test').length,0)
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection')
+  t.state.testHook=()=>({ok:true,user:'王小明',projects:1,base:'https://tfs.example.com/tfs/DefaultCollection'})
+  t.by('introTest').click();await t.tick(0)
+  assert.equal(t.callsOf('connection.test').at(-1)?.input.base,'https://tfs.example.com/tfs/DefaultCollection')
+  assert.match(t.by('introConnectionStatus').textContent,/連線成功：TFS 以「王小明」身分登入，可讀取專案清單。（尚未儲存）/)
+  assert.equal(t.by('introConnectionStatus').dataset.state,'ok')
+  t.state.testHook=()=>({ok:true,user:'王小明',projects:0,base:'https://tfs.example.com/tfs/DefaultCollection'})
+  t.by('introTest').click();await t.tick(0)
+  assert.match(t.by('introConnectionStatus').textContent,/沒有可讀取的專案/);assert.equal(t.by('introConnectionStatus').dataset.state,'warn')
+  t.state.testHook=()=>({ok:false,step:'connect',message:'HTTP 401：Windows 帳號沒有這個 TFS 的權限。',base:'https://tfs.example.com/tfs/DefaultCollection'})
+  t.by('introTest').click();await t.tick(0)
+  assert.equal(t.by('introConnectionStatus').textContent,'連線失敗：HTTP 401：Windows 帳號沒有這個 TFS 的權限。');assert.equal(t.by('introConnectionStatus').dataset.state,'bad')
+  t.state.testHook=()=>{throw new Error('worker 無回應')}
+  t.by('introTest').click();await t.tick(0)
+  assert.match(t.by('introConnectionStatus').textContent,/無法測試：worker 無回應/);assert.equal(t.by('introTest').disabled,false)
+  assert.equal(t.callsOf('connection.save').length,0,'testing never saves');assert.equal(t.callsOf('view.query').length,0)
+ }finally{t.close()}
+})
+
+test('首次設定：預設位置直接沿用，不選 Bot 也能完成；完成狀態明確保存',async()=>{
+ const t=await setup({...FRESH,bots:{ok:true,bots:[],selected:'',relay:{running:false}}})
+ try{
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  assert.equal(wzStep(t),2)
+  assert.equal(t.by('wzDefaultPath').textContent,'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR','the existing default location, shown in full')
+  assert.equal(t.win.document.querySelector('input[name=wzStore]:checked')?.value,'default')
+  assert.equal(t.by('wzPathBox').hidden,true)
+  t.by('wzNext').click();await t.tick(0)
+  assert.equal(wzStep(t),3);assert.equal(t.callsOf('dataCenter.apply').length,0,'the default in use is kept, nothing is switched')
+  assert.equal(t.by('wzLater').hidden,false);assert.equal(t.by('wzNext').textContent,'完成設定')
+  assert.match(t.by('wzBotStatus').textContent,/Orca 目前沒有可用的 Bot。可以先完成設定/);assert.equal(t.by('wzBot').disabled,true)
+  t.by('wzBack').click();await t.tick(0);assert.equal(wzStep(t),2)
+  t.by('wzNext').click();await t.tick(0);assert.equal(wzStep(t),3)
+  t.by('wzLater').click();await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,true)
+  assert.equal(t.storage.get('setup.v1')?.completed,true);assert.equal(t.storage.get('setup.v1')?.via,'wizard');assert.equal(t.storage.get('onboarding.v1.dismissed'),true)
+  assert.equal(t.callsOf('bot.select').length,0,'no Bot was chosen');assert.equal(t.win.document.activeElement,t.by('search'))
+  // Nothing about Bots was created or installed.
+  assert.equal(t.calls.some(c=>/factory|soul|install/i.test(c.name)&&c.name!=='soul.templates'),false)
+ }finally{t.close()}
+})
+
+test('首次設定：自訂位置可瀏覽 C／D／E 磁碟與資料夾，先檢查再複製設定並切換',async()=>{
+ const t=await setup(FRESH)
+ try{
+  t.state.foldersHook=(input:any)=>{
+   if(!input.path)return {ok:true,path:'',parent:'',drives:[{root:'C:\\',label:'系統',type:'Fixed',usable:true,freeBytes:5*1073741824},{root:'D:\\',label:'資料',type:'Fixed',usable:true,freeBytes:80*1073741824},{root:'E:\\',label:'',type:'Removable',usable:true,freeBytes:null},{root:'Z:\\',label:'',type:'Network',usable:false,freeBytes:null}],folders:[],truncated:false,dataCenter:null}
+   if(input.path==='D:\\')return {ok:true,path:'D:\\',parent:'',drives:[],folders:[{name:'Orca',path:'D:\\Orca',dataCenter:false},{name:'舊資料',path:'D:\\舊資料',dataCenter:true}],truncated:false,dataCenter:null}
+   if(input.path==='D:\\Orca')return {ok:true,path:'D:\\Orca',parent:'D:\\',drives:[],folders:[],truncated:false,dataCenter:null}
+   return {ok:false,path:input.path,message:'找不到這個資料夾。'}
   }
-  return {s,hook}
-}
-const openBotPage=async(t:any)=>{t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0)}
-
-test('v0.7.0 Bot page lists the templates and shows the data center that a new Bot will use',async()=>{
- const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook})
- try{
-  await t.complete();await openBotPage(t)
-  assert.equal(t.callsOf('bots.factory.status').length,1)
-  assert.match(t.by('botTemplateList').textContent,/PR 審核.*v1\.0\.0/);assert.match(t.by('botTemplateList').textContent,/tfspr-data-center/)
-  t.by('botCreateOpen').click();await t.tick(0)
-  assert.equal(t.by('botCreateForm').hidden,false);assert.equal(t.by('botCreateOpen').getAttribute('aria-expanded'),'true')
-  assert.equal(t.by('bcName').value,'PR 審核 2','default name, avoiding the Bot named PR 審核 that already exists');assert.equal(t.by('bcAgent').value,'claude')
-  assert.deepEqual([...t.by('bcAgent').options].map((o:any)=>o.textContent),['Claude Code','Codex'])
-  assert.equal(t.by('bcModel').disabled,true,'Orca has no Bot model setting')
-  assert.equal(t.by('bcDcRoot').textContent,'D:\\Demo\\TFSPR-Data');assert.equal(t.by('bcDcId').textContent,FACTORY_DC.storageId)
-  assert.match(t.by('bcDcHistory').textContent,/reviews\.sqlite（SQLite，依 manifest 解析）/);assert.equal(t.by('bcDcBots').textContent,FACTORY_DC.bindingsDir)
-  assert.match(t.by('bcInstall').textContent,/SOUL\.md.*skills\/tfspr-data-center/)
-  t.by('bcCancel').click();await t.tick(0);assert.equal(t.by('botCreateForm').hidden,true)
+  t.state.inspectHook=(input:any)=>({valid:true,path:input.path,state:'empty',message:'空資料夾，可建立新的資料中心。',modes:['migrate','fresh'],exists:true,current:false,isDefault:false,writable:true,writeError:'',reparse:false,storageId:null,schemaVersion:null,freeBytes:80*1073741824,incomplete:false,cloud:'',blocker:''})
+  let applied:any=null
+  t.state.applyHook=(input:any)=>{applied=input;return {ok:true,status:{state:'ready',root:input.path,isDefault:false,defaultRoot:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',readOnly:false,error:null,notice:'',busy:null,storageId:'11111111-2222-4333-8444-555555555555',schemaVersion:2,stats:null,blocker:''},copied:{files:7,bytes:4096,records:12}}}
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  pickStore(t,'custom');await t.tick(0)
+  assert.equal(t.by('wzPathBox').hidden,false)
+  t.by('wzBrowse').click();await t.tick(0)
+  const browser=t.by('wzBrowser');assert.equal(browser.hidden,false);assert.equal(t.by('wzBrowse').getAttribute('aria-expanded'),'true')
+  const drives=[...browser.querySelectorAll('.fbitem')] as any[]
+  assert.deepEqual(drives.map(b=>b.querySelector('.fbname').textContent),['C:\\ 系統','D:\\ 資料','E:\\','Z:\\'])
+  assert.equal(drives[3].disabled,true,'a network drive is listed but not usable')
+  drives[1].click();await t.tick(0)
+  assert.equal(browser.querySelector('.fbpath').textContent,'D:\\')
+  assert.equal(t.buttons(browser,'選擇這個資料夾')[0].disabled,true,'a drive root cannot be the data center')
+  assert.equal(browser.querySelector('.pill.dc')?.textContent,'資料中心','an existing data center is marked')
+  ;([...browser.querySelectorAll('.fbitem')] as any[]).find(b=>b.title==='D:\\Orca').click();await t.tick(0)
+  t.buttons(browser,'選擇這個資料夾')[0].click();await t.tick(0)
+  assert.equal(t.by('wzPath').value,'D:\\Orca');assert.equal(browser.hidden,true)
+  assert.equal(t.callsOf('dataCenter.inspect').at(-1)?.input.path,'D:\\Orca','choosing a folder checks it')
+  assert.match(t.by('wzCheckResult').textContent,/完整路徑D:\\Orca/);assert.match(t.by('wzCheckResult').textContent,/可用空間80\.00 GB/)
+  assert.equal(t.by('wzNext').textContent,'複製設定並切換')
+  t.by('wzNext').click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(applied)),{path:'D:\\Orca',mode:'migrate'})
+  assert.match(t.by('wzStorageStatus').textContent,/已切換到 D:\\Orca。已複製並驗證 7 個檔案（審核歷程 12 筆）；原位置的資料保留未刪除。/)
+  assert.equal(wzStep(t),3)
  }finally{t.close()}
 })
 
-test('v0.7.0 creating: an existing name is refused in the panel; a free one reserves, guides the Orca step, finds the new Bot and applies the template',async()=>{
- const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook,bots:{ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:false}}})
+test('首次設定：既有資料中心先驗證 Manifest 並預覽，再使用並恢復其 TFS 連線；不覆蓋任何資料',async()=>{
+ const t=await setup(FRESH)
  try{
-  await t.complete();await openBotPage(t)
-  t.by('botCreateOpen').click();await t.tick(0)
-  assert.equal(t.by('bcName').value,'PR 審核 2','the default name avoids an existing Bot')
-  t.by('bcName').value='pr 審核';t.by('botCreateForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
-  assert.equal(t.by('bcError').hidden,false);assert.match(t.by('bcError').textContent,/已經有名為/);assert.equal(t.callsOf('bots.factory.prepare').length,0)
-  t.by('bcName').value='PR 審核 2';t.by('bcAgent').value='codex';t.by('botCreateForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
-  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('bots.factory.prepare')[0].input)),{templateId:'pr-review',botName:'PR 審核 2',agent:'codex'})
-  assert.equal(t.by('botCreateForm').hidden,true)
-  const card=t.win.document.querySelector('[data-reservation]')
-  assert.match(card.textContent,/在 Orca 新增 Bot，名稱填「PR 審核 2」，agent 選「Codex」/)
-  assert.match(card.textContent,/尚未檢查/)
-  assert.equal(t.win.document.activeElement,card.querySelector('h4'),'focus moves to the new reservation')
-  t.buttons(card,'複製名稱')[0].click();await t.tick(0)
-  assert.equal(t.callsOf('clipboard.write').at(-1)!.input.text,'PR 審核 2')
-  // Still waiting, then found.
-  t.buttons(card,'尋找新 Bot')[0].click();await t.tick(0)
-  assert.match(t.win.document.querySelector('[data-reservation] .checkresult').textContent,/還沒有新出現的 Bot/)
-  f.s.checks.push({state:'found',candidates:[{id:G(700),name:'PR 審核 2',agent:'codex',paused:false,exact:true}],bot:{id:G(700),name:'PR 審核 2',agent:'codex',paused:false},homeError:'',conflicts:[],warnings:[],plan:{soul:'replace',files:[],skills:['tfspr-data-center','tfspr-review-relay'],memory:[],binding:'bots/bindings/'+G(700)+'.json',backup:'bots/bindings/'+G(700)+'/SOUL.before-template.md'},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
-  t.buttons(t.win.document.querySelector('[data-reservation]'),'尋找新 Bot')[0].click();await t.tick(0)
-  const result=t.win.document.querySelector('[data-reservation] .checkresult')
-  assert.match(result.textContent,/找到新的 Bot「PR 審核 2」（Codex）/);assert.match(result.textContent,/原內容備份到資料中心/);assert.match(result.textContent,/skills\/tfspr-review-relay：新增/)
-  assert.equal(result.querySelector('input[type=checkbox]').checked,true,'select for dispatch by default')
-  const before=t.callsOf('bot.list').length
-  t.buttons(result,'套用範本')[0].click();await t.tick(0)
-  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('bots.factory.apply')[0].input)),{reservationId:'aaaaaaaa-0000-4000-8000-000000000001',botId:G(700),select:true})
-  assert.equal(t.callsOf('bot.list').length>before,true,'the Bot list is read again after creating')
-  assert.equal(t.win.document.querySelector('[data-reservation]'),null)
-  assert.match(t.by('botBindings').textContent,/由範本建立的 Bot.*PR 審核.*v1\.0\.0.*已關聯目前資料中心/)
+  const target='E:\\Backup\\TFS-PR-Browser'
+  t.state.inspectHook=(input:any)=>input.path===target
+   ?{valid:true,path:target,state:'center',message:'這是既有的資料中心，可以直接使用。',modes:['use'],exists:true,current:false,isDefault:false,writable:true,writeError:'',reparse:false,storageId:'99999999-2222-4333-8444-555555555555',schemaVersion:2,freeBytes:null,incomplete:false,cloud:'',blocker:'',preview:{createdAt:'2026-10-01T08:00:00Z',settings:['connection.json','preferences.json'],connection:'https://tfs.example.com/tfs/OtherCollection',engine:'sqlite',reviewHistory:'pr-logs',historyRecords:345}}
+   :{valid:true,path:input.path,state:'empty',message:'空資料夾，可建立新的資料中心。',modes:['migrate','fresh'],exists:true,current:false,isDefault:false,writable:true,writeError:'',reparse:false,storageId:null,schemaVersion:null,freeBytes:null,incomplete:false,cloud:'',blocker:''}
+  let applied:any=null
+  t.state.applyHook=(input:any)=>{applied=input;t.state.connectionAfter={configured:true,base:'https://tfs.example.com/tfs/OtherCollection'};return {ok:true,status:{state:'ready',root:target,isDefault:false,defaultRoot:'C:\\x',readOnly:false,error:null,notice:'',busy:null,storageId:'99999999-2222-4333-8444-555555555555',schemaVersion:2,stats:null,blocker:''}}}
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  pickStore(t,'existing');await t.tick(0)
+  // An empty folder is not a data center: nothing to use, and nothing is created here.
+  t.by('wzPath').value='E:\\Empty';t.by('wzPath').dispatchEvent(new t.win.Event('input'));t.by('wzCheck').click();await t.tick(0)
+  assert.match(t.by('wzCheckResult').textContent,/不是既有的資料中心（找不到 manifest\.json）/)
+  t.by('wzNext').click();await t.tick(0);assert.equal(wzStep(t),2);assert.equal(t.callsOf('dataCenter.apply').length,0)
+  t.by('wzPath').value=target;t.by('wzPath').dispatchEvent(new t.win.Event('input'));t.by('wzCheck').click();await t.tick(0)
+  const text=t.by('wzCheckResult').textContent
+  assert.match(text,/外掛設定2 個檔案（connection\.json、preferences\.json）/);assert.match(text,/TFS 連線https:\/\/tfs\.example\.com\/tfs\/OtherCollection/)
+  assert.match(text,/PR 審核歷程345 筆（SQLite，pr-logs）/);assert.match(text,/資料格式版本2（識別碼 99999999…）/)
+  assert.match(text,/目前位置的資料保留不刪除，也不會合併/)
+  assert.equal(t.by('wzNext').textContent,'使用此資料中心並繼續')
+  t.by('wzNext').click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(applied)),{path:target,mode:'use'},'use, never fresh or migrate: nothing is overwritten')
+  assert.match(t.by('wzStorageStatus').textContent,/已恢復這個資料中心的 TFS 連線：https:\/\/tfs\.example\.com\/tfs\/OtherCollection/)
+  assert.equal(t.by('connUrl').value,'https://tfs.example.com/tfs/OtherCollection')
+  assert.equal(wzStep(t),3)
  }finally{t.close()}
 })
 
-test('v0.7.0 creating: a failed apply shows the reason and keeps the reservation; a renamed Bot can be chosen; cancelling asks once more',async()=>{
- const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook})
+test('首次設定：可選擇 Orca 既有的 Bot，只寫入關聯；暫停的 Bot 不可選',async()=>{
+ const t=await setup({...FRESH,bots:{ok:true,bots:[{id:G(500),name:'審核助手',paused:false},{id:G(501),name:'已停用',paused:true}],selected:'',relay:{running:false}}})
  try{
-  f.s.reservations.push({id:'aaaaaaaa-0000-4000-8000-000000000002',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:'PR 審核',agent:'claude',createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:''})
-  await t.complete();await openBotPage(t)
-  f.s.checks.push({state:'choose',candidates:[{id:G(701),name:'New bot',agent:'claude',paused:false,exact:false}]})
-  t.buttons(t.win.document.querySelector('[data-reservation]'),'尋找新 Bot')[0].click();await t.tick(0)
-  const card=()=>t.win.document.querySelector('[data-reservation]')
-  assert.match(card().textContent,/名稱不是「PR 審核」/)
-  const radio=card().querySelector('input[type=radio]');radio.checked=true;radio.dispatchEvent(new t.win.Event('change'));await t.tick(0)
-  f.s.checks.push({state:'found',candidates:[],bot:{id:G(701),name:'New bot',agent:'claude',paused:false},homeError:'',conflicts:['skills/tfspr-review-relay'],warnings:['這個 Bot 的名稱是「New bot」'],plan:{soul:'create',files:[],skills:['tfspr-data-center','tfspr-review-relay'],memory:[],binding:'bots/bindings/x.json',backup:null},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
-  t.buttons(card(),'使用所選 Bot')[0].click();await t.tick(0)
-  assert.equal(t.callsOf('bots.factory.check').at(-1)!.input.botId,G(701))
-  assert.match(card().textContent,/不會覆蓋既有的 Skills/);assert.equal(t.buttons(card(),'套用範本')[0].disabled,true,'a conflict blocks the apply')
-  f.s.checks.push({state:'found',candidates:[],bot:{id:G(701),name:'New bot',agent:'claude',paused:false},homeError:'',conflicts:[],warnings:[],plan:{soul:'create',files:[],skills:[],memory:[],binding:'b',backup:null},template:{id:'pr-review',version:'1.0.0',name:'PR 審核'}})
-  t.buttons(card(),'尋找新 Bot')[0].click();await t.tick(0)
-  f.s.applyReply={ok:false,error:{code:'EIO',message:'套用範本失敗（EIO）。 已復原，Bot 資料夾維持套用前的內容。'}}
-  t.buttons(card(),'套用範本')[0].click();await t.tick(0)
-  assert.match(card().textContent,/套用範本失敗（EIO）。 已復原/)
-  t.buttons(card(),'取消建立')[0].click();await t.tick(0)
-  assert.equal(t.callsOf('bots.factory.cancel').length,0,'first click only asks')
-  t.buttons(card(),'確定取消這筆建立')[0].click();await t.tick(0)
-  assert.equal(t.callsOf('bots.factory.cancel').length,1);assert.equal(t.win.document.querySelector('[data-reservation]'),null)
+  typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0)
+  t.by('wzNext').click();await t.tick(0);assert.equal(wzStep(t),3)
+  const options=[...t.by('wzBot').options] as any[]
+  assert.deepEqual(options.map(o=>o.textContent),['（稍後設定，不選 Bot）','審核助手','已停用（已暫停）']);assert.equal(options[2].disabled,true)
+  t.by('wzBot').value=G(500);t.by('wzBot').dispatchEvent(new t.win.Event('change'))
+  assert.match(t.by('wzBotStatus').textContent,/送 Bot 審核會交給「審核助手」/)
+  t.by('wzNext').click();await t.tick(0)
+  assert.equal(t.callsOf('bot.select').at(-1)?.input.botId,G(500));assert.equal(t.by('onboarding').hidden,true)
+  assert.equal(t.by('botSummary').textContent,'審核助手');assert.equal(t.storage.get('setup.v1')?.completed,true)
  }finally{t.close()}
 })
 
-test('v0.7.0 waiting reservations are checked every 5 seconds only while the Bot page is open',async()=>{
- const f=fakeFactory(),t=await setup({introDismissed:true,factory:f.hook,virtualTimers:true})
+// ---- v0.7.1 settings tabs and Soul reference templates ---------------------------------------------------------------
+const SOUL_LIST=[
+ {id:'comprehensive',name:'綜合 PR 審核',recommended:true,summary:'一般團隊的預設選擇。',focus:['正確性','資安','效能'],file:'comprehensive.md',markdown:'# 綜合 PR 審核\n\n你是資深審核者。\n\n## 嚴重度\n\n| 等級 | 說明 |\n|---|---|\n| 🔴 嚴重 | 會出事 |\n'},
+ {id:'security',name:'資安審核',recommended:false,summary:'只看資安。',focus:['注入','授權'],file:'security.md',markdown:'# 資安審核\n\n專注資安。\n'},
+ {id:'testing',name:'測試品質審核',recommended:false,summary:'只看測試。',focus:['覆蓋'],file:'testing.md',markdown:'# 測試品質審核\n\n專注測試。\n'}]
+const openSettings=async(t:any,page:string)=>{t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="'+page+'"]').click();await t.tick(0)}
+
+test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本四頁，卡片可展開且有狀態',async()=>{
+ const t=await setup({introDismissed:true})
  try{
-  f.s.reservations.push({id:'aaaaaaaa-0000-4000-8000-000000000003',template:{id:'pr-review',version:'1.0.0',name:'PR 審核'},botName:'PR 審核',agent:'claude',createdAt:'2026-12-12T01:00:00Z',expiresAt:'2026-12-13T01:00:00Z',expired:false,state:'awaiting_bot',lastError:null,purpose:''})
-  await t.complete();await openBotPage(t)
-  await t.tick(5000);await t.tick(5000)
-  assert.equal(t.callsOf('bots.factory.check').length,2)
-  t.by('pageBack').click();await t.tick(0)
-  await t.tick(5000);await t.tick(5000)
-  assert.equal(t.callsOf('bots.factory.check').length,2,'no polling after leaving the page')
+  await t.complete()
+  t.by('settingsBtn').click();await t.tick(0)
+  const tabs=[...t.win.document.querySelectorAll('#settingsNav [data-settings]')] as any[]
+  assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel'])
+  assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本'])
+  const cards=[...t.by('settingsPanel').querySelectorAll('details.card')] as any[]
+  assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
+  for(const c of cards)assert.ok(c.querySelector('summary small')?.textContent,'each card has a short description')
+  assert.equal(t.by('connState').textContent,'已連線');assert.equal(t.by('connState').dataset.state,'ok')
+  assert.equal(t.by('cacheState').textContent,'平衡')
+  assert.equal(t.by('connUrl').value,'https://tfs.example.com/tfs/DefaultCollection');assert.equal(t.win.document.getElementById('connCollection'),null,'one field: no separate Collection')
+  // The settings connection form has the same test and save as the setup.
+  t.state.testHook=()=>({ok:false,step:'projects',message:'HTTP 403：這個帳號無法讀取專案清單。',base:'https://tfs.example.com/tfs/DefaultCollection'})
+  t.by('connTest').click();await t.tick(0);assert.match(t.by('connectionStatus').textContent,/連線失敗：HTTP 403/)
+  t.by('connUrl').value='https://tfs.example.com/tfs/Other/';t.by('connUrl').dispatchEvent(new t.win.Event('input'))
+  t.by('connectionForm').dispatchEvent(new t.win.Event('submit',{cancelable:true}));await t.tick(0)
+  assert.equal(t.callsOf('connection.save').at(-1)?.input.base,'https://tfs.example.com/tfs/Other')
+  // Project links stay their own page: Orca workspace ↔ TFS repository, with no Bot choice there.
+  t.win.document.querySelector('[data-settings="linksPanel"]').click();await t.tick(0)
+  assert.equal(t.by('linksPanel').open,true);assert.equal(t.by('linksPanel').querySelector('select#bot'),null)
  }finally{t.close()}
 })
 
-test('v0.7.0 Bot template styles use the theme variables only (light and dark follow Orca)',async()=>{
+test('Bot 頁：只關聯既有 Bot；沒有可用 Bot 時提示在 Orca 建立並連到 Soul 範本，不建立任何東西',async()=>{
+ const t=await setup({introDismissed:true,bots:{ok:true,bots:[{id:G(501),name:'Paused',paused:true}],selected:'',relay:{running:false}}})
+ try{
+  await t.complete()
+  assert.equal(t.by('botPanel').open,false);assert.equal(t.by('management').hidden,true)
+  await openSettings(t,'botPanel')
+  assert.equal(t.by('botPanel').open,true);assert.equal(t.by('botGuide').hidden,false);assert.equal(t.by('botGuide').classList.contains('attention'),true)
+  assert.match(t.by('botGuideLead').textContent,/還沒有可用的審核 Bot/)
+  assert.equal(t.by('botState').textContent,'未設定')
+  const send=t.buttons(t.by('rows'),'送審')[0];assert.equal(send.disabled,true)
+  assert.equal(t.win.document.querySelector('#botPanel textarea'),null,'no SOUL text to write into a Bot')
+  t.by('openSoulTemplates').click();await t.tick(0)
+  assert.equal(t.by('soulPanel').open,true);assert.equal(t.callsOf('soul.templates').length,1)
+  await openSettings(t,'botPanel')
+  t.setBots({ok:true,bots:[{id:G(500),name:'PR 審核',paused:false}],selected:G(500),relay:{running:true}})
+  t.by('reloadBots').click();await t.tick(0)
+  assert.equal(t.by('botGuide').classList.contains('attention'),false);assert.equal(t.buttons(t.by('rows'),'送審')[0].disabled,false)
+  assert.equal(t.by('botSummary').textContent,'PR 審核');assert.equal(t.by('botState').textContent,'使用中：PR 審核')
+  assert.equal(t.calls.some(c=>/factory|defaultSoul|writeSoul$/.test(c.name)),false)
+ }finally{t.close()}
+})
+
+test('Soul 範本：列出範本、預設推薦、預覽與 Markdown 原文切換、方向鍵選擇',async()=>{
+ const t=await setup({introDismissed:true,soul:{ok:true,templates:SOUL_LIST}})
+ try{
+  await openSettings(t,'soulPanel')
+  const items=[...t.by('soulList').querySelectorAll('[role=radio]')] as any[]
+  assert.equal(items.length,3);assert.equal(items[0].getAttribute('aria-checked'),'true');assert.equal(items[0].querySelector('.pill.rec')?.textContent,'推薦')
+  assert.equal(t.by('soulName').textContent,'綜合 PR 審核');assert.equal(t.by('soulBadge').hidden,false);assert.equal(t.by('soulSummary').textContent,'一般團隊的預設選擇。')
+  assert.deepEqual([...t.by('soulFocus').children].map((li:any)=>li.textContent),['正確性','資安','效能'])
+  assert.equal(t.by('soulPreview').hidden,false);assert.equal(t.by('soulSource').hidden,true)
+  assert.equal(t.by('soulPreview').querySelector('.md-h1')?.textContent,'綜合 PR 審核');assert.ok(t.by('soulPreview').querySelector('table'),'the severity table renders')
+  t.by('soulModeSource').click()
+  assert.equal(t.by('soulSource').hidden,false);assert.equal(t.by('soulSource').value,SOUL_LIST[0].markdown);assert.equal(t.by('soulModeSource').getAttribute('aria-pressed'),'true')
+  t.by('soulModePreview').click();assert.equal(t.by('soulPreview').hidden,false)
+  items[1].click();await t.tick(0)
+  assert.equal(t.by('soulName').textContent,'資安審核');assert.equal(t.by('soulBadge').hidden,true)
+  t.by('soulList').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}))
+  assert.equal(t.by('soulName').textContent,'測試品質審核');assert.equal(t.win.document.activeElement?.dataset.id,'testing')
+  t.by('soulList').dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}))
+  assert.equal(t.by('soulName').textContent,'綜合 PR 審核')
+  // Read once per panel: reopening the page does not ask again.
+  await openSettings(t,'botPanel');await openSettings(t,'soulPanel');assert.equal(t.callsOf('soul.templates').length,1)
+ }finally{t.close()}
+})
+
+test('Soul 範本：一鍵複製只送範本 id；失敗時切到原文全選，提供手動複製；讀取失敗顯示原因',async()=>{
+ const t=await setup({introDismissed:true,soul:{ok:true,templates:SOUL_LIST}})
+ try{
+  await openSettings(t,'soulPanel')
+  t.setClipboard({copied:true,reason:''})
+  t.by('soulCopy').click();await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('clipboard.writeSoulTemplate').at(-1)?.input)),{id:'comprehensive'})
+  assert.equal(t.by('soulCopyStatus').textContent,'已複製「綜合 PR 審核」，請貼到 Orca Bot 的 SOUL.md。')
+  t.setClipboard({copied:false,reason:'剪貼簿被其他程式占用'})
+  t.by('soulCopy').click();await t.tick(0)
+  assert.equal(t.by('soulSource').hidden,false,'the Markdown is shown for a manual copy')
+  assert.match(t.by('soulSlot').textContent,/未自動複製（剪貼簿被其他程式占用）。下方原文已全選，請按 Ctrl\+C/)
+  assert.equal(t.by('soulCopy').disabled,false)
+  assert.equal(t.calls.some(c=>c.name==='bot.select'||c.name.startsWith('bots.')),false,'copying never touches a Bot')
+ }finally{t.close()}
+ const bad=await setup({introDismissed:true,soul:{ok:false,templates:[],error:'無法讀取 Soul 範本檔案（ENOENT）'}})
+ try{
+  await openSettings(bad,'soulPanel')
+  assert.equal(bad.by('soulError').hidden,false);assert.match(bad.by('soulError').textContent,/無法讀取 Soul 範本：無法讀取 Soul 範本檔案（ENOENT）/)
+  assert.equal(bad.by('soulView').hidden,true)
+ }finally{bad.close()}
+})
+
+test('v0.7.1 styles: surfaces and text use Orca theme variables; fixed colours only in the dark/light tone palette',async()=>{
  const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8')
- const block=css.slice(css.indexOf('/* v0.7.0 Bot templates'))
- assert.ok(block.length>500)
- assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours: only var(--…)')
+ const block=css.slice(css.indexOf('/* ---- v0.7.1'))
+ assert.ok(block.length>2000)
+ const lines=block.split('\n').filter(l=>/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(l.replace(/url\("data:[^"]*"\)/g,'')))
+ assert.ok(lines.length===2&&lines[0].startsWith(':root{--t-')&&lines[1].startsWith('html.light{--t-'),'only the tone palette, defined for both themes: '+lines.join(' | '))
+ assert.match(block,/var\(--card\)/);assert.match(block,/var\(--line\)/);assert.match(block,/var\(--fg\)/)
+ assert.ok(!/overflow-x:\s*(auto|scroll)/.test(block),'no horizontal scrolling in the settings')
+})
+
+// ---- v0.7.1 Bot routing in the list, the detail and the Bot page -------------------------------------------------
+const TWO_BOTS={ok:true,bots:[{id:G(500),name:'PR 審核',paused:false},{id:G(501),name:'資安審核',paused:false},{id:G(502),name:'效能審核（名稱很長很長的審核 Bot）',paused:false}],selected:G(500),relay:{running:false}}
+const rowEl=(t:any,id:number)=>[...t.by('rows').querySelectorAll('.pr')].find((el:any)=>el.querySelector('.meta .id')?.textContent==='#'+id) as any
+const groupEl=(t:any,key:string)=>{const el=t.by('rows').querySelector('[data-key="g:'+key+'"]');return el?.classList.contains('group')?el:el?.querySelector('.group')}
+
+test('Bot routing: single global Bot keeps every row sendable with a faint inherited mark and no header chips',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await t.complete()
+  for(const id of [1,2]){const m=rowEl(t,id).querySelector('.rbot');assert.ok(m.classList.contains('inherit'));assert.match(m.title,/預計審核 Bot：PR 審核（繼承全域預設）/)}
+  assert.equal(t.by('rows').querySelectorAll('.gbot').length,0,'inherited levels show no header chip')
+  assert.equal(t.buttons(rowEl(t,1),'送審')[0].disabled,false)
+  assert.match(t.by('botChip').title,/全域預設審核 Bot：PR 審核/)
+ }finally{t.close()}
+})
+
+test('Bot routing: project and repository Bots in headers, rows and detail; another Bot is never sent to',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  t.state.routing={projects:{[G(1)]:G(501)},repos:{[G(12)]:{projectId:G(1),botId:G(500)}}}
+  await t.emit('botRouting.changed',{...t.state.routing,scope:'',loaded:true,error:''})
+  await t.complete()
+  const pchip=groupEl(t,'p:'+G(1)).querySelector('.gbot');assert.equal(pchip.textContent,'資安審核');assert.ok(pchip.classList.contains('other'))
+  const rchip=groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot');assert.equal(rchip.textContent,'PR 審核','repository with its own Bot')
+  assert.equal(groupEl(t,'r:'+G(1)+'/'+G(11)).querySelector('.gbot'),null,'a repository inheriting its project shows no chip')
+  // web (G11) inherits the project: 資安審核, not the global Bot → not sendable, said so.
+  const r1=rowEl(t,1),m1=r1.querySelector('.rbot');assert.ok(m1.classList.contains('own')&&m1.classList.contains('other'));assert.match(m1.title,/資安審核（專案指定）/)
+  const s1=t.buttons(r1,'送審')[0];assert.equal(s1.disabled,true);assert.match(s1.title,/尚未支援派送/)
+  // api (G12) names the global Bot itself: sendable.
+  const r2=rowEl(t,2);assert.match(r2.querySelector('.rbot').title,/PR 審核（存放庫指定）/);assert.equal(t.buttons(r2,'送審')[0].disabled,false)
+  // Detail says the same as the row, apart from the history's actual Bot.
+  r1.querySelector('.title').click();await t.tick(0)
+  const dr=t.by('detailContent').querySelector('.droute');assert.match(dr.textContent,/預計審核 Bot：資安審核（專案指定）/);assert.match(dr.textContent,/尚未支援派送/)
+  assert.match(dr.title,/實際審核的 Bot/)
+  const dsend=t.by('detailContent').querySelector('.detailactions button');assert.equal(dsend.textContent,'尚未支援派送');assert.equal(dsend.disabled,true)
+  assert.equal(t.callsOf('dispatch.send').length,0,'nothing was sent')
+ }finally{t.close()}
+})
+
+test('Bot routing: changing the global Bot updates inheriting rows only; restore inheritance; Bot rename keeps the link; missing Bot is flagged',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  t.state.routing={projects:{},repos:{[G(12)]:{projectId:G(1),botId:G(502)}}}
+  await t.emit('botRouting.changed',{...t.state.routing,scope:'',loaded:true,error:''});await t.complete()
+  t.by('bot').value=G(501);t.by('bot').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.match(rowEl(t,1).querySelector('.rbot').title,/資安審核（繼承全域預設）/,'inherits the new global Bot')
+  assert.match(rowEl(t,2).querySelector('.rbot').title,/效能審核/,'a repository with its own Bot is not affected')
+  assert.equal(t.callsOf('bot.select').at(-1)?.input.botId,G(501))
+  // Renamed in Orca: same ID, new name everywhere.
+  t.setBots({...TWO_BOTS,selected:G(501),bots:TWO_BOTS.bots.map(b=>b.id===G(502)?{...b,name:'效能審核 v2'}:b)})
+  t.by('reloadBots').click();await t.tick(0)
+  assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot').textContent,'效能審核 v2')
+  // Deleted in Orca: flagged, not sendable.
+  t.setBots({...TWO_BOTS,selected:G(501),bots:TWO_BOTS.bots.filter(b=>b.id!==G(502))})
+  t.by('reloadBots').click();await t.tick(0)
+  const chip=groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot');assert.ok(chip.classList.contains('bad'));assert.match(chip.title,/Bot 不存在/)
+  assert.equal(t.buttons(rowEl(t,2),'送審')[0].disabled,true)
+  // Restore inheritance from the worker side (another panel): back to the global Bot.
+  t.state.routing={projects:{},repos:{}}
+  await t.emit('botRouting.changed',{projects:{},repos:{},scope:'',loaded:true,error:''})
+  assert.match(rowEl(t,2).querySelector('.rbot').title,/資安審核（繼承全域預設）/);assert.equal(t.buttons(rowEl(t,2),'送審')[0].disabled,false)
+ }finally{t.close()}
+})
+
+test('Bot page: project → repository tree sets, shows and restores inheritance by IDs; separate from Orca project links',async()=>{
+ const t=await setup({introDismissed:true,bots:TWO_BOTS})
+ try{
+  await t.complete()
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="botPanel"]').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('botCardTitle').textContent,'全域預設 Bot')
+  assert.equal(t.by('routingState').textContent,'全部繼承全域')
+  const projects=()=>[...t.by('routingList').querySelectorAll(':scope>li.rtproj')] as any[]
+  assert.deepEqual(projects().map(li=>li.querySelector('.rtlabel').textContent),['DEMO-001','DEMO-002'])
+  const p1=()=>projects()[0]
+  assert.match(p1().querySelector('select').options[0].textContent,/繼承全域預設（PR 審核）/)
+  assert.match(p1().querySelector('.rtline').textContent,/繼承全域.*PR 審核/)
+  // Project Bot.
+  const sel=p1().querySelector('select');sel.value=G(501);sel.dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('botRouting.set').at(-1)?.input)),{level:'project',projectId:G(1),repoId:'',botId:G(501)})
+  assert.match(p1().querySelector('.rtline').textContent,/個別指定.*資安審核.*尚未支援派送/)
+  assert.equal(t.by('routingState').textContent,'個別指定 1')
+  // Expand: repositories inherit the project.
+  p1().querySelector('.rttoggle').click();await t.tick(0)
+  assert.equal(p1().querySelector('.rttoggle').getAttribute('aria-expanded'),'true')
+  const repos=()=>[...p1().querySelectorAll('.rtrepo')] as any[]
+  assert.deepEqual(repos().map(li=>li.querySelector('.rtlabel').textContent),['api','web'],'the same repository order as the list')
+  const api=()=>repos()[0]
+  assert.match(repos()[1].querySelector('select').options[0].textContent,/繼承專案（資安審核）/)
+  assert.match(repos()[1].querySelector('.rtline').textContent,/繼承專案.*資安審核/)
+  const rs=api().querySelector('select');rs.value=G(500);rs.dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('botRouting.set').at(-1)?.input)),{level:'repo',projectId:G(1),repoId:G(12),botId:G(500)})
+  assert.match(api().querySelector('.rtline').textContent,/個別指定.*PR 審核/)
+  // The list follows at once.
+  await t.complete();assert.equal(groupEl(t,'r:'+G(1)+'/'+G(12)).querySelector('.gbot').textContent,'PR 審核')
+  // Restore inheritance of the repository, then of the project.
+  t.buttons(api(),'恢復繼承')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('botRouting.set').at(-1)?.input.botId,null);assert.match(api().querySelector('.rtline').textContent,/繼承專案/)
+  t.buttons(p1().querySelector('.rthead'),'恢復繼承')[0].click();await t.tick(0)
+  assert.equal(t.by('routingState').textContent,'全部繼承全域')
+  // Filter by repository name opens the project.
+  t.by('routingFilter').value='web';t.by('routingFilter').dispatchEvent(new t.win.Event('input'))
+  assert.equal(projects().length,2);assert.equal(t.by('routingList').querySelectorAll('.rtrepo').length,2)
+  // A failed save keeps the old choice and says why.
+  t.by('routingFilter').value='';t.by('routingFilter').dispatchEvent(new t.win.Event('input'))
+  t.state.routingFails=true;const s2=p1().querySelector('select');s2.value=G(502);s2.dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.match(t.by('routingStatus').textContent,/未儲存：資料中心無法寫入/);assert.equal(p1().querySelector('select').value,'')
+  // Orca project links stay on their own page and never write Bot routing.
+  assert.equal(t.by('linksPanel').querySelector('.rtsel'),null);assert.equal(t.callsOf('links.set').length,0)
+ }finally{t.close()}
+})
+
+test('v0.7.1 Bot routing styles use theme variables and the tone palette only',async()=>{
+ const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8')
+ const block=css.slice(css.indexOf('/* v0.7.1 Bot routing'))
+ assert.ok(block.length>1000)
+ assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block),'no fixed colours')
+ assert.match(block,/text-overflow:ellipsis/,'long Bot names are cut, with the full name in the tooltip')
 })

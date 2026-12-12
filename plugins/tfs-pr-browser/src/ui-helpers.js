@@ -602,3 +602,39 @@ export function dropIndex(mids,y){let i=0;while(i<mids.length&&mids[i]<y)i++;ret
  * null when that leaves the order unchanged.
  */
 export function dropOrder(ids,from,index){if(from<0||index<0||index===from||index===from+1)return null;return moveItem(ids,from,index>from?index-1:index)}
+
+/* ---- v0.7.1 first-run setup --------------------------------------------------------------------------------------- */
+/**
+ * Whether the first-run setup is finished: an explicit v0.7.1 completion, or the v0.4–v0.7.0 welcome dismissed. A person
+ * upgrading with a saved connection is never sent through it again (the panel records that as via: 'upgrade').
+ */
+export function setupComplete(setup,dismissed){return !!(setup&&typeof setup==='object'&&setup.completed===true)||dismissed===true}
+
+// ---- v0.7.1 Bot routing (repository > project > global). Same rules as plugin/src/bot-routing.ts (worker). ----
+const ROUTE_GUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const ROUTE_SOURCE={repo:'存放庫指定',project:'專案指定',global:'繼承全域預設',none:'未設定'}
+/** The Bot a PR of this project/repository is meant for. `routing`: { projects:{id:botId}, repos:{id:{projectId,botId}} }. */
+export function resolveRoute(routing,projectId,repoId,globalId){
+  const lc=v=>String(v??'').toLowerCase(),r=routing||{}
+  const projectBotId=lc(r.projects?.[lc(projectId)]),repoBotId=lc(r.repos?.[lc(repoId)]?.botId),g=lc(globalId)
+  if(ROUTE_GUID.test(repoBotId))return {botId:repoBotId,source:'repo',projectBotId:ROUTE_GUID.test(projectBotId)?projectBotId:'',repoBotId}
+  if(ROUTE_GUID.test(projectBotId))return {botId:projectBotId,source:'project',projectBotId,repoBotId:''}
+  return ROUTE_GUID.test(g)?{botId:g,source:'global',projectBotId:'',repoBotId:''}:{botId:'',source:'none',projectBotId:'',repoBotId:''}
+}
+/**
+ * What a route means for display and sending. `bots`: Orca's Bot list ([{id,name,paused}]); `globalId`: the global default,
+ * which is the only Bot the relay sends to in this version. `sendable` is false when the route names another Bot, so the
+ * panel never shows one Bot and sends to another; `state`: ok, missing (no such Bot), paused, unread (list not read), none.
+ */
+export function routeInfo(route,bots,globalId,botsKnown=true){
+  const lc=v=>String(v??'').toLowerCase(),bot=(bots||[]).find(b=>lc(b.id)===route.botId)
+  const state=!route.botId?'none':!botsKnown?'unread':!bot?'missing':bot.paused?'paused':'ok'
+  const name=bot?bot.name:route.botId?(botsKnown?'找不到的 Bot':'Bot')+'（'+route.botId.slice(0,8)+'…）':'未設定'
+  const other=(route.source==='repo'||route.source==='project')&&route.botId!==lc(globalId)
+  const sendable=state==='ok'&&!other
+  const sourceText=ROUTE_SOURCE[route.source]
+  const problem=state==='missing'?'Bot 不存在（可能已刪除）':state==='paused'?'Bot 已暫停':state==='none'?'尚未設定審核 Bot':''
+  const reason=other?'此 PR 的'+(route.source==='repo'?'存放庫':'專案')+'指定由「'+name+'」審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。可先用「複製審核訊息」。':problem
+  return {botId:route.botId,source:route.source,sourceText,name,state,other,sendable,problem,reason,
+    title:'預計審核 Bot：'+name+'（'+sourceText+'）'+(problem?'\n⚠ '+problem:'')+(other?'\n尚未支援派送：目前只送給全域預設 Bot':'')}
+}

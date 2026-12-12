@@ -1,8 +1,9 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { writeClipboard, writeSettingsExport } from './clipboard'
+import { writeClipboard, writeSettingsExport, writeSoulTemplate } from './clipboard'
 import { registerBotDispatch } from './bot-dispatch'
-import { DEFAULT_SOUL } from './soul'
-import { get } from './client'
+import { loadSoulTemplates } from './soul'
+import { BotRoutingStore } from './bot-routing'
+import { get, probeConnection } from './client'
 import { BASE_SETTING, getBase, setBase, parseBase, GUID, lower, setAliasLookup } from './core'
 import { LayoutStore, LAYOUT_KEY, scopeOf } from './layout'
 import { collate } from './view'
@@ -13,13 +14,13 @@ import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
-import { createBotFactory, registerBotFactory } from './bot-factory'
+import { listFolders } from './folders'
 import { migrateHistory, migration, backupHistory, listBackups, restoreHistory, exportJson, exportSuggestion, historyFigures, type HistoryHost } from './history-ops'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.7.0'
+export const VERSION = '0.7.1'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -41,6 +42,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const layout = new LayoutStore(store, scope => { if (scope === scopeOf(getBase())) { try { orca.panels.post('layout.changed', layout.dto(getBase()) as any) } catch {} } })
   void layout.load()
   setAliasLookup(id => layout.ready ? layout.view(getBase()).alias(id) : '')
+  // v0.7.1 project / repository default Bots, per collection (IDs only); the global default is the existing Bot choice.
+  const routing = new BotRoutingStore(store, scope => { if (scope === scopeOf(getBase())) { try { orca.panels.post('botRouting.changed', routing.dto(getBase()) as any) } catch {} } })
+  void routing.load()
   const engine = new SyncEngine({ get, post: (event, payload, panel) => { try { orca.panels.post(event, payload, panel ? { panel } : undefined) } catch {} }, baseError: () => baseError, log: m => orca.log(m),
     layout: () => layout.ready && getBase() ? layout.view(getBase()) : undefined,
     listed: (projects, repos) => { const base = getBase(); if (base) void layout.appendKnown(base, projects ? projects.map(p => p.id) : null, repos ? repos.map(r => ({ projectId: r.projectId, id: r.id })) : null) } })
@@ -142,6 +146,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { layout: layout.dto(getBase()), loadedLayout: dto.loaded, projects: p.status === 'fulfilled' ? p.value.map(({ id, name, description }) => ({ id, name, description })) : null, repos: r.status === 'fulfilled' ? r.value.map(({ id, projectId, name }) => ({ id, projectId, name })) : null,
       error: [p, r].filter(x => x.status === 'rejected').map(x => ((x as PromiseRejectedResult).reason?.message || '讀取失敗')).join('；') }
   })
+  orca.panels.handle('botRouting.get', async () => { await dcReady; await routing.load(); return routing.dto(getBase()) })
+  orca.panels.handle('botRouting.set', async (input: any) => { await dcReady; needBase(); return routing.set(getBase(), input || {}) })
   orca.panels.handle('connection.get', async () => { await ready; return { base: getBase(), configured: !!getBase(), error: baseError } })
   /** Saves the collection URL in the data center, then mirrors it to the Orca setting. */
   const saveConnection = async (base: string) => {
@@ -151,7 +157,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     await mirrorConnection()
     ready = loadBase(); await ready
   }
-  orca.panels.handle('connection.save', async (input: any) => { const base = parseBase(String(input?.base ?? '').slice(0, 300)); if (!base) throw new Error('請填入 TFS Collection 網址。'); if (/\/(?:_git|_apis|pullrequest)(?:\/|$)/i.test(new URL(base).pathname)) throw new Error('請填入 TFS Collection 網址，不是單一 PR、存放庫或 API 網址。'); await saveConnection(base); return { base: getBase(), configured: !!getBase() } })
+  /** A collection URL the person typed: https, no credentials, not a PR, repository or API URL. */
+  const collectionOf = (input: any) => { const base = parseBase(String(input?.base ?? '').slice(0, 300)); if (!base) throw new Error('請填入 TFS Collection 網址。'); if (/\/(?:_git|_apis|pullrequest)(?:\/|$)/i.test(new URL(base).pathname)) throw new Error('請填入 TFS Collection 網址，不是單一 PR、存放庫或 API 網址。'); return base }
+  orca.panels.handle('connection.save', async (input: any) => { await saveConnection(collectionOf(input)); return { base: getBase(), configured: !!getBase() } })
+  // v0.7.1: tests a collection URL without saving it (same read-only requests and Windows authentication as a query).
+  orca.panels.handle('connection.test', async (input: any) => {
+    let base: string
+    try { base = collectionOf(input) } catch (e) { return { ok: false, step: 'input', message: (e as Error).message, base: '' } }
+    return { ...await probeConnection(base), base }
+  })
   // ---- v0.5.4 settings export / import (moving between a folder install and a Git install, or another computer) ----
   // v0.5.7: `{ copy: false }` only builds the text (the panel saves it to a file through Orca's save dialog).
   orca.panels.handle('settings.export', async (input: any) => {
@@ -209,15 +223,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('pr.extra', async (input: any) => { await ready; return engine.extra(String(input?.key ?? ''), String(input?.part ?? ''), input?.force === true) })
   orca.panels.handle('pr.unpin', async (_input: any, ctx) => { engine.unpin(panelOf(ctx)); return { ok: true } })
   orca.panels.handle('clipboard.write', async (input: any) => writeClipboard(String(input?.text ?? '')))
-  // v0.7.0: Bots created from bot-templates/ (bindings in the data center's bots directory). Created lazily: the
-  // dispatcher it reads Bots through is made just below.
+  // v0.7.1: Soul reference templates (read, preview, copy). The plugin never creates a Bot or writes a SOUL.md; Bots
+  // the person created in Orca are only chosen below. Files an earlier version wrote (data center bots/, Bot folders)
+  // are left exactly as they are.
+  orca.panels.handle('soul.templates', async () => { try { return { ok: true, templates: loadSoulTemplates() } } catch (e) { return { ok: false, templates: [], error: '無法讀取 Soul 範本檔案（' + String((e as any)?.code || 'read_failed') + '）' } } })
+  orca.panels.handle('clipboard.writeSoulTemplate', async (input: any) => writeSoulTemplate(String(input?.id ?? '').slice(0, 40)))
   const botDispatcher = createDispatcher({ historyTarget: () => dataCenter.historyTarget() })
-  const botFactory = createBotFactory({ dataCenter, version: VERSION, bots: () => botDispatcher.bots(), botHome: bot => botDispatcher.botHome(bot as any), selectBot: id => store.set('dispatchBot', id), log: m => orca.log(m) })
-  registerBotFactory(orca, { ...botFactory, status: async () => { await dcReady; return botFactory.status() } })
-  const templateSoul = () => { try { return botFactory.defaultSoul() } catch { return null } }
-  orca.panels.handle('clipboard.writeSoul', async () => writeClipboard(templateSoul()?.soul ?? DEFAULT_SOUL))
   const dispatcher = registerBotDispatch(orca, { findRow: key => engine.findRow(key), fetchFresh: async row => (await engine.fetchOne(row, 3)).pr }, {
-    dispatcher: botDispatcher, settings: store, defaultSoul: templateSoul, boundBots: () => botFactory.boundBots(),
+    dispatcher: botDispatcher, settings: store,
+    // v0.7.1: a PR whose project or repository names another Bot is not sent to the global default Bot.
+    route: async pr => { await routing.load(); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, '') : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   let lastCleanup: any = null
   // Every relay directory (v5 and the older v4/v3 ones) is cleaned by the same 7-day rule once its requests are settled.
@@ -312,6 +327,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('history.exportJson', async (input: any) => { await dcReady; return exportJson(historyHost, String(input?.path ?? '').slice(0, 400)) })
   orca.panels.handle('dataCenter.status', async () => dcStatus())
+  // v0.7.1: drives and subfolders for the folder browser (read only); the chosen path still goes through inspect/apply.
+  orca.panels.handle('folders.list', async (input: any) => listFolders(String(input?.path ?? '').slice(0, 260)))
   orca.panels.handle('dataCenter.measure', async () => { await dcReady; return { stats: await dataCenter.measure() } })
   orca.panels.handle('dataCenter.inspect', async (input: any) => { await dcReady; return { ...dataCenter.inspect(String(input?.path ?? '').slice(0, 400)), blocker: switchBlocker(false) } })
   orca.panels.handle('dataCenter.apply', async (input: any) => {
@@ -322,7 +339,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (result.ok) {
       // Everything read from the old location is read again from the new one.
       engine.clearCaches(); associations.invalidate()
-      await layout.load(true)
+      await layout.load(true); await routing.load(true)
+      try { orca.panels.post('botRouting.changed', routing.dto(getBase()) as any) } catch {}
       await mirrorConnection()
       ready = loadBase(); await ready; void reviewCounter.refresh()
       void loadPrefs()

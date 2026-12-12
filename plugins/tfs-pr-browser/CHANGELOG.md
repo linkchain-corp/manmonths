@@ -1,5 +1,31 @@
 # 變更紀錄
 
+## 0.7.1（2026-12-12）
+
+Bot 功能清理、Soul 參考範本、首次設定與設定介面美化。資料中心（Manifest v2）、SQLite／WAL／交易、自適應 Gzip、Ledger／Queue／Outbox、搬移／備份／還原／損毀復原、Request ID 唯一索引、中繼協定 v5、Home Chat 主控與送審流程皆未變更；審核歷程位置一律由 Manifest 解析。
+
+移除：
+- v0.7.0 的 Bot 範本套件（`bot-templates/`）、引導建立 Bot、自動建立／匯入 Bot、自動寫入或覆寫 SOUL.md，以及對應的 `bot-factory.ts`、`bot-templates.ts`、`bots.factory.*`、`bot.defaultSoul`、`clipboard.writeSoul`、設定頁「Bot 範本與建立」與 Bot 清單的範本標示。
+- 外掛內建的預設 SOUL（`DEFAULT_SOUL`）與「複製預設 SOUL」。
+
+保留：
+- 使用者在 Orca 的 Bot、Chat、SOUL.md、Skills（含 v0.7.0 安裝的 Skills）一律不動；資料中心的 `bots/bindings/`、`bots/pending/` 與 `data-center-location.json` 原樣保留。
+- 既有的 Bot 選擇（`dispatchBot`）、審核歷程與資料中心、待處理的送審請求、中繼通訊與結果回傳。
+
+新增與變更：
+- 首次設定三步驟：① 單一「TFS 網址」欄位，填入包含 Collection 的網址（例如 `https://tfs.example.com/tfs/DefaultCollection`），「測試連線」以 Windows 整合驗證實際讀取 `connectionData` 與專案清單，顯示登入身分或失敗原因（測試不儲存）；② 資料儲存：預設位置（沿用既有預設路徑）、自訂位置、既有資料中心，可在面板內瀏覽本機磁碟與資料夾（Orca 未提供外掛資料夾選擇視窗），檢查與切換沿用資料中心既有的 inspect／switchTo；既有資料中心先驗證 Manifest，再預覽設定檔、TFS 連線、審核歷程筆數，確認後以 `use` 恢復，不覆蓋或合併；③ 選擇 Orca 既有的 Bot，或稍後設定。只有 TFS 連線是必填。
+- 完成狀態存於資料中心（`setup.v1`，`preferences.json`）。從舊版升級且已有 TFS 連線者自動記為完成（`via: upgrade`），不顯示首次設定；v0.4–v0.7.0 的關閉狀態亦視為完成。右上角 ? 可重新執行。
+- Soul 參考範本（`soul-templates/`）：綜合 PR 審核（推薦）、資安、程式邏輯、效能、架構與維護性、測試品質。設定頁「Soul 範本」可選擇、看摘要與重點、Markdown 預覽／原文切換、一鍵複製（失敗時顯示原文並全選）。範本只定義角色、範圍、判斷原則、嚴重度（嚴重／高／中／低）與留言方式，不含 Relay、SQLite、JSON Schema 細節。
+- 設定介面：上方分頁「一般設定／審核 Bot／專案關聯／Soul 範本」；一般設定分為 TFS 連線、資料儲存、效能及快取、個人偏好、專案與存放庫管理、匯出及匯入設定、診斷資訊七張可展開的圓角卡片，含小圖示、簡短說明與狀態標籤。針對 Orca 右側面板調整：窄寬度自動換行、無水平捲動，深色／淺色主題分別調色。
+- Worker 新增 `connection.test`、`folders.list`、`soul.templates`、`clipboard.writeSoulTemplate`；`dataCenter.inspect` 對既有資料中心附上唯讀預覽。
+- Bot 關聯三層預設：全域預設 Bot（即既有的單一 Bot 選擇 `dispatchBot`，升級後自動成為全域預設，不需搬移）、TFS 專案預設 Bot、存放庫預設 Bot；解析順序存放庫 > 專案 > 全域，未設定時繼承上一層，可恢復繼承。只以 Bot ID、Project ID、Repository ID 記錄（資料中心 `bots.json` 的 `routing`，依 TFS Collection 分開），改名或改別名不影響。
+- 「審核 Bot」設定頁：全域預設 Bot，以及專案 → 存放庫的階層清單（可展開收合、篩選），標示個別指定／繼承全域／繼承專案、實際解析出的 Bot、Bot 不存在或已暫停的異常，並可恢復繼承；與「專案關聯」（Orca 工作區）分開。
+- PR 清單：頂部 Bot 按鈕標示「預設」（全域預設 Bot）並進入 Bot 設定；專案與存放庫標題只在個別指定時顯示 Bot 名稱；每筆 PR 有小 Bot 圖示（繼承為淡色），Tooltip 顯示預計審核 Bot 與來源。PR 詳情顯示「預計審核 Bot」完整名稱與來源，與審核結果及歷程中實際審核的 Bot 分開。過長的 Bot 名稱以省略號顯示，Tooltip 顯示全名。
+- 設定頁頂部：原本的「PR 清單 › 頁名」改為明顯的「← 返回 PR 清單」按鈕（附 `Esc` 提示，窄面板時隱藏提示），右側只顯示「設定」或「使用說明」；目前分頁由下方分頁列標示，螢幕閱讀器仍唸出「設定：分頁名稱」。
+- 修正：設定卡片中的下拉選單（如全域預設 Bot、排序、每頁筆數、快取模式）展開時被卡片切掉、看似被下一張卡片遮住；展開時改為浮在最上層，且寬度與欄位相同，窄面板不會超出右邊。
+- 本版不做多 Bot 派送，Relay 不變：送 Bot 審核仍只送給全域預設 Bot。解析出其他 Bot 的 PR 會標示「尚未支援派送」，送審按鈕停用；Worker 在送出前也會依同一設定拒絕（`bot_route_unsupported`），設定無法讀取時不送出。未設定專案或存放庫 Bot 的使用者，行為與之前相同。
+- 測試：新增 `tests/plugin/setup-v071.test.ts`（測試連線、資料夾瀏覽、既有資料中心預覽與恢復、完成狀態、Soul 範本內容、剪貼簿、移除項目），面板測試改寫首次設定、Bot 頁、Soul 範本與設定分頁；移除 v0.7.0 建立 Bot 的測試；新增 `tests/plugin/bot-routing.test.ts`（繼承解析、儲存與重新啟動、恢復繼承、改名、異常 Bot、資料中心相容、Worker 拒絕派送）及 Bot 關聯面板測試。共 340 項。截圖腳本 `scripts/shots/setup-v071.mjs`（Mock Host，深色／淺色，760px／400px）。
+
 ## 0.7.0（2026-12-12）
 
 第三階段：Bot 範本與建立功能。審核流程、中繼協定 v5、SQLite 儲存架構、Outbox 與回補機制未變更；Bot 不寫入 SQLite。

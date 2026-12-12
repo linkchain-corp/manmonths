@@ -1,10 +1,9 @@
-import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder} from './ui-helpers.js'
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
 // v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
 const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
-const INTRO_KEY='onboarding.v1.dismissed'
-const introState={connection:'loading',botsLoaded:false,linksKnown:false,linksSupported:true,relay:null}
-let introStamp=''
+const INTRO_KEY='onboarding.v1.dismissed',SETUP_KEY='setup.v1'
+const introState={connection:'loading',botsLoaded:false,linksSupported:true,relay:null}
 let connectionConfigured=true,introDismissed=false,connectionPending=false,botReadFailed=false,orcaLow=false,orcaWarned=false
 const ALL={id:'',name:'全部建立者',account:''}
 const SCOPE_LABEL={all:'全部 PR',review:'待我審核',mine:'我建立的'},STATUS_LABEL={active:'作用中',completed:'已完成',abandoned:'已放棄',all:'全部狀態'}
@@ -108,7 +107,7 @@ function applyPrefsToControls(){
 }
 
 // ---- Optional Orca project integration -----------------------------------
-function updateLinks(rows){const stamp=JSON.stringify(rows);if(stamp!==linkStamp){linkRows=rows;linkStamp=stamp;linkRevision++}if(rows.length)introState.linksKnown=true;renderIntro()}
+function updateLinks(rows){const stamp=JSON.stringify(rows);if(stamp!==linkStamp){linkRows=rows;linkStamp=stamp;linkRevision++}}
 function workspaceSelect(workspaces,tfsProjectId,repoId){
   const sel=node('select');sel.className='workspace-open';sel.title='開啟對應 Workspace（不建立或切換 Git 分支）';sel.setAttribute('aria-label','開啟對應 Workspace');sel.append(new Option('開啟 Workspace…',''))
   sel.options[0].disabled=true
@@ -180,7 +179,7 @@ async function loadLinks(force=false){
   const seq=++linksSequence;$('linksStatus').textContent='正在讀取專案關聯…'
   try{
     const data=await bridge.request('links.list',{force});if(seq!==linksSequence)return
-    introState.linksKnown=true;updateLinks(data.rows||[]);if(lastPage)renderPage(lastPage);$('linksRows').replaceChildren()
+    updateLinks(data.rows||[]);if(lastPage)renderPage(lastPage);$('linksRows').replaceChildren()
     $('linksStatus').textContent=data.warning||(!linkRows.length?'Orca 尚未加入專案；仍可瀏覽全部 TFS。':linkRows.filter(r=>r.state==='linked').length+' / '+linkRows.length+' 個專案已關聯')
     if(!data.supported)return
     const [ps,rs]=await Promise.all([bridge.request('meta.projects',{}),bridge.request('meta.repos',{})]);if(seq!==linksSequence)return
@@ -212,68 +211,249 @@ async function loadLinks(force=false){
 bridge.on('links.changed',data=>{if(data?.rows)updateLinks(data.rows);if(prefs.range!=='all')rangeChanged();else if(lastPage)renderPage(lastPage)})
 bridge.on('links.workspaceChanged',()=>{if(prefs.range==='workspace')rangeChanged()})
 
-// ---- Optional onboarding and local help ---------------------------------
-// Derive welcome states from existing responses only; opening this dialog never requests data.
+// ---- v0.7.1 First-run setup (three steps) and local help ---------------------------------------------------
+// The wizard only drives existing worker calls: connection.test/save, dataCenter.inspect/apply, bot.list/select. It is
+// shown when no TFS connection is saved; an upgrade with a saved connection records the setup as done and never shows it.
 function renderIntro(){
-  const state=introState.connection,missing=!connectionConfigured
-  const stamp=JSON.stringify([introState,missing,botReadFailed,botId,bots,linkRevision])
-  if(stamp===introStamp)return
-  introStamp=stamp
-  const tfs=missing?['尚未設定','設定 TFS Collection 後即可查詢。','設定連線','warn']:state==='ok'?['可使用','已成功查詢 TFS，可以開始瀏覽與搜尋 PR。','','ready']:state==='partial'?['部分可使用','已連線，部分專案查詢失敗；可先瀏覽已取得的 PR。','檢查設定','warn']:state==='error'?['查詢失敗','目前查詢未成功，請查看清單中的錯誤詳情及連線設定。','檢查設定','warn']:['查詢中','正在查詢 TFS，結果會自動更新；無須再次確認。','','']
-  $('introTfsState').textContent=tfs[0];$('introTfsText').textContent=tfs[1];$('introTfsAction').hidden=!tfs[2];$('introTfsAction').textContent=tfs[2];$('introTfsRow').dataset.tone=tfs[3]
-  const bot=bots.find(b=>b.id===botId&&!b.paused),relay=introState.relay,abnormal=!!(relay&&(relay.pendingCreate||!relay.running&&relay.terminal?.handle))
-  $('introBotState').textContent=botReadFailed?'讀取失敗':!introState.botsLoaded?'讀取中':abnormal?'需檢查中繼':bot?'已就緒':'尚未設定'
-  $('introBotText').textContent=botReadFailed?'暫時無法讀取 Bot；仍可搜尋、瀏覽 PR。':bot?'已選擇「'+bot.name+'」。'+(abnormal?'請到 Bot 設定檢查中繼。':'可將 PR 交給 Bot 協助審核。'):'將 PR 交給 Bot 協助審核；不影響搜尋與瀏覽。'
-  $('introBotAction').textContent=botReadFailed||bot?'管理 Bot':'設定 Bot';$('introBotAction').hidden=!introState.botsLoaded
-  $('introBotRow').dataset.tone=botReadFailed||abnormal?'warn':bot?'ready':''
-  const linked=linkRows.filter(r=>r.state==='linked').length,invalid=linkRows.some(r=>r.state==='invalid')
-  $('introLinksState').textContent=!introState.linksSupported?'目前版本不支援':invalid?(linked?'部分關聯需確認':'關聯需確認'):linked?'已就緒 · '+linked+' 個':introState.linksKnown?'尚未關聯':'尚未載入'
-  $('introLinksText').textContent=!introState.linksSupported?'仍可直接使用全部 TFS 查詢。':linked?'已關聯的專案可用於縮小查詢範圍；也可繼續查詢全部 TFS。':introState.linksKnown?'可直接查詢全部 TFS；需要時再關聯 Orca 專案或 Workspace。':'尚未載入關聯資料。可直接查詢 TFS，或進入管理查看既有設定。'
-  $('introLinksAction').textContent=introState.linksKnown&&!linked?'設定關聯':'管理關聯';$('introLinksAction').hidden=!introState.linksSupported;$('introLinksRow').dataset.tone=invalid?'warn':linked?'ready':''
-  $('introReadiness').textContent=missing?'請先填入並儲存 TFS Collection 網址，才能開始使用。':state==='ok'?'已可使用，從 PR 清單開始。':state==='partial'?'可以開始瀏覽；部分專案目前無法讀取。':state==='error'?'可先進入主畫面，查看查詢錯誤並調整設定。':'可先進入清單，TFS 查詢會繼續進行。'
-  $('introConnectionForm').hidden=!missing
-  for(const el of $('app').children)if(el.id!=='onboarding'&&el.tagName!=='SCRIPT')el.inert=missing
-  for(const id of ['dismissIntro','startIntro','introBotAction','introLinksAction'])$(id).disabled=missing
-  if(missing)$('introTfsAction').hidden=true
+  const missing=!connectionConfigured,open=!$('onboarding').hidden
+  for(const el of $('app').children)if(el.id!=='onboarding'&&el.tagName!=='SCRIPT')el.inert=open&&missing
+  $('dismissIntro').disabled=missing
+  if(open&&wzStep===3)fillWizardBots()
 }
 function openDrawer(id){showManagement(id)}
 function guideTo(action){
   // Data storage first: when the data center cannot be read the connection is unknown too.
-  if(action==='storage'){$('onboarding').hidden=true;openDrawer('settingsPanel');$('storageSection').open=true;loadDataCenter();$('dcPath').focus();return}
-  if(!connectionConfigured){$('onboarding').hidden=false;renderIntro();$('introCollectionUrl').focus();return}
-  if(!$('onboarding').hidden)$('dismissIntro').click()
-  if(action==='search'){closeManagement();$('onboarding').hidden=true;$('search').focus();return}
+  if(action==='storage'){$('onboarding').hidden=true;renderIntro();openDrawer('settingsPanel');$('storageSection').open=true;loadDataCenter();$('dcPath').focus();return}
+  if(!connectionConfigured){openWizard(1);return}
+  if(!$('onboarding').hidden){$('onboarding').hidden=true;renderIntro()}
+  if(action==='search'){closeManagement();$('search').focus();return}
   if(action==='links'){openDrawer('linksPanel');return}
+  if(action==='soul'){openDrawer('soulPanel');return}
   if(action==='bot'){openDrawer('botPanel');$('bot').focus();return}
-  openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'collectionUrl').focus()
+  openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'connUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
-$('dismissIntro').onclick=async()=>{if(!connectionConfigured)return;introDismissed=true;$('onboarding').hidden=true;$('helpBtn').focus();try{await store.set(INTRO_KEY,true)}catch{toast('本次已關閉快速入門，但無法儲存設定；下次可再按關閉。')}}
-$('startIntro').onclick=()=>{if(!connectionConfigured)return;$('dismissIntro').click();$('search').focus()}
-$('replayIntro').onclick=()=>{closeManagement();renderIntro();$('onboarding').hidden=false;$('introTitle').focus()}
 $('searchHelp').onclick=()=>{openDrawer('helpPanel');$('helpPanel').querySelector('summary:not([hidden])').focus()}
 for(const button of document.querySelectorAll('[data-search-example]'))button.onclick=()=>{$('search').value=button.dataset.searchExample;guideTo('search');schedule(true)}
 const CACHE_EXPLANATIONS={low:'低資源：同時開很多工具或記憶體吃緊時選用。少留快取，查詢可能較慢，仍會搜尋完整符合範圍。',balanced:'平衡（建議）：適合大多數人。保留少量快取，兼顧記憶體與搜尋速度。',performance:'效能：經常跨大量 PR 搜尋時選用。保留較多快取，切換條件更順暢，也會使用較多記憶體。'}
-function explainCacheMode(){$('cacheModeHint').textContent=CACHE_EXPLANATIONS[$('cacheMode').value]}
+const CACHE_LABEL={low:'低資源',balanced:'平衡',performance:'效能'}
+function explainCacheMode(){$('cacheModeHint').textContent=CACHE_EXPLANATIONS[$('cacheMode').value];setCardState('cacheState','none',CACHE_LABEL[$('cacheMode').value]||'—')}
 function showConnectionNeeded(){
   $('connectionNotice').hidden=false;$('listPane').classList.remove('loading');$('rows').setAttribute('aria-busy','false')
-  $('rows').replaceChildren(node('div','尚未設定 TFS 連線；請先確認上方連線設定。Bot 與專案關聯皆為選用。','empty'))
+  $('rows').replaceChildren(node('div','尚未設定 TFS 連線；請先完成首次設定的 TFS 連線。Bot 與專案關聯皆為選用。','empty'))
   $('count').textContent='尚未連線';setSync('idle','尚未設定 TFS');$('error').hidden=true
 }
-$('introConnectionForm').onsubmit=async e=>{
-  e.preventDefault();const button=$('introSaveConnection');button.disabled=true;$('introConnectionStatus').textContent='正在儲存…'
-  try{const result=await bridge.request('connection.save',{base:$('introCollectionUrl').value});if(result.configured!==true)throw new Error('請填入有效的 TFS Collection 網址。');connectionConfigured=true;$('collectionUrl').value=result.base||'';$('connectionNotice').hidden=true;connectionPending=true;$('introConnectionStatus').textContent='';renderIntro();schedule(true,true);$('startIntro').focus()}
-  catch(error){$('introConnectionStatus').textContent='未儲存：'+(error.message||'請稍後重試。');$('introCollectionUrl').focus()}
-  finally{button.disabled=false}
+/** A status pill on a settings card: ok, warn, bad, busy or none (neutral). */
+function setCardState(id,state,text){const el=$(id);if(!el)return;el.dataset.state=state;el.textContent=text}
+function paintConnState(){
+  const s=introState.connection
+  if(!connectionConfigured)setCardState('connState','warn','未設定')
+  else setCardState('connState',s==='ok'?'ok':s==='partial'?'warn':s==='error'?'bad':'busy',s==='ok'?'已連線':s==='partial'?'部分可用':s==='error'?'查詢失敗':'查詢中')
 }
-$('connectionForm').onsubmit=async e=>{
-  e.preventDefault();const button=$('saveConnection');button.disabled=true;$('connectionStatus').textContent='正在儲存連線設定…'
-  try{const result=await bridge.request('connection.save',{base:$('collectionUrl').value});connectionConfigured=result.configured===true;$('connectionNotice').hidden=connectionConfigured;connectionPending=true;$('connectionStatus').textContent='已儲存，正在確認 TFS 存取權限。';$('collectionUrl').value=result.base||'';schedule(true,true)}
-  catch(error){$('connectionStatus').textContent='未儲存：'+(error.message||'無法更新連線設定，請稍後重試。')}
-  finally{button.disabled=false}
+
+// One TFS 網址 field: the collection URL, the same in the wizard and in 一般設定.
+const CONN_FORMS={intro:{url:'introUrl',status:'introConnectionStatus',test:'introTest'},conn:{url:'connUrl',status:'connectionStatus',test:'connTest'}}
+const connValue=k=>$(CONN_FORMS[k].url).value.trim().replace(/\/+$/,'')
+function fillConnection(k,base){const el=$(CONN_FORMS[k].url);if(document.activeElement===el)return;el.value=base||''}
+function setConnStatus(k,state,text){const el=$(CONN_FORMS[k].status);el.dataset.state=state;el.textContent=text}
+for(const k of Object.keys(CONN_FORMS))$(CONN_FORMS[k].url).addEventListener('input',()=>setConnStatus(k,'',''))
+/** 測試連線: what TFS actually answered for the URL in the fields (not saved by testing). */
+async function testConnection(k){
+  const base=connValue(k),b=$(CONN_FORMS[k].test)
+  if(!base){setConnStatus(k,'bad','請先填入 TFS 網址（包含 Collection）。');$(CONN_FORMS[k].url).focus();return}
+  b.disabled=true;setConnStatus(k,'busy','正在連線 '+base+' …（使用 Windows 帳號驗證，最多約 45 秒）')
+  try{
+    const r=await bridge.request('connection.test',{base},{timeoutMs:60000})
+    const unsaved=r.base&&r.base!==savedBase?'（尚未儲存）':''
+    if(!r.ok)setConnStatus(k,'bad','連線失敗：'+(r.message||'未知原因'))
+    else if(r.projects===0)setConnStatus(k,'warn','已連線'+(r.user?'，TFS 以「'+r.user+'」身分登入':'')+'，但這個帳號沒有可讀取的專案。'+unsaved)
+    else setConnStatus(k,'ok','連線成功'+(r.user?'：TFS 以「'+r.user+'」身分登入':'')+'，可讀取專案清單。'+unsaved)
+  }catch(e){setConnStatus(k,'bad','無法測試：'+(e.message||'未知錯誤'))}
+  finally{b.disabled=false}
 }
-$('botIssueHelp').onclick=()=>{if(botReadFailed){openDrawer('helpPanel');$('helpTroubleshooting').open=true;$('helpTroubleshooting').querySelector('summary').focus();return}if(!bots.some(b=>!b.paused)){showGuide(true);$('botGuideTitle').tabIndex=-1;$('botGuideTitle').focus()}else $('bot').focus()}
+$('introTest').onclick=()=>testConnection('intro')
+$('connTest').onclick=()=>testConnection('conn')
+/** Saves the URL in the fields (the worker validates it); true when a connection is saved afterwards. */
+async function saveConnectionFrom(k){
+  const base=connValue(k)
+  if(!base){setConnStatus(k,'bad','請填入 TFS 網址（包含 Collection）。');$(CONN_FORMS[k].url).focus();return false}
+  if(connectionConfigured&&base===savedBase)return true
+  setConnStatus(k,'busy','正在儲存…')
+  try{
+    const r=await bridge.request('connection.save',{base})
+    if(r.configured!==true)throw new Error('請填入有效的 TFS Collection 網址。')
+    connectionConfigured=true;savedBase=r.base||base;connectionPending=true
+    fillConnection('intro',savedBase);fillConnection('conn',savedBase);$('connectionNotice').hidden=true
+    setConnStatus(k,'ok','已儲存，正在確認 TFS 存取權限。');paintConnState();renderIntro();schedule(true,true)
+    return true
+  }catch(e){setConnStatus(k,'bad','未儲存：'+(e.message||'請稍後重試。'));$(CONN_FORMS[k].url).focus();return false}
+}
+$('introConnectionForm').onsubmit=e=>{e.preventDefault();$('wzNext').click()}
+$('connectionForm').onsubmit=async e=>{e.preventDefault();const b=$('saveConnection');b.disabled=true;try{await saveConnectionFrom('conn')}finally{b.disabled=false}}
+
+// Wizard steps ------------------------------------------------------------------------------------------------
+let wzStep=1,wzBusy=false,wzChecked=null,savedBase=''
+function openWizard(step=1){
+  if(managementPage)closeManagement()
+  fillConnection('intro',savedBase)
+  $('onboarding').hidden=false;showStep(connectionConfigured?step:1);renderIntro();$('introTitle').focus()
+}
+function showStep(n){
+  wzStep=n
+  for(const li of $('wzSteps').children){const k=Number(li.dataset.step);li.dataset.state=k<n?'done':k===n?'current':'todo';if(k===n)li.setAttribute('aria-current','step');else li.removeAttribute('aria-current')}
+  for(const k of [1,2,3])$('wzPage'+k).hidden=k!==n
+  $('wzBack').hidden=n===1;$('wzLater').hidden=n!==3
+  if(n===2)prepareStorageStep()
+  if(n===3){fillWizardBots();if(!introState.botsLoaded)loadBots()}
+  paintWizard()
+}
+function paintWizard(){
+  let label=wzStep===3?'完成設定':'下一步'
+  if(wzStep===2){const plan=wizardPlan();if(plan&&plan.kind==='apply')label=plan.label}
+  $('wzNext').textContent=label
+  for(const id of ['wzNext','wzBack','wzLater','wzCheck','wzBrowse','introTest'])$(id).disabled=wzBusy
+  $('dismissIntro').disabled=wzBusy||!connectionConfigured
+}
+$('wzBack').onclick=()=>{if(wzBusy||wzStep===1)return;showStep(wzStep-1);$('wzNext').focus()}
+$('wzNext').onclick=async()=>{
+  if(wzBusy)return
+  wzBusy=true;paintWizard()
+  let next=false
+  try{
+    if(wzStep===1)next=await saveConnectionFrom('intro')
+    else if(wzStep===2)next=await wizardStorageNext()
+    else{await finishWizard(true);return}
+  }finally{wzBusy=false;paintWizard()}
+  if(next){showStep(wzStep+1);$('wzNext').focus()}
+}
+$('wzLater').onclick=()=>{if(!wzBusy)finishWizard(false)}
+$('dismissIntro').onclick=()=>{if(!connectionConfigured||wzBusy)return;completeSetup('closed');$('helpBtn').focus()}
+$('replayIntro').onclick=()=>openWizard(1)
+
+// Step 2: data storage. Every check and switch is the data center's own (inspect, apply); nothing is overwritten.
+const storeChoice=()=>document.querySelector('input[name=wzStore]:checked')?.value||''
+function prepareStorageStep(){
+  const paint=()=>{
+    $('wzDefaultPath').textContent=dc?.defaultRoot||'—';$('wzDefaultPath').title=dc?.defaultRoot||''
+    $('wzCurrent').textContent=dc?(dc.root||'（未知）')+(dc.state==='unavailable'?'（無法使用：'+(dc.error?.message||'未知原因')+'）':dc.isDefault?'（預設位置）':''):'讀取中…'
+    if(!storeChoice()&&dc){const r=document.querySelector('input[name=wzStore][value='+(dc.isDefault||dc.state!=='ready'?'default':'custom')+']');r.checked=true;if(!dc.isDefault&&dc.root)$('wzPath').value=dc.root;storeChanged(false)}
+  }
+  paint();loadDataCenter().then(paint)
+}
+function storeChanged(clear=true){
+  const c=storeChoice();$('wzPathBox').hidden=c!=='custom'&&c!=='existing'
+  if(clear){wzChecked=null;$('wzCheckResult').hidden=true;$('wzStorageStatus').textContent=''}
+  if($('wzPathBox').hidden)closeFolderBrowser('wz')
+  $('wzPath').placeholder=c==='existing'?'例如 D:\\Orca\\TFS-PR-Browser（含 manifest.json 的資料夾）':'例如 D:\\Orca\\TFS-PR-Browser'
+  paintWizard()
+}
+for(const r of document.querySelectorAll('input[name=wzStore]'))r.onchange=()=>storeChanged()
+$('wzPath').oninput=()=>{wzChecked=null;$('wzCheckResult').hidden=true;paintWizard()}
+$('wzPath').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('wzCheck').click()}}
+$('wzCheck').onclick=()=>checkStorage()
+$('wzBrowse').onclick=()=>toggleFolderBrowser('wz')
+const wzTarget=()=>storeChoice()==='default'?(dc?.defaultRoot||''):$('wzPath').value.trim()
+/** What 下一步 does with the checked location: keep it, switch (use / migrate), or nothing until the person changes it. */
+function wizardPlan(c=wzChecked){
+  if(!c||c.choice!==storeChoice()||c.input!==wzTarget())return null
+  if(c.state==='current')return {kind:'keep'}
+  if(c.blocker&&c.modes.length)return {kind:'none',message:'目前不能切換：'+c.blocker}
+  if(c.choice==='existing'){
+    if(c.modes.includes('use'))return {kind:'apply',mode:'use',label:'使用此資料中心並繼續'}
+    return {kind:'none',message:c.modes.length?'這個資料夾不是既有的資料中心（找不到 manifest.json）。要在這裡建立新的資料中心，請改選「自訂資料儲存位置」。':(c.message||c.error||'無法使用這個資料夾。')}
+  }
+  if(c.modes.includes('migrate'))return {kind:'apply',mode:'migrate',label:'複製設定並切換'}
+  if(c.modes.includes('use'))return {kind:'none',message:'這個位置已經有資料中心。要恢復其中的設定與審核歷程，請改選「使用既有資料中心」；外掛不會覆蓋或合併既有資料。'}
+  return {kind:'none',message:c.message||c.error||'無法使用這個資料夾。'}
+}
+async function checkStorage(){
+  const choice=storeChoice(),input=wzTarget(),box=$('wzCheckResult')
+  wzChecked=null;box.hidden=false;box.replaceChildren(node('p',input?'正在檢查 '+input+' …':'請輸入資料夾的完整路徑，或按「瀏覽…」選擇。'));box.dataset.state=input?'busy':'bad'
+  if(!input){paintWizard();return null}
+  try{
+    const r=await bridge.request('dataCenter.inspect',{path:input},{timeoutMs:60000})
+    if(wzTarget()!==input||storeChoice()!==choice)return null
+    wzChecked={...r,input,choice};renderStorageCheck()
+  }catch(e){box.dataset.state='bad';box.replaceChildren(node('p','無法檢查：'+(e.message||'未知錯誤')))}
+  paintWizard()
+  return wzChecked
+}
+function renderStorageCheck(){
+  const c=wzChecked,box=$('wzCheckResult'),plan=wizardPlan()
+  box.replaceChildren();box.hidden=false
+  box.dataset.state=!plan?'':plan.kind==='none'?'bad':c.cloud?'warn':'ok'
+  const facts=node('dl','', 'diag wzfacts'),add=(k,v)=>{if(v)facts.append(node('dt',k),node('dd',v))}
+  add('完整路徑',c.path||c.input)
+  if(plan?.kind==='keep')add('狀態','這就是目前使用的資料中心，不需要變更。')
+  else add('狀態',c.message||c.error)
+  if(c.preview){
+    const p=c.preview
+    add('建立時間',fullTime(p.createdAt));add('資料格式版本',c.schemaVersion+(c.storageId?'（識別碼 '+c.storageId.slice(0,8)+'…）':''))
+    add('外掛設定',p.settings.length?p.settings.length+' 個檔案（'+p.settings.join('、')+'）':'沒有設定檔')
+    add('TFS 連線',p.connection||'未設定')
+    add('PR 審核歷程',(p.historyRecords==null?'筆數無法讀取':p.historyRecords.toLocaleString()+' 筆')+'（'+(p.engine==='sqlite'?'SQLite':'JSON，使用後會自動轉換為 SQLite')+'，'+p.reviewHistory+'）')
+  }
+  if(c.writable===false)add('寫入權限','不可（'+c.writeError+'）')
+  if(c.freeBytes!=null)add('可用空間',sizeText(c.freeBytes))
+  if(c.reparse)add('連結','此路徑經過 Junction 或符號連結，實際位置已一併檢查。')
+  if(c.cloud)add('注意','位在 '+c.cloud+' 同步資料夾內，同步程式可能在寫入時鎖定資料庫，建議改用不同步的本機資料夾。')
+  box.append(facts)
+  if(plan?.kind==='none')box.append(node('p',plan.message,'wzwarn'))
+  if(plan?.kind==='apply')box.append(node('p',plan.mode==='use'?'按「使用此資料中心並繼續」後，外掛改用這個資料中心的設定與審核歷程；目前位置的資料保留不刪除，也不會合併。':'按「複製設定並切換」後，目前的設定與審核歷程會複製到這裡並逐一驗證，成功才切換；原位置的資料保留不刪除。','hint'))
+}
+/** 下一步 on step 2: keep the location, or switch to the checked one with the data center's own switch. */
+async function wizardStorageNext(){
+  const choice=storeChoice()
+  if(!choice){$('wzStorageStatus').textContent='請選擇資料儲存位置。';return false}
+  if(choice==='default'&&dc?.state==='ready'&&dc.isDefault)return true
+  let plan=wizardPlan()
+  if(!plan){await checkStorage();plan=wizardPlan();if(plan?.kind!=='keep'){if(plan?.kind==='apply')$('wzNext').focus();return false}}
+  if(plan.kind==='keep')return true
+  if(plan.kind!=='apply')return false
+  $('wzStorageStatus').textContent=plan.mode==='use'?'正在切換到既有資料中心…':'正在複製並驗證，完成後才會切換…'
+  try{
+    await flushPortable()
+    const r=await bridge.request('dataCenter.apply',{path:wzChecked.path,mode:plan.mode},{timeoutMs:3600000})
+    if(!r.ok){$('wzStorageStatus').textContent='未切換：'+r.message;return false}
+    dc=r.status;wzChecked=null;$('wzCheckResult').hidden=true
+    let note='已切換到 '+r.status.root+'。'+(r.copied?'已複製並驗證 '+r.copied.files+' 個檔案（審核歷程 '+r.copied.records+' 筆）；原位置的資料保留未刪除。':'')
+    // The data center in use now decides the connection; the one saved in step 1 fills a data center that has none.
+    const c=await bridge.request('connection.get').catch(()=>null)
+    if(c&&!c.configured&&savedBase){const again=await bridge.request('connection.save',{base:savedBase}).catch(()=>null);if(again?.configured)note+='已把步驟一的 TFS 連線存入這個資料中心。'}
+    else if(c&&c.configured&&c.base!==savedBase){savedBase=c.base;fillConnection('intro',c.base);fillConnection('conn',c.base);note+='已恢復這個資料中心的 TFS 連線：'+c.base+'。'}
+    $('wzStorageStatus').textContent=note
+    return true
+  }catch(e){$('wzStorageStatus').textContent='未切換：'+(e.message||'未知錯誤')+'（若作業仍在背景進行，完成後狀態會自動更新）';return false}
+}
+
+// Step 3: an existing Orca Bot (optional). Only bot.select is written; nothing is created or installed.
+function fillWizardBots(){
+  const sel=$('wzBot'),usable=bots.filter(b=>!b.paused),keep=sel.value||botId
+  const opts=[new Option(usable.length?'（稍後設定，不選 Bot）':botReadFailed?'無法讀取 Bot':!introState.botsLoaded?'讀取 Bot 中…':'沒有可用的 Bot',''),...bots.map(b=>{const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id);o.disabled=!!b.paused;return o})]
+  sel.replaceChildren(...opts);sel.value=usable.some(b=>b.id===keep)?keep:''
+  sel.disabled=!usable.length
+  $('wzBotStatus').dataset.state=botReadFailed?'bad':usable.length?(sel.value?'ok':''):'warn'
+  $('wzBotStatus').textContent=botReadFailed?'暫時無法讀取 Orca 的 Bot 清單；可按「重新讀取 Bot」，或先按「稍後設定」。':!introState.botsLoaded?'正在讀取 Orca 的 Bot…':!usable.length?'Orca 目前沒有可用的 Bot。可以先完成設定，之後再到「設定 → 審核 Bot」選擇。':sel.value?'完成後，送 Bot 審核會交給「'+(bots.find(b=>b.id===sel.value)?.name||'')+'」。':'共 '+usable.length+' 個可用的 Bot；選擇一個，或先不選。'
+}
+$('wzBot').onchange=()=>fillWizardBots()
+$('wzReloadBots').onclick=async()=>{$('wzReloadBots').disabled=true;try{await loadBots()}finally{$('wzReloadBots').disabled=false}}
+async function finishWizard(withBot){
+  const id=withBot?$('wzBot').value:''
+  if(id&&id!==botId){
+    try{await bridge.request('bot.select',{botId:id});botId=id;$('bot').value=id;routeRevision++;const b=bots.find(x=>x.id===id);$('botSummary').textContent=b?b.name:'設定 Bot';paintBotState();paintSendButtons()}
+    catch(e){$('wzBotStatus').dataset.state='bad';$('wzBotStatus').textContent='未設定 Bot：'+(e.message||'未知錯誤')+'。可再試一次，或按「稍後設定」。';return}
+  }
+  await completeSetup('wizard');$('search').focus()
+}
+/** The explicit completion state (data center, setup.v1) plus the v0.4–v0.7.0 flag, so no version shows it again. */
+async function completeSetup(via){
+  introDismissed=true;$('onboarding').hidden=true;closeFolderBrowser('wz');renderIntro()
+  try{await store.set(SETUP_KEY,{completed:true,at:new Date().toISOString(),via});await store.set(INTRO_KEY,true)}
+  catch{toast('本次已完成首次設定，但無法儲存完成狀態；資料中心可寫入後不會再顯示。')}
+}
+$('botIssueHelp').onclick=()=>{if(botReadFailed){openDrawer('helpPanel');$('helpTroubleshooting').open=true;$('helpTroubleshooting').querySelector('summary').focus();return}if(!bots.some(b=>!b.paused)){$('botGuideTitle').focus()}else $('bot').focus()}
 $('relayRecheck').onclick=()=>refreshRelay()
+$('openSoulTemplates').onclick=()=>showManagement('soulPanel')
 
 // ---- Queries (stale-while-revalidate) -------------------------------------
 // v0.5.1: projects, repositories (ids; their projects stay in prefs), creators and statuses are sets; the worker sorts them.
@@ -315,7 +495,7 @@ function failRequest(e){
   setSync('error','同步失敗');$('listPane').classList.remove('loading')
   showError('同步失敗，顯示目前資料',e&&e.message||'未知錯誤',[])
 }
-function setSync(state,text){introState.connection=state;renderIntro();const el=$('sync');el.className='sync '+state;$('syncText').textContent=text}
+function setSync(state,text){introState.connection=state;paintConnState();const el=$('sync');el.className='sync '+state;$('syncText').textContent=text}
 function showError(title,text,errors){$('error').hidden=false;$('errorTitle').textContent=title;$('errorText').textContent=text;$('errorDetails').hidden=!errors.length;$('errorScopes').textContent=errors.map(e=>(e.projectId?pname(e.projectId,e.project):e.project)+'：'+e.message).join('\n')}
 function applySummary(s){
   if(connectionPending&&['complete','partial','error'].includes(s.state)){connectionPending=false;$('connectionStatus').textContent=s.state==='complete'?'連線成功，可以開始搜尋 PR。':s.state==='partial'?'已連線，但部分專案無法讀取；請檢查同步錯誤與存取權限。':'設定已儲存，但 TFS 查詢失敗；請檢查網路、網址與 Windows 帳號權限。'}
@@ -578,6 +758,9 @@ async function openWeb(row){try{const r=await orca.shell.openExternal(row.web);i
  * failure, or the delivery record. "已送達" means Orca accepted the message for the Bot, never that it reviewed.
  */
 function sendLook(row,full){
+  // v0.7.1: a PR meant for another Bot (project / repository default) is never sent to the global one.
+  const route=routeOfRow(row)
+  if(route.other)return {label:full?'尚未支援派送':'送審',state:'blocked',icon:'send',disabled:true,title:route.reason}
   const record=dispatchInfo.get(row.key),entry=record&&(!record.botId||record.botId===botId)?record:null,note=dispatchNotes.get(row.key),bot=bots.find(b=>b.id===botId)
   const to=bot?'「'+bot.name+'」':'Bot'
   if(!botId)return {label:full?'送 Bot 審核':'送審',state:'idle',icon:'send',disabled:true,title:'請至設定 → 審核 Bot 選擇 Bot'}
@@ -613,7 +796,7 @@ function rowActions(row,withDetail){
 /** Where a row lives, when no group header says it (project mode shows the repository, mixed list both). */
 const locationOf=row=>prefs.groupMode==='tree'?'':prefs.groupMode==='project'?row.repo:pname(row.projectId,row.project)+' / '+row.repo
 const locationTitle=row=>ptitle(row.projectId,row.project)+' / '+row.repo
-function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId])}
+function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision])}
 function drawCard(el,row,depth){
   const detailMode=prefs.viewMode==='detail'
   el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')
@@ -625,6 +808,7 @@ function drawCard(el,row,depth){
   const loc=locationOf(row);if(loc){const l=withIcon(node('span',loc,'loc'),'repo');l.title=locationTitle(row);meta.append(l)}
   const who=node('span',row.creator.name,'who');who.title=row.creator.account;meta.append(who,timeSpan('建立 ',row.created))
   const act=node('span',activityText(row));act.dataset.activity=row.key;act.title=activityTip(row);meta.append(act)
+  const mark=rowBotMark(row);if(mark)meta.append(mark)
   main.append(meta)
   if(detailMode){
     const m2=node('div',undefined,'meta');m2.append(node('span',row.source.replace(/^refs\/heads\//,'')+' → '+row.target.replace(/^refs\/heads\//,''),'branch'))
@@ -674,6 +858,7 @@ function fillGroup(el,g){
   const partial=g.shown<g.count
   const c=node('span',partial?g.shown+' / '+g.count:String(g.count),'gcount');c.title=partial?'本頁 '+g.shown+' 筆，共 '+g.count+' 筆符合（其餘在其他頁；收合不影響分頁）':'此分組符合條件的 PR：'+g.count+' 筆'
   if(g.level==='repo'){const linked=linkRows.filter(r=>r.state==='linked'&&r.link.repoId===g.repoId&&r.link.tfsProjectId===g.projectId);if(linked.length){const badge=node('span','🔗','linked');badge.title='已關聯 Orca 專案：'+linked.map(r=>r.name).join('、');badge.setAttribute('aria-label',badge.title);right.append(badge);const spaces=[...new Map(linked.flatMap(r=>r.workspaces).map(w=>[w.id,w])).values()];if(spaces.length)right.append(workspaceSelect(spaces,g.projectId,g.repoId))}}
+  const gchip=groupBotChip(g);if(gchip)right.prepend(gchip)
   right.append(c);parts.push(right)
   el.replaceChildren(...parts)
   el.onclick=()=>toggleGroup(g.key)
@@ -736,7 +921,7 @@ function renderPage(pg){
     if(i.kind==='group'){if(table){el.className='grouprow lv-'+i.g.level;const td=node('td');td.colSpan=cols;td.append(fillGroup(node('div'),i.g));el.replaceChildren(td)}else fillGroup(el,i.g);el.dataset.glevel=i.g.combined?'combined':i.g.level;el.dataset.gpid=i.g.projectId;el.dataset.gid=i.g.level==='repo'?i.g.repoId:i.g.projectId;el.dataset.gname=i.g.level==='repo'?i.g.label:pname(i.g.projectId,i.g.label)}
     else if(i.kind==='note'){el.className='noterow';const td=node('td');td.colSpan=cols;const box=dispatchBox(i.row,true);if(box)td.append(box);const m=manualCopies.get(i.row.key);if(m)td.append(manualBox(i.row,m));el.replaceChildren(td)}
     else if(table)drawTableRow(el,i.row,i.depth);else drawCard(el,i.row,i.depth)
-  },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,cols,i.g,linkRevision,repoColorRevision,layoutRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
+  },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,cols,i.g,linkRevision,repoColorRevision,layoutRevision,routeRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
   if(activeWorkspace&&!activeWorkspace.owner.isConnected)activeWorkspace.close()
   syncReviewTip()
   const rowsEl=$('rows')
@@ -1083,7 +1268,8 @@ function detailSections(){
   const hist=det.history?.items||[],own=hist.find(h=>h.requestId===sum.requestId),chat=chatName(entry)
   const prevSum=sum.previous?reviewSummary(null,row,{botId:sum.previous.botId,prUrl:row.web,current:sum.previous,lastValid:null,reviewCount:null}):null
   const {replies:_r,...entrySig}=entry||{}
-  add('ai',[sum,prevSum,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
+  const route=routeOfRow(row)
+  add('ai',[route,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
     const card=node('div',undefined,'aicard rv-result ai-'+sum.key)
     card.append(...reviewResultView(sum,{expanded:ui.issues.has('current'),limit:10,focusKey:'issues-current',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'current','issues-current')}))
     if(prevSum){
@@ -1093,6 +1279,11 @@ function detailSections(){
       card.append(box)
     }
     const task=taskLine(row,entry);if(task)card.append(task)
+    // The Bot this PR is meant for now (setting), apart from the Bot that actually reviewed it before (history above).
+    const rl=node('p',undefined,'droute'+(route.state==='ok'||route.state==='unread'?'':' bad')+(route.other?' other':''));rl.append(icon('bot'),node('span','預計審核 Bot：','droutek'),node('strong',route.name,'droutename'),node('span','（'+route.sourceText+'）','droutesrc'))
+    if(route.problem&&route.state!=='none')rl.append(node('span','⚠ '+route.problem,'rtwarn'))
+    if(route.other)rl.append(node('span','尚未支援派送','rtother'))
+    rl.title=route.title+'\n「預計審核 Bot」來自目前設定；上方的審核結果與歷程顯示實際審核的 Bot。';card.append(rl)
     const box=dispatchBox(row,false,true,true);if(box)card.append(box)
     const bar=node('div',undefined,'detailactions'),send=paintSend(btn('送 Bot 審核'),row,true)
     send.onclick=()=>sendToBot(row);bar.append(send)
@@ -1462,24 +1653,26 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='Escape'&&!typing&&!$('detail').hidden&&$('groupMenu').hidden)closeDetail()
 })
 // Management pages keep the PR DOM and query state mounted.
-const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn'}
+const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn',soulPanel:'settingsBtn'}
 let managementPage='',returnFocus=null,returnScroll=0
-const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','botPanel','settingsPanel','helpPanel','linksPanel'].includes(el.id))
+const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel'].includes(el.id))
 for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
 function showManagement(id){
-  if(!connectionConfigured){$('onboarding').hidden=false;renderIntro();$('introCollectionUrl').focus();return}
+  if(!connectionConfigured){openWizard(1);return}
   activeWorkspace?.close()
   if(!managementPage){returnFocus=document.activeElement;returnScroll=window.scrollY}
   managementPage=id;$('onboarding').hidden=true;$('management').hidden=false
   for(const el of mainNodes){el.classList.add('page-hidden')}
   for(const key of Object.keys(DRAWERS)){$(key).hidden=key!==id;$(key).open=key===id;$(DRAWERS[key]).setAttribute('aria-expanded',String(key===id))}
   $('settingsBtn').setAttribute('aria-expanded',String(id!=='helpPanel'))
-  $('pageTitle').textContent={settingsPanel:'設定',botPanel:'審核 Bot',linksPanel:'Orca 專案關聯',helpPanel:'使用說明'}[id]
+  $('pageTitle').textContent=id==='helpPanel'?'使用說明':'設定';$('pageTitle').setAttribute('aria-label',{settingsPanel:'設定：一般設定',botPanel:'設定：審核 Bot',linksPanel:'設定：專案關聯',soulPanel:'設定：Soul 範本',helpPanel:'使用說明'}[id])
   $('settingsNav').hidden=id==='helpPanel'
   for(const b of $('settingsNav').querySelectorAll('button'))b.setAttribute('aria-current',String(b.dataset.settings===id))
   $('pageTitle').focus();window.scrollTo(0,0)
   if(id==='linksPanel')loadLinks()
-  if(id==='botPanel')loadFactory()
+  if(id==='soulPanel')loadSoul()
+  if(id==='settingsPanel'){renderPrefsSummary();paintConnState()}
+  if(id==='botPanel'){paintBotState();loadRouting();if(!inv.projects&&!inv.loading)loadInventory();renderRouting()}
 }
 function closeManagement(){
   for(const id of Object.keys(DRAWERS)){$(id).open=false;$(DRAWERS[id]).setAttribute('aria-expanded','false')}
@@ -1489,12 +1682,12 @@ function closeManagement(){
 }
 $('pageBack').onclick=closeManagement
 for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showManagement(b.dataset.settings)
-for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
+for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
 document.addEventListener('keydown',e=>{
   if(!$('onboarding').hidden){
-    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();$('dismissIntro').click();return}
-    if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button,input')].filter(b=>!b.hidden&&!b.disabled&&!b.closest('[hidden]')),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
+    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!$('wzBrowser').hidden){closeFolderBrowser('wz');$('wzBrowse').focus();return}$('dismissIntro').click();return}
+    if(e.key==='Tab'){const buttons=[...$('onboarding').querySelectorAll('button,input,select')].filter(b=>!b.hidden&&!b.disabled&&!b.closest('[hidden]')&&!(b.type==='radio'&&!b.checked&&document.querySelector('input[name='+b.name+']:checked'))),first=buttons[0],last=buttons.at(-1);if(e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===first)){e.preventDefault();last.focus()}else if(!e.shiftKey&&(!buttons.includes(document.activeElement)||document.activeElement===last)){e.preventDefault();first.focus()}}
     return
   }
   if(e.key==='Escape'&&managementPage){e.preventDefault();e.stopImmediatePropagation();closeManagement()}
@@ -1663,7 +1856,7 @@ async function loadInventory(force=false){
     if(r.projects)inv.projects=r.projects;if(r.repos)inv.repos=r.repos
     inv.error=r.error||'';applyLayout(r.layout)
   }catch(e){if(seq===inv.seq)inv.error=e.message||'讀取失敗'}
-  finally{if(seq===inv.seq){inv.loading=false;renderLayoutManager(true)}}
+  finally{if(seq===inv.seq){inv.loading=false;renderLayoutManager(true);renderRouting()}}
 }
 function renderLayoutStatus(){
   const n=inv.projects?.length
@@ -1747,15 +1940,15 @@ $('layoutSection').addEventListener('toggle',()=>{if(lmVisible()){if(!inv.projec
 
 // ---- Settings and diagnostics ---------------------------------------------------------------
 $('cacheMode').onchange=()=>{prefs.cacheMode=$('cacheMode').value;explainCacheMode();savePrefs();setTimeout(loadDiagnostics,400)}
-$('clearCache').onclick=async()=>{try{await bridge.request('cache.clear')}catch{}loadDiagnostics()}
+$('clearCache').onclick=async()=>{let ok=false;try{await bridge.request('cache.clear');ok=true}catch{}$('clearCacheStatus').textContent=ok?'已清除快取（'+fullTime(new Date().toISOString())+'）。':'無法清除快取，請稍後再試。';loadDiagnostics()}
 $('resetPrefs').onclick=async()=>{
   prefs=normalizePrefs(null);try{await store.set('prefs',prefs)}catch{}
   collapsed.clear();$('search').value='';setScope('all');selectedCreators=[];fillPeople()
-  applyPrefsToControls();applyDetailLayout();fillProjects();$('rows').replaceChildren();schedule(true);loadDiagnostics()
+  applyPrefsToControls();applyDetailLayout();explainCacheMode();renderPrefsSummary();fillProjects();$('rows').replaceChildren();schedule(true);loadDiagnostics()
 }
 // ---- v0.5.4 settings export / import ----------------------------------------------------------
 // The worker builds the export from storage and checks a pasted one completely before anything is written.
-const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'審核 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'快速入門已關閉'}
+const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'審核 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'首次設定已完成'}
 let importPending=''
 $('exportSettings').onclick=async()=>{
   const b=$('exportSettings');b.disabled=true;$('exportStatus').textContent='正在匯出…'
@@ -1810,7 +2003,7 @@ $('importPreview').onclick=async()=>{
     add('layout',p.layout?p.layout.collections+' 個 Collection，別名 '+p.layout.aliases+' 個、自訂排序 '+p.layout.ordered+' 組；同一 Collection 會被取代':'')
     add('dispatchBot','選定的審核 Bot（這台電腦找不到該 Bot 時，仍使用預設 Bot）')
     if(p.repositoryLinks){const l=p.repositoryLinks;add('repositoryLinks',l.error?'無法比對：'+l.error:l.usable?l.usable+' 筆對應這台電腦的 Orca 專案'+(l.skipped?'，'+l.skipped+' 筆找不到對應專案會略過':''):'共 '+l.total+' 筆，但這台電腦沒有對應的 Orca 專案（換電腦時關聯需重新設定）',{disabled:!!l.error||!l.usable})}
-    add('onboarding','不再顯示快速入門')
+    add('onboarding','不再顯示首次設定')
     const ul=$('importParts')
     for(const it of items){
       const li=node('li'),label=node('label'),cb=node('input');cb.type='checkbox';cb.value=it.key;cb.checked=it.checked;cb.disabled=it.disabled
@@ -1833,8 +2026,8 @@ $('importApply').onclick=async()=>{
     // The panel owns these three keys: normalised here, then written once.
     if(r.panel.prefs){try{clearTimeout(prefsTimer);prefs=normalizePrefs(r.panel.prefs);await store.set('prefs',prefs);collapsed=new Set(prefs.collapsed);applyPrefsToControls();applyDetailLayout();explainCacheMode();fillProjects()}catch(e){failed.prefs=e.message||'寫入失敗'}}
     if(r.panel.repoColors){try{clearTimeout(repoColorsTimer);repoColorsTimer=0;repoColors=normalizeRepoColors(r.panel.repoColors);await store.set(REPO_COLORS_KEY,repoColors);repoColorRevision++}catch(e){failed.repoColors=e.message||'寫入失敗'}}
-    if(r.panel.onboarding){try{introDismissed=true;$('onboarding').hidden=true;await store.set(INTRO_KEY,true)}catch(e){failed.onboarding=e.message||'寫入失敗'}}
-    if(r.done.connection===true){$('collectionUrl').value=r.base||'';connectionConfigured=!!r.base;$('connectionNotice').hidden=connectionConfigured}
+    if(r.panel.onboarding){try{introDismissed=true;$('onboarding').hidden=true;renderIntro();await store.set(INTRO_KEY,true)}catch(e){failed.onboarding=e.message||'寫入失敗'}}
+    if(r.done.connection===true){savedBase=r.base||'';fillConnection('conn',savedBase);fillConnection('intro',savedBase);connectionConfigured=!!r.base;$('connectionNotice').hidden=connectionConfigured;paintConnState()}
     const ok=parts.filter(k=>!failed[k]).map(k=>{const v=r.done[k];return IMPORT_LABELS[k]+(k==='repositoryLinks'&&v&&typeof v==='object'?' '+v.imported+' 筆':'')})
     const bad=Object.entries(failed).map(([k,m])=>IMPORT_LABELS[k]+'（'+m+'）')
     $('importStatus').textContent=(ok.length?'已匯入：'+ok.join('、')+'。':'')+(bad.length?' 未完成：'+bad.join('、')+'；其他項目不受影響。':'')
@@ -1850,7 +2043,7 @@ $('settingsPanel').addEventListener('toggle',()=>{if($('settingsPanel').open){lo
 const mib=b=>(b/1048576).toFixed(2)+' MiB'
 async function loadDiagnostics(){
   try{
-    const d=await bridge.request('diagnostics.get');if(document.activeElement!==$('collectionUrl'))$('collectionUrl').value=d.base||'';explainCacheMode();const dl=$('diagList');dl.replaceChildren()
+    const d=await bridge.request('diagnostics.get');explainCacheMode();const dl=$('diagList');dl.replaceChildren()
     const add=(k,v)=>{dl.append(node('dt',k),node('dd',v))}
     add('版本',d.version);add('TFS',d.base||'（未設定）');add('最後完整同步',d.lastSync?fullTime(d.lastSync):'尚無')
     add('API 呼叫',d.api.calls+' 次 · 失敗 '+d.api.failures+' · 進行中 '+d.api.inFlight+(d.cache.quickIdCalls?' · PR 編號直查 '+d.cache.quickIdCalls+' 次（命中 '+d.cache.quickIdHits+'）':''))
@@ -1889,6 +2082,7 @@ function renderDataCenter(){
   $('dcNotice').hidden=!dc.notice;$('dcNotice').textContent=dc.notice||''
   $('dataCenterAlert').hidden=dc.state!=='unavailable';$('dataCenterAlertText').textContent=dc.state==='unavailable'?(dc.error?.message||'')+' 設定與審核歷程暫時無法讀取或儲存；TFS 查詢仍可使用。':''
   if(!$('dcPath').value&&document.activeElement!==$('dcPath'))$('dcPath').value=dc.root||''
+  setCardState('storageState',dc.state==='unavailable'?'bad':dc.state!=='ready'?'busy':dc.readOnly||dc.cloud?'warn':'ok',dc.state==='unavailable'?'無法使用':dc.state!=='ready'?'讀取中':dc.readOnly?'唯讀':dc.isDefault?'正常 · 預設位置':'正常 · 自訂位置')
   renderHistoryStorage()
 }
 // v0.6.1: the review history in SQLite. Figures come from structured columns and file sizes (worker caches 15 s).
@@ -1963,10 +2157,11 @@ $('dcExport').onclick=()=>{
   const path=$('dcExportPath').value.trim();if(!path)return
   historyTask('正在匯出…',async()=>{const r=await bridge.request('history.exportJson',{path},{timeoutMs:3600000});if(!r.ok)return '未匯出：'+r.message;$('dcExportPath').value='';return '已匯出到 '+r.value.path+'：審核歷程 '+r.value.records.toLocaleString()+' 筆，已用 v0.6.0 格式逐筆驗證。目前的資料未變更。'})
 }
-async function loadDataCenter(){try{dc=await bridge.request('dataCenter.status');renderDataCenter();if(String(dc.backups)!==$('dcBackupList').dataset.count){$('dcBackupList').dataset.count=String(dc.backups);loadBackups()}}catch(e){$('dcState').textContent='無法讀取資料中心狀態：'+(e.message||'未知錯誤')}}
+async function loadDataCenter(){try{dc=await bridge.request('dataCenter.status');renderDataCenter();if(!$('onboarding').hidden&&wzStep===2){$('wzCurrent').textContent=(dc.root||'（未知）')+(dc.isDefault?'（預設位置）':'');$('wzDefaultPath').textContent=dc.defaultRoot||'—'}if(String(dc.backups)!==$('dcBackupList').dataset.count){$('dcBackupList').dataset.count=String(dc.backups);loadBackups()}}catch(e){$('dcState').textContent='無法讀取資料中心狀態：'+(e.message||'未知錯誤')}}
 function clearDcCheck(){dcChecked=null;$('dcResult').hidden=true;$('dcModes').hidden=true;$('dcModeList').replaceChildren();$('dcApply').disabled=true}
 function paintDcApply(){$('dcApply').disabled=dcApplying||!dcChecked||!dcChecked.modes.length||!!dcChecked.blocker||!$('dcModeList').querySelector('input:checked')||$('dcPath').value.trim()!==dcChecked.input}
 $('dcPath').oninput=()=>{if(dcChecked)clearDcCheck();$('dcApplyStatus').textContent=''}
+bridge.on('dataCenter.progress',b=>{if(b&&wzBusy&&!$('onboarding').hidden&&wzStep===2)$('wzStorageStatus').textContent=b.message||'正在處理…'})
 $('dcPath').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('dcCheck').click()}}
 $('dcDefault').onclick=()=>{if(!dc)return;$('dcPath').value=dc.defaultRoot;clearDcCheck();$('dcPath').focus()}
 $('dcRefresh').onclick=()=>loadDataCenter()
@@ -2028,10 +2223,10 @@ bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await
 async function reloadPortable(){
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   await loadRepoColors();repoColorRevision++
-  try{introDismissed=(await store.get(INTRO_KEY))===true||introDismissed}catch{}
-  applyPrefsToControls();applyDetailLayout();explainCacheMode()
-  try{const c=await bridge.request('connection.get');connectionConfigured=c.configured===true;$('collectionUrl').value=c.base||'';$('connectionNotice').hidden=connectionConfigured}catch{}
-  await loadLayout();loadBots();fillProjects()
+  try{introDismissed=setupComplete(await store.get(SETUP_KEY),await store.get(INTRO_KEY))||introDismissed}catch{}
+  applyPrefsToControls();applyDetailLayout();explainCacheMode();renderPrefsSummary()
+  try{const c=await bridge.request('connection.get');connectionConfigured=c.configured===true;savedBase=c.base||'';fillConnection('conn',savedBase);if(!wzBusy)fillConnection('intro',savedBase);$('connectionNotice').hidden=connectionConfigured;paintConnState()}catch{}
+  await loadLayout();loadBots();loadRouting();fillProjects()
   $('rows').replaceChildren();schedule(true,true)
 }
 
@@ -2042,8 +2237,9 @@ function showRelay(r){
   introState.relay=r;renderIntro()
   const abnormal=!!(r&&(r.pendingCreate||!r.running&&!r.idle&&r.terminal?.handle));$('relayIssue').hidden=!abnormal;$('relayIssueText').textContent=r?.pendingCreate?'中繼建立結果不明，尚無法安全確認是否已建立分頁。':'已記錄的中繼沒有有效心跳，可能已停止或無法連線。'
   $('relayStatus').textContent=relayText(r);$('relayClose').hidden=!(r&&r.terminal&&r.terminal.handle);$('relayReset').hidden=!(r&&r.pendingCreate)
-  $('relayDot').className='relaydot'+(r&&r.running?' on':abnormal?' warn':'');$('botChip').title='審核 Bot：'+$('botSummary').textContent+' · '+relayText(r)
+  $('relayDot').className='relaydot'+(r&&r.running?' on':abnormal?' warn':'');$('botChip').title='全域預設審核 Bot：'+$('botSummary').textContent+' · '+relayText(r)+'\n按一下開啟 Bot 設定（含專案與存放庫的預設 Bot）'
   $('botRelaySummary').textContent=botReadFailed?'讀取異常':abnormal?'⚠ 中繼異常':r?.running?'中繼執行中':'中繼待機'
+  setCardState('relayState',abnormal?'bad':r?.running?'ok':r?'none':'busy',abnormal?'需要檢查':r?.running?'執行中':r?'待機（送出時自動開啟）':'未知')
   $('botChip').classList.toggle('attention',abnormal||botReadFailed||!botId||orcaLow)
   if(r&&r.pendingCreate){$('botChip').classList.add('attention')}
 }
@@ -2061,7 +2257,7 @@ $('orcaAlertClose').onclick=()=>{$('orcaAlert').hidden=true}
 async function loadBots(){
   checkOrca()
   try{
-    const r=await bridge.request('bot.list')||{};introState.botsLoaded=true;botReadFailed=!!r.error;$('botIssueHelp').textContent=r.error?'查看疑難排解':'查看 Bot 設定';bots=Array.isArray(r.bots)?r.bots:[];botId=r.selected||''
+    const r=await bridge.request('bot.list')||{};introState.botsLoaded=true;botReadFailed=!!r.error;$('botIssueHelp').textContent=r.error?'查看疑難排解':'查看 Bot 設定';bots=Array.isArray(r.bots)?r.bots:[];botId=r.selected||'';routeRevision++;renderRouting()
     const usable=bots.filter(b=>!b.paused),frag=document.createDocumentFragment()
     if(!usable.length)frag.append(new Option(r.error?'無法讀取 Bot':'沒有可用 Bot',''))
     else if(!botId)frag.append(new Option('請選擇 Bot',''))
@@ -2076,14 +2272,15 @@ async function loadBots(){
     $('botChip').classList.toggle('attention',attention||orcaLow)
     $('botIssue').hidden=!attention;$('botIssueText').textContent=r.error?'無法讀取 Bot，請確認 Orca 可正常使用 Bot 後重新讀取；TFS 查詢不受影響。':!usable.length?'尚未設定可用的 Bot（或 Bot 已暫停）。仍可查詢 TFS 與複製審核訊息。':'尚未選擇審核 Bot，請從上方選單選擇；不影響 TFS 查詢。'
     paintSendButtons();showRelay(r.relay);if(r.error)$('relayStatus').textContent='無法讀取 Bot：'+r.error.message
+    paintBotState();renderIntro()
     if(lastPage)renderPage(lastPage)
-  }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('relayStatus').textContent='無法讀取 Bot：'+e.message;$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
+  }catch(e){introState.botsLoaded=true;botReadFailed=true;renderIntro();paintBotState();$('botIssueHelp').textContent='查看疑難排解';$('botSummary').textContent='設定 Bot';$('botRelaySummary').textContent='⚠ 讀取異常';$('relayStatus').textContent='無法讀取 Bot：'+e.message;$('botChip').classList.add('attention');$('botIssue').hidden=false;$('botIssueText').textContent='無法讀取 Bot，請按「重新讀取 Bot」；TFS 查詢不受影響。'}
 }
 async function refreshRelay(){try{showRelay(await bridge.request('relay.status'))}catch{$('relayIssue').hidden=false;$('relayIssueText').textContent='無法讀取中繼狀態，請稍後重新檢查；不影響 TFS 查詢。'}}
-$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();renderIntro();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}}
+$('bot').onchange=async()=>{botId=$('bot').value;dispatchNotes.clear();routeRevision++;renderRouting();renderIntro();paintBotState();const bot=bots.find(b=>b.id===botId);$('botSummary').textContent=bot?bot.name:'設定 Bot';$('botChip').classList.toggle('attention',!botId);$('botIssue').hidden=!!botId;paintSendButtons();if(lastPage){renderPage(lastPage);loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key))}if(botId)try{await bridge.request('bot.select',{botId})}catch{}}
 $('relayClose').onclick=async()=>{try{await bridge.request('relay.close')}catch(e){toast('關閉中繼失敗：'+e.message)}refreshRelay()}
 $('relayReset').onclick=async()=>{try{const r=await bridge.request('relay.reset');if(r&&r.error)toast(r.error.message)}catch(e){toast(e.message)}refreshRelay()}
-$('reloadBots').onclick=()=>{$('soulSlot').replaceChildren();loadBots()}
+$('reloadBots').onclick=()=>loadBots()
 /** `notesOnly`: only the pending note (sending, confirmation, error); the PR detail shows the delivery in its task line. */
 function dispatchBox(row,full,noChat=false,notesOnly=false){
   const entry=dispatchInfo.get(row.key),note=dispatchNotes.get(row.key)
@@ -2143,6 +2340,7 @@ async function loadDispatch(keys,force=false){
 async function sendToBot(row,confirm=false){
   if(sending.has(row.key))return
   if(!botId){dispatchNotes.set(row.key,{kind:'error',message:'請先在上方選擇審核 Bot。'});repaint(row.key);return}
+  const route=routeOfRow(row);if(route.other){dispatchNotes.set(row.key,{kind:'error',message:route.reason});repaint(row.key);return}
   const requestBot=botId
   sending.add(row.key);dispatchNotes.set(row.key,{kind:'busy'});repaint(row.key)
   let r
@@ -2159,216 +2357,140 @@ async function sendToBot(row,confirm=false){
   if(r&&r.state==='error'&&r.error&&r.error.code==='orca_too_old')showOrcaAlert(r.error.message)
   if(r&&r.state==='accepted')loadDispatch([row.key],true)
 }
-let soul=null
-async function showGuide(on){
-  $('botGuide').hidden=!on
-  if(!on||soul)return
-  try{soul=await bridge.request('bot.defaultSoul');$('soulText').value=soul.soul||'';$('botGuideName').textContent=soul.name||'PR 審核'}catch{}
+/** The guide card stays on the Bot page; it asks for attention only while no usable Bot exists. */
+function showGuide(on){
+  $('botGuide').classList.toggle('attention',on)
+  $('botGuideLead').textContent=on?'還沒有可用的審核 Bot，暫時無法「送 Bot 審核」；仍可用「複製審核訊息」。':'要新增另一個審核 Bot 時，同樣在 Orca 建立後回到這裡選擇。'
 }
-$('copySoul').onclick=async()=>{
-  const b=$('copySoul'),label=b.textContent;b.disabled=true
-  let r={copied:false,reason:'剪貼簿寫入失敗'}
-  try{r=await bridge.request('clipboard.writeSoul')}catch{}
-  b.disabled=false
-  if(r.copied){$('soulSlot').replaceChildren();b.textContent='已複製 ✓';setTimeout(()=>{b.textContent=label},2500)}
-  else{const box=node('div',undefined,'manual'),field=node('textarea');field.readOnly=true;field.value=$('soulText').value;const p=node('p','未複製（'+r.reason+'）。'+manualCopy(field,field.value),'hint');box.append(field,p);$('soulSlot').replaceChildren(box);field.focus();field.select()}
+function paintBotState(){
+  const usable=bots.filter(b=>!b.paused),bot=bots.find(b=>b.id===botId&&!b.paused)
+  if(botReadFailed)setCardState('botState','bad','讀取失敗')
+  else if(!introState.botsLoaded)setCardState('botState','busy','讀取中')
+  else if(!usable.length)setCardState('botState','none','未設定')
+  else if(!bot)setCardState('botState','warn','未選擇')
+  else setCardState('botState','ok','使用中：'+bot.name)
 }
 
-// ---- v0.7.0 Bot templates: reserve a name, the person creates the Bot in Orca, then the template is applied ----
-// Orca offers plugins no way to create a Bot; every write happens in the worker after its own checks.
-let factory=null,factoryTimer=0,factoryBusy=false,factoryPollUntil=0
-const factoryChecks=new Map(),factoryApplying=new Set(),factoryPicks=new Map(),factoryCancelAsk=new Set()
-const BINDING_STATE={ok:'已關聯目前資料中心',bot_missing:'Orca 中已找不到這個 Bot',other_data_center:'關聯於其他資料中心',unknown:'無法確認 Bot 狀態'}
-const agentName=id=>(factory&&factory.agentLabels&&factory.agentLabels[id])||id||'—'
-const sameBotName=(a,b)=>String(a).trim().toLowerCase()===String(b).trim().toLowerCase()
-function botNameIssue(n){
-  if(!n)return '請輸入 Bot 名稱。'
-  if(n.length>60)return 'Bot 名稱最多 60 個字。'
-  if(/[\\/:*?"<>|{}\u0000-\u001f\u007f]/.test(n))return 'Bot 名稱不能包含 \\ / : * ? " < > | { } 或控制字元。'
-  if(bots.some(b=>sameBotName(b.name,n)))return '已經有名為「'+n+'」的 Bot，請換一個名稱；既有的 Bot 不會被變更。'
-  if((factory?.reservations||[]).some(r=>!r.expired&&sameBotName(r.botName,n)))return '「'+n+'」已在建立中，請先完成或取消那一筆。'
-  return ''
-}
-function freeBotName(base){
-  const taken=[...bots.map(b=>b.name),...(factory?.reservations||[]).filter(r=>!r.expired).map(r=>r.botName)]
-  if(!taken.some(t=>sameBotName(t,base)))return base
-  for(let i=2;i<100;i++){const n=base+' '+i;if(!taken.some(t=>sameBotName(t,n)))return n}
-  return base
-}
-async function loadFactory(){
-  let r=null
-  try{r=await bridge.request('bots.factory.status')}catch(e){r={error:{code:'request',message:'無法讀取 Bot 範本（'+e.message+'）'}}}
-  factory=r||{}
-  for(const id of [...factoryChecks.keys()])if(!(factory.reservations||[]).some(x=>x.id===id))factoryChecks.delete(id)
-  renderFactory()
-  factoryPollUntil=Date.now()+30*60000
-  scheduleFactoryPoll()
-}
-function renderFactory(){
-  const f=factory||{},issue=$('botFactoryIssue'),notes=[]
-  if(f.error)notes.push(f.error.message)
-  for(const e of f.templateErrors||[])notes.push('範本'+(e.id?'「'+e.id+'」':'')+'無法使用：'+e.message)
-  if(f.botsError)notes.push('無法讀取 Orca Bot 清單：'+f.botsError.message)
-  issue.replaceChildren(...notes.map(t=>node('p',t)));issue.hidden=!notes.length
-  const list=$('botTemplateList'),templates=f.templates||[]
-  list.replaceChildren(...templates.map(t=>{const li=node('li',undefined,'template'),head=node('div',undefined,'templatehead');head.append(node('strong',t.name),node('span','v'+t.version,'badge'));if(t.skills.length)head.append(node('span','Skills：'+t.skills.join('、'),'muted'));li.append(head,node('p',t.description,'hint'));return li}))
-  if(!templates.length&&!f.error)list.append(node('li','沒有可用的 Bot 範本。','muted'))
-  $('botCreateOpen').disabled=!templates.length||!!f.error||!f.dataCenter?.ready
-  fillCreateForm(false)
-  renderReservations();renderBindings()
-}
-function fillCreateForm(reset){
-  const f=factory||{},sel=$('bcTemplate'),cur=sel.value
-  sel.replaceChildren(...(f.templates||[]).map(t=>new Option(t.name+'（v'+t.version+'）',t.id)))
-  if(cur&&[...sel.options].some(o=>o.value===cur))sel.value=cur
-  const dc=f.dataCenter||{}
-  $('bcDcRoot').textContent=dc.ready?dc.root+(dc.isDefault?'（預設位置）':''):'資料中心目前無法使用'
-  $('bcDcId').textContent=dc.storageId||'—'
-  $('bcDcHistory').textContent=dc.history?(dc.history.file||dc.history.dir)+(dc.history.engine==='sqlite'?'（SQLite，依 manifest 解析）':'（JSON，依 manifest 解析）'):'—'
-  $('bcDcBots').textContent=dc.bindingsDir||'—'
-  templateChanged(reset)
-}
-function templateChanged(reset){
-  const t=(factory?.templates||[]).find(x=>x.id===$('bcTemplate').value),agent=$('bcAgent'),prev=agent.value
-  $('bcTemplateDesc').textContent=t?t.description:''
-  agent.replaceChildren(...(t?t.agents:[]).map(a=>new Option(a.label,a.id)))
-  if(t)agent.value=reset||!prev||!t.agents.some(a=>a.id===prev)?t.defaults.agent:prev
-  if(t&&(reset||!$('bcName').value.trim()))$('bcName').value=freeBotName(t.defaults.botName)
-  $('bcRequirements').replaceChildren(...(t?t.requirements:[]).map(r=>node('li',r)))
-  $('bcInstall').replaceChildren(...(t?[node('p','套用時寫入新 Bot 的資料夾：'+t.files.map(x=>x.to).join('、')+'。SOUL.md 原內容先備份到資料中心；已存在的 Skills 不會被覆蓋。','hint')]:[]))
-}
-function closeCreateForm(focus=true){$('botCreateForm').hidden=true;$('botCreateOpen').setAttribute('aria-expanded','false');if(focus)$('botCreateOpen').focus()}
-$('botCreateOpen').onclick=()=>{
-  if(!$('botCreateForm').hidden){closeCreateForm();return}
-  $('botCreateForm').hidden=false;$('botCreateOpen').setAttribute('aria-expanded','true');$('bcError').hidden=true
-  fillCreateForm(true);$('bcName').focus();$('bcName').select()
-}
-$('bcCancel').onclick=()=>closeCreateForm()
-$('bcTemplate').onchange=()=>templateChanged(true)
-$('bcName').oninput=()=>{$('bcError').hidden=true}
-$('botCreateForm').onsubmit=async e=>{
-  e.preventDefault();if(factoryBusy)return
-  const name=$('bcName').value.trim(),err=$('bcError'),issue=botNameIssue(name)
-  if(issue){err.textContent=issue;err.hidden=false;$('bcName').focus();return}
-  factoryBusy=true;$('bcSubmit').disabled=true;err.hidden=true
-  let r
-  try{r=await bridge.request('bots.factory.prepare',{templateId:$('bcTemplate').value,botName:name,agent:$('bcAgent').value})}catch(x){r={ok:false,error:{message:'沒有收到結果（'+x.message+'）'}}}
-  factoryBusy=false;$('bcSubmit').disabled=false
-  if(!r||r.ok===false||!r.reservation){err.textContent=(r&&r.error&&r.error.message)||'建立失敗，未保留名稱。';err.hidden=false;$('bcName').focus();return}
-  closeCreateForm(false)
-  await loadFactory()
-  document.querySelector('[data-reservation="'+r.reservation.id+'"] h4')?.focus()
-}
-async function copyFactoryText(text,label){let r={copied:false};try{r=await bridge.request('clipboard.write',{text})}catch{}toast(r.copied?'已複製'+label:'未複製'+label+'，請手動選取')}
-function renderReservations(){
-  const box=$('botReservations'),list=factory?.reservations||[]
-  box.replaceChildren()
-  if(!list.length)return
-  box.append(node('h3','建立中的 Bot','sectiontitle'))
-  for(const r of list)box.append(reservationCard(r))
-}
-function reservationCard(r){
-  const c=node('article',undefined,'reservation');c.dataset.reservation=r.id
-  const h=node('h4','「'+r.botName+'」');h.tabIndex=-1
-  c.append(h,node('p','範本 '+r.template.name+' v'+r.template.version+' · Agent '+agentName(r.agent)+' · 保留於 '+fullTime(r.createdAt),'hint'))
-  if(r.lastError)c.append(node('p',r.lastError.message,'alert warn'))
-  const steps=node('ol',undefined,'steps'),s1=node('li')
-  s1.append('在 Orca 新增 Bot，名稱填「',node('strong',r.botName),'」，agent 選「'+agentName(r.agent)+'」。 ')
-  const copyName=btn('複製名稱','small link');copyName.onclick=()=>copyFactoryText(r.botName,'Bot 名稱');s1.append(copyName)
-  if(r.purpose){const p=node('p','用途（需要時可貼到 Orca）：'+r.purpose+' ','hint'),cp=btn('複製用途','small link');cp.onclick=()=>copyFactoryText(r.purpose,'用途');p.append(cp);s1.append(p)}
-  steps.append(s1,node('li','建立後回到這裡：外掛每 5 秒自動尋找新出現的 Bot，也可以按「尋找新 Bot」。只會使用保留名稱之後才出現的 Bot。'),node('li','確認後按「套用範本」：寫入 SOUL.md 與 Skills，並在資料中心建立關聯。'))
-  c.append(steps)
-  const result=node('div',undefined,'checkresult');result.setAttribute('role','status');c.append(result)
-  paintCheck(c,r)
-  return c
-}
-function paintCheck(card,r){
-  const box=card.querySelector('.checkresult'),check=factoryChecks.get(r.id),bar=node('div',undefined,'row')
-  box.replaceChildren()
-  const find=btn('尋找新 Bot','small');find.onclick=()=>checkReservation(r.id,true)
-  const cancel=btn(factoryCancelAsk.has(r.id)?'確定取消這筆建立':'取消建立','small'+(factoryCancelAsk.has(r.id)?' danger':''))
-  cancel.onclick=()=>cancelReservation(r.id,cancel)
-  if(factoryApplying.has(r.id)){box.append(node('p','正在套用範本…'));return}
-  if(r.expired){box.append(node('p','這筆建立已超過 24 小時。為避免把無關的 Bot 當成新 Bot，請取消後重新建立。','alert warn'));bar.append(cancel);box.append(bar);return}
-  if(r.state==='installing'){box.append(node('p','上次套用尚未完成，重新讀取時會自動復原或完成。'));bar.append(find);box.append(bar);return}
-  if(!check||check.state==='waiting'){box.append(node('p',check?'還沒有新出現的 Bot（'+new Date(check.at).toLocaleTimeString('zh-TW',{hour12:false})+' 檢查）。':'尚未檢查。','muted'));bar.append(find,cancel);box.append(bar);return}
-  if(check.state==='error'||check.state==='expired'){box.append(node('p',check.message,'alert warn'));bar.append(find,cancel);box.append(bar);return}
-  if(check.state==='choose'){
-    box.append(node('p',(check.message?check.message+' ':'')+'有新出現的 Bot，但名稱不是「'+r.botName+'」（或有多個同名）。請選擇要套用範本的 Bot：'))
-    const group=node('div',undefined,'choices');group.setAttribute('role','radiogroup');group.setAttribute('aria-label','新出現的 Bot')
-    for(const b of check.candidates){const label=node('label'),radio=node('input');radio.type='radio';radio.name='pick-'+r.id;radio.value=b.id;radio.checked=factoryPicks.get(r.id)===b.id;radio.onchange=()=>factoryPicks.set(r.id,b.id);label.append(radio,' '+b.name+(b.agent?'（'+agentName(b.agent)+'）':'')+(b.paused?'（已暫停）':''));group.append(label)}
-    const use=btn('使用所選 Bot','small primary');use.onclick=()=>{const id=factoryPicks.get(r.id);if(id)checkReservation(r.id,true,id);else toast('請先選擇一個 Bot')}
-    box.append(group);bar.append(use,find,cancel);box.append(bar);return
+// ---- v0.7.1 Soul reference templates: choose, read (preview or Markdown), copy. Nothing is written to any Bot. ----
+let soulTemplates=null,soulId='',soulSource=false
+async function loadSoul(){
+  if(!soulTemplates){
+    try{const r=await bridge.request('soul.templates');if(!r||!r.ok||!Array.isArray(r.templates)||!r.templates.length)throw new Error(r?.error||'沒有可用的範本')
+      soulTemplates=r.templates;$('soulError').hidden=true}
+    catch(e){$('soulError').hidden=false;$('soulError').textContent='無法讀取 Soul 範本：'+(e.message||'未知錯誤');return}
   }
-  // found
-  const b=check.bot,plan=check.plan
-  box.append(node('p','找到新的 Bot「'+b.name+'」（'+agentName(b.agent)+'）。','ok'))
-  for(const w of check.warnings||[])box.append(node('p',w,'alert warn'))
-  if(check.homeError)box.append(node('p',check.homeError,'alert warn'))
-  if(check.conflicts&&check.conflicts.length)box.append(node('p','Bot 資料夾已經有 '+check.conflicts.join('、')+'。外掛不會覆蓋既有的 Skills 或記憶，無法套用此範本。','alert bad'))
-  const ul=node('ul',undefined,'plan')
-  ul.append(node('li',plan.soul==='replace'?'SOUL.md：換成範本內容（原內容備份到資料中心 '+plan.backup+'）':'SOUL.md：建立'))
-  for(const s of plan.skills)ul.append(node('li','skills/'+s+'：新增'))
-  for(const m of plan.memory)ul.append(node('li','memory/'+m+'.md：新增'))
-  ul.append(node('li','資料中心：建立關聯設定 '+plan.binding))
-  box.append(ul)
-  const t=(factory?.templates||[]).find(x=>x.id===check.template.id),sel=node('label',undefined,'check'),cb=node('input');cb.type='checkbox';cb.checked=card.dataset.select?card.dataset.select==='1':t?t.defaults.selectForDispatch!==false:true;cb.onchange=()=>{card.dataset.select=cb.checked?'1':'0'}
-  sel.append(cb,' 套用後設為送審 Bot');box.append(sel)
-  const go=btn('套用範本','small primary');go.disabled=!!check.homeError||!!(check.conflicts&&check.conflicts.length);go.onclick=()=>applyReservation(r.id,b.id,cb.checked)
-  bar.append(go,find,cancel);box.append(bar)
+  if(!soulTemplates.some(t=>t.id===soulId))soulId=(soulTemplates.find(t=>t.recommended)||soulTemplates[0]).id
+  renderSoulList();renderSoul()
 }
-function repaintReservation(id){const r=(factory?.reservations||[]).find(x=>x.id===id),card=document.querySelector('[data-reservation="'+id+'"]');if(r&&card)paintCheck(card,r)}
-async function checkReservation(id,manual=false,botId=''){
+function renderSoulList(){
+  const list=$('soulList')
+  list.replaceChildren(...soulTemplates.map(t=>{
+    const b=node('button',undefined,'soulitem');b.type='button';b.dataset.id=t.id;b.setAttribute('role','radio');b.setAttribute('aria-checked',String(t.id===soulId));b.tabIndex=t.id===soulId?0:-1
+    const head=node('span',undefined,'soulitemhead');head.append(node('strong',t.name));if(t.recommended)head.append(node('span','推薦','pill rec'))
+    b.append(head,node('span',t.focus.join('・'),'soulitemfocus'))
+    b.onclick=()=>{soulId=t.id;renderSoulList();renderSoul();list.querySelector('[aria-checked=true]')?.focus()}
+    return b
+  }))
+}
+$('soulList').onkeydown=e=>{
+  if(!soulTemplates||!['ArrowDown','ArrowUp','ArrowRight','ArrowLeft','Home','End'].includes(e.key))return
+  e.preventDefault();const i=soulTemplates.findIndex(t=>t.id===soulId),n=soulTemplates.length
+  const next=e.key==='Home'?0:e.key==='End'?n-1:(i+(e.key==='ArrowDown'||e.key==='ArrowRight'?1:-1)+n)%n
+  soulId=soulTemplates[next].id;renderSoulList();renderSoul();$('soulList').querySelector('[aria-checked=true]').focus()
+}
+function renderSoul(){
+  const t=soulTemplates?.find(x=>x.id===soulId);if(!t)return
+  $('soulView').hidden=false;$('soulName').textContent=t.name;$('soulBadge').hidden=!t.recommended;$('soulSummary').textContent=t.summary
+  $('soulFocus').replaceChildren(...t.focus.map(f=>node('li',f)))
+  $('soulPreview').replaceChildren(renderMarkdown(t.markdown,document,{onLink:()=>{}}))
+  $('soulSource').value=t.markdown;$('soulSource').rows=Math.min(40,t.markdown.split('\n').length+1)
+  $('soulCopyStatus').textContent='';$('soulSlot').replaceChildren()
+  paintSoulMode()
+}
+function paintSoulMode(){$('soulPreview').hidden=soulSource;$('soulSource').hidden=!soulSource;$('soulModePreview').setAttribute('aria-pressed',String(!soulSource));$('soulModeSource').setAttribute('aria-pressed',String(soulSource))}
+$('soulModePreview').onclick=()=>{soulSource=false;paintSoulMode()}
+$('soulModeSource').onclick=()=>{soulSource=true;paintSoulMode()}
+$('soulCopy').onclick=async()=>{
+  const t=soulTemplates?.find(x=>x.id===soulId);if(!t)return
+  const b=$('soulCopy');b.disabled=true;$('soulCopyStatus').textContent='正在複製…'
+  let r={copied:false,reason:'剪貼簿寫入失敗'}
+  try{r=await bridge.request('clipboard.writeSoulTemplate',{id:t.id})}catch(e){r={copied:false,reason:e.message||'剪貼簿寫入失敗'}}
+  b.disabled=false
+  if(r.copied){$('soulSlot').replaceChildren();$('soulCopyStatus').textContent='已複製「'+t.name+'」，請貼到 Orca Bot 的 SOUL.md。'}
+  else{soulSource=true;paintSoulMode();const f=$('soulSource');$('soulCopyStatus').textContent='';f.value=t.markdown;$('soulSlot').replaceChildren(node('p','未自動複製（'+r.reason+'）。下方原文已全選，請按 Ctrl+C，再貼到 Bot 的 SOUL.md。','alert warn'));f.focus();f.select()}
+}
+
+// ---- v0.7.1 folder browser (data storage): this computer's drives and folders, read through the worker ---------
+// Orca has no folder picker for plugins. Choosing only fills the path field; the data center checks it before use.
+const FOLDER_UI={wz:{browser:'wzBrowser',button:'wzBrowse',input:'wzPath',picked:()=>{wzChecked=null;$('wzCheckResult').hidden=true;paintWizard();checkStorage()}},dc:{browser:'dcBrowser',button:'dcBrowse',input:'dcPath',picked:()=>{if(dcChecked)clearDcCheck();$('dcApplyStatus').textContent='';$('dcCheck').click()}}}
+const folderSeq={wz:0,dc:0}
+function closeFolderBrowser(k){const u=FOLDER_UI[k];$(u.browser).hidden=true;$(u.browser).replaceChildren();$(u.button).setAttribute('aria-expanded','false')}
+function toggleFolderBrowser(k){
+  const u=FOLDER_UI[k]
+  if(!$(u.browser).hidden){closeFolderBrowser(k);return}
+  $(u.browser).hidden=false;$(u.button).setAttribute('aria-expanded','true')
+  // Start at the typed folder when it exists, else at its parent, else at the drives.
+  const typed=$(u.input).value.trim()
+  browseFolder(k,typed,true)
+}
+async function browseFolder(k,path,fallback=false){
+  const u=FOLDER_UI[k],box=$(u.browser),seq=++folderSeq[k]
+  box.replaceChildren(node('p','正在讀取…','muted'))
   let r
-  try{r=await bridge.request('bots.factory.check',{reservationId:id,...(botId?{botId}:{})})}catch(e){r={state:'error',message:'無法檢查（'+e.message+'）'}}
-  if(r&&r.ok===false)r={state:r.error?.code==='no_reservation'?'gone':'error',message:r.error?.message||'無法檢查'}
-  if(r.state==='gone'){await loadFactory();return}
-  const prev=factoryChecks.get(id),next={...r,at:Date.now()}
-  factoryChecks.set(id,next)
-  // Polls repaint only when something changed, so a focused control is not replaced every 5 seconds.
-  if(manual||!prev||JSON.stringify({...prev,at:0})!==JSON.stringify({...next,at:0})||next.state==='waiting')repaintReservation(id)
-  if(manual)document.querySelector('[data-reservation="'+id+'"] .checkresult')?.focus?.()
+  try{r=await bridge.request('folders.list',{path},{timeoutMs:30000})}catch(e){r={ok:false,path,message:e.message||'讀取失敗'}}
+  if(seq!==folderSeq[k]||box.hidden)return
+  if(!r.ok&&fallback&&path){const up=path.replace(/[\\/]+$/,'').replace(/[\\/][^\\/]*$/,'');return browseFolder(k,/^[A-Za-z]:$/.test(up)?up+'\\':up===path?'':up,true)}
+  renderFolders(k,r)
 }
-async function applyReservation(id,botId,select){
-  if(factoryApplying.has(id))return
-  factoryApplying.add(id);repaintReservation(id)
-  let r
-  try{r=await bridge.request('bots.factory.apply',{reservationId:id,botId,select},{timeoutMs:120000})}catch(e){r={ok:false,error:{message:'沒有收到結果（'+e.message+'）。重新開啟本頁時會自動復原未完成的套用。'}}}
-  factoryApplying.delete(id)
-  if(!r||r.ok!==true){factoryChecks.set(id,{state:'error',message:(r&&r.error&&r.error.message)||'套用失敗。',at:Date.now()});await loadFactory();return}
-  factoryChecks.delete(id)
-  toast('已建立「'+r.bot.name+'」並套用「'+r.template.name+'」範本'+(r.selected?'，已設為送審 Bot':''))
-  await loadFactory();await loadBots()
-  $('botBindings').querySelector('[data-bot="'+r.bot.id+'"]')?.focus()
-}
-async function cancelReservation(id,button){
-  if(!factoryCancelAsk.has(id)){factoryCancelAsk.add(id);repaintReservation(id);document.querySelector('[data-reservation="'+id+'"] .btn.danger')?.focus();return}
-  factoryCancelAsk.delete(id)
-  let r;try{r=await bridge.request('bots.factory.cancel',{reservationId:id})}catch(e){r={ok:false,error:{message:e.message}}}
-  if(r&&r.ok===false)toast(r.error?.message||'無法取消')
-  factoryChecks.delete(id);await loadFactory();$('botCreateOpen').focus()
-}
-function renderBindings(){
-  const box=$('botBindings'),list=factory?.bindings||[]
+function renderFolders(k,r){
+  const u=FOLDER_UI[k],box=$(u.browser)
   box.replaceChildren()
-  if(!list.length)return
-  const ul=node('ul',undefined,'bindinglist')
-  for(const b of list){
-    const li=node('li',undefined,'binding s-'+b.state);li.dataset.bot=b.botId;li.tabIndex=-1
-    li.append(node('strong',b.botName),node('span',b.template.name+' v'+b.template.version,'badge'),node('span',BINDING_STATE[b.state]||b.state,'bstate'),node('span',fullTime(b.installedAt),'muted'))
-    if(b.savedName&&b.savedName!==b.botName)li.title='建立時名稱：'+b.savedName
-    ul.append(li)
+  const head=node('div',undefined,'fbhead'),crumb=node('code',r.path||'本機磁碟','fbpath')
+  const up=btn('上一層','small','回到上一層資料夾');up.disabled=!r.path;up.onclick=()=>browseFolder(k,r.ok&&r.parent?r.parent:'')
+  const close=btn('關閉','small ghost');close.onclick=()=>{closeFolderBrowser(k);$(u.button).focus()}
+  head.append(up,crumb,close);box.append(head)
+  if(!r.ok){box.append(node('p',r.message,'alert warn'));const drives=btn('回到磁碟清單','small');drives.onclick=()=>browseFolder(k,'');box.append(drives);return}
+  const list=node('ul',undefined,'fblist');list.setAttribute('aria-label',r.path?'子資料夾':'磁碟')
+  if(!r.path){
+    for(const d of r.drives){
+      const li=node('li'),b=btn('','fbitem');b.disabled=!d.usable
+      b.append(icon('db'),node('span',d.root+(d.label?' '+d.label:''),'fbname'),node('span',d.usable?(d.freeBytes!=null?'可用 '+sizeText(d.freeBytes):''):d.type==='Network'?'網路磁碟機（不支援）':d.type==='CDRom'?'光碟機（不支援）':'無法使用','muted'))
+      b.onclick=()=>browseFolder(k,d.root);li.append(b);list.append(li)
+    }
+    if(!r.drives.length)list.append(node('li','找不到本機磁碟。','muted'))
+  }else{
+    for(const f of r.folders){
+      const li=node('li'),b=btn('','fbitem');b.title=f.path
+      b.append(icon('folder'),node('span',f.name,'fbname'));if(f.dataCenter)b.append(node('span','資料中心','pill dc'))
+      b.onclick=()=>browseFolder(k,f.path);li.append(b);list.append(li)
+    }
+    if(!r.folders.length)list.append(node('li','沒有子資料夾。','muted'))
+    if(r.truncated)list.append(node('li','只列出前 500 個資料夾；其餘請直接輸入路徑。','muted'))
   }
-  box.append(node('h3','由範本建立的 Bot','sectiontitle'),ul)
+  box.append(list)
+  if(r.path){
+    const foot=node('div',undefined,'fbfoot')
+    if(r.dataCenter)foot.append(node('p','這個資料夾是既有的資料中心（建立於 '+fullTime(r.dataCenter.createdAt)+'）。','hint'))
+    const pick=btn('選擇這個資料夾','small primary');pick.disabled=/^[A-Za-z]:\\?$/.test(r.path)
+    if(pick.disabled)foot.append(node('p','不可直接使用磁碟根目錄，請進入其中的資料夾，或選好後在路徑後面補上新資料夾名稱。','hint'))
+    pick.onclick=()=>{$(u.input).value=r.path;closeFolderBrowser(k);$(u.input).focus();u.picked()}
+    foot.append(pick);box.append(foot)
+  }
+  box.querySelector('.fblist button:not(:disabled)')?.focus()
 }
-function scheduleFactoryPoll(){
-  clearTimeout(factoryTimer);factoryTimer=0
-  const waiting=(factory?.reservations||[]).some(r=>!r.expired&&r.state==='awaiting_bot'&&factoryChecks.get(r.id)?.state!=='found'&&!factoryApplying.has(r.id))
-  if(managementPage==='botPanel'&&waiting&&Date.now()<factoryPollUntil)factoryTimer=setTimeout(pollFactory,5000)
-}
-async function pollFactory(){
-  for(const r of factory?.reservations||[])if(!r.expired&&r.state==='awaiting_bot'&&factoryChecks.get(r.id)?.state!=='found'&&!factoryApplying.has(r.id)&&managementPage==='botPanel')await checkReservation(r.id)
-  scheduleFactoryPoll()
+$('dcBrowse').onclick=()=>toggleFolderBrowser('dc')
+
+// ---- v0.7.1 personal preferences: a read-only summary of what the list controls set ----------------------------
+function renderPrefsSummary(){
+  const dl=$('prefsSummary');dl.replaceChildren()
+  const add=(k,v)=>dl.append(node('dt',k),node('dd',v))
+  add('檢視模式',{compact:'精簡',detail:'詳細',table:'表格'}[prefs.viewMode]||prefs.viewMode)
+  add('分組方式',GROUP_LABEL[prefs.groupMode]||prefs.groupMode)
+  add('排序',[...$('sort').options].find(o=>o.value===prefs.sort)?.textContent||prefs.sort)
+  add('每頁筆數',String(prefs.pageSize))
+  add('PR 詳情',prefs.detailLayout==='full'?'只看詳情（寬面板）':'並排顯示')
+  add('查詢範圍',RANGE_LABEL[prefs.range]||prefs.range)
+  add('收藏專案',prefs.favorites.length?prefs.favorites.length+' 個':'無')
 }
 
 // Searchable controls adapt the existing select values and change handlers; queries stay unchanged.
@@ -2528,22 +2650,146 @@ document.addEventListener('pointerdown',e=>{for(const picker of pickers.values()
 bridge.on('view.changed',s=>{if(s.requestId!==String(clock.version))return;summary={...summary,...s};applySummary(s);loadPage()})
 bridge.on('view.progress',p=>{if(p.requestId===String(clock.version))showProgress(p)})
 bridge.on('layout.changed',dto=>applyLayout(dto))
-bridge.on('collection.changed',()=>{inv.projects=null;inv.repos=null;inv.error='';lmOpen.clear();loadLayout();projects=[];repos=[];reposLoaded=false;projectsLoaded=false;projectsReady=false;people=[];peopleState='none';dispatchInfo.clear();reviewInfo.clear();dispatchNotes.clear();clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;selectedKey='';selectedRow=null;det=null;$('detail').hidden=true;$('layout').classList.remove('hasDetail');$('rows').replaceChildren();fillProjects();schedule(true,true)})
+bridge.on('collection.changed',()=>{loadRouting();inv.projects=null;inv.repos=null;inv.error='';lmOpen.clear();loadLayout();projects=[];repos=[];reposLoaded=false;projectsLoaded=false;projectsReady=false;people=[];peopleState='none';dispatchInfo.clear();reviewInfo.clear();dispatchNotes.clear();clearTimeout(dispatchTimer);dispatchTimer=0;dispatchKeys='';dispatchSeq++;selectedKey='';selectedRow=null;det=null;$('detail').hidden=true;$('layout').classList.remove('hasDetail');$('rows').replaceChildren();fillProjects();schedule(true,true)})
 // Free this panel's list in the worker when the panel closes; the request may not finish, which is fine.
 addEventListener('pagehide',()=>{if(repoColorsTimer){clearTimeout(repoColorsTimer);repoColorsTimer=0;store.set(REPO_COLORS_KEY,repoColors).catch(()=>{})}activeWorkspace?.close();clearTimeout(dispatchTimer);bridge.request('view.release').catch(()=>{})})
+
+// ---- v0.7.1 Bot routing: global default (the Bot choice above), project and repository defaults -------------------
+// Stored by the worker per collection, by IDs only. The panel resolves repository > project > global with the same rule
+// as the worker; only the global default is sent to (the worker refuses any other), so a PR meant for another Bot says so.
+let routing={projects:{},repos:{}},routingError='',routeRevision=0
+const rtOpen=new Set()
+function setRouting(dto){
+  routing={projects:{...(dto?.projects||{})},repos:{...(dto?.repos||{})}};routingError=dto?.error||'';routeRevision++
+  renderRouting();if(lastPage)renderPage(lastPage);if(det)renderDetail()
+}
+async function loadRouting(){try{setRouting(await bridge.request('botRouting.get'))}catch(e){routingError=e.message||'讀取失敗';renderRouting()}}
+bridge.on('botRouting.changed',dto=>setRouting(dto))
+const botsKnown=()=>introState.botsLoaded&&!botReadFailed
+const routeFor=(projectId,repoId)=>routeInfo(resolveRoute(routing,projectId,repoId,botId),bots,botId,botsKnown())
+const routeOfRow=row=>routeFor(row.projectId,row.repoId)
+const botName=id=>{const b=bots.find(x=>x.id.toLowerCase()===String(id).toLowerCase());return b?b.name:id?(botsKnown()?'找不到的 Bot':'Bot')+'（'+String(id).slice(0,8)+'…）':'未設定'}
+/** A header chip: only where that project / repository has its own Bot (inherited levels stay quiet). */
+function groupBotChip(g){
+  const own=g.level==='repo'?routing.repos[String(g.repoId).toLowerCase()]?.botId:g.level==='project'?routing.projects[String(g.projectId).toLowerCase()]:''
+  if(!own)return null
+  const info=g.level==='repo'?routeFor(g.projectId,g.repoId):routeInfo({botId:own,source:'project',projectBotId:own,repoBotId:''},bots,botId,botsKnown())
+  const chip=node('span',undefined,'gbot'+(info.state==='ok'||info.state==='unread'?'':' bad')+(info.other?' other':''))
+  chip.append(icon('bot'),node('span',info.name,'gbotname'))
+  chip.title=(g.level==='repo'?'存放庫':'專案')+'指定的預設 Bot：'+info.name+(info.problem?'\n⚠ '+info.problem:'')+(info.other?'\n尚未支援派送：目前只送給全域預設 Bot':'');chip.setAttribute('aria-label',chip.title)
+  return chip
+}
+/** The small Bot mark of a PR row: inherited → faint; own (project / repository) → accent; problems → warning. */
+function rowBotMark(row){
+  const info=routeOfRow(row);if(info.source==='none'&&!bots.length)return null
+  const el=icon('bot','rbot '+(info.source==='global'||info.source==='none'?'inherit':'own')+(info.state==='ok'||info.state==='unread'?'':' bad')+(info.other?' other':''),info.title)
+  el.title=info.title;return el
+}
+
+function routingCounts(){
+  const p=Object.values(routing.projects),r=Object.values(routing.repos).map(x=>x.botId),all=[...p,...r]
+  const bad=all.filter(id=>{const i=routeInfo({botId:id,source:'project'},bots,botId,botsKnown());return i.state==='missing'||i.state==='paused'}).length
+  return {projects:p.length,repos:r.length,bad}
+}
+function routeSelect(level,projectId,repoId,current,inheritText,label){
+  const sel=document.createElement('select');sel.className='rtsel';sel.setAttribute('aria-label',label)
+  sel.append(new Option(inheritText,''))
+  for(const b of bots){const o=new Option(b.name+(b.paused?'（已暫停）':''),b.id.toLowerCase());o.disabled=!!b.paused&&b.id.toLowerCase()!==current;sel.append(o)}
+  if(current&&!bots.some(b=>b.id.toLowerCase()===current)){const o=new Option('⚠ '+botName(current),current);sel.append(o)}
+  sel.value=current||''
+  sel.disabled=!botsKnown()
+  sel.onchange=()=>saveRoute(level,projectId,repoId,sel.value,sel,current)
+  return sel
+}
+async function saveRoute(level,projectId,repoId,value,sel,previous){
+  sel.disabled=true;$('routingStatus').textContent='正在儲存…'
+  try{setRouting(await bridge.request('botRouting.set',{level,projectId,repoId,botId:value||null}));$('routingStatus').textContent=value?'已儲存。':'已恢復繼承。'}
+  catch(e){sel.value=previous||'';$('routingStatus').textContent='未儲存：'+(e.message||'未知錯誤')}
+  finally{sel.disabled=!botsKnown()}
+}
+function routeLine(info,own,inheritFrom){
+  const line=node('div',undefined,'rtline')
+  line.append(node('span',own?'個別指定':inheritFrom,'rtmode'+(own?' own':'')))
+  const res=node('span',undefined,'rtres'+(info.state==='ok'||info.state==='unread'?'':' bad'));res.append(icon('bot'),node('span',info.name,'rtname'));res.title='實際解析：'+info.name+'（'+info.sourceText+'）';line.append(res)
+  if(info.problem&&info.state!=='none')line.append(node('span','異常：'+info.problem,'rtwarn'))
+  if(info.other)line.append(node('span','尚未支援派送','rtother'))
+  return line
+}
+function renderRouting(){
+  const c=routingCounts()
+  setCardState('routingState',c.bad?'bad':c.projects+c.repos?'ok':'none',c.bad?c.bad+' 個異常':c.projects+c.repos?'個別指定 '+(c.projects+c.repos):'全部繼承全域')
+  if(managementPage!=='botPanel')return
+  const list=$('routingList'),status=$('routingStatus')
+  if(routingError){status.textContent='無法讀取 Bot 關聯設定：'+routingError;list.replaceChildren();return}
+  if(!inv.projects){status.textContent=inv.loading?'正在讀取 TFS 專案與存放庫…':inv.error?'無法讀取專案清單：'+inv.error:'';list.replaceChildren();return}
+  const filter=$('routingFilter').value.trim().toLowerCase(),gName=botId?botName(botId):'未設定'
+  const known=new Set(inv.projects.map(p=>p.id.toLowerCase()))
+  // Choices for projects TFS no longer lists (removed, or no access now) stay visible so they can be cleared.
+  const orphans=Object.keys(routing.projects).filter(id=>!known.has(id)).map(id=>({id,name:'（目前無法讀取的專案）',description:'ID '+id}))
+  const items=[]
+  for(const p of [...lmProjects(),...orphans]){
+    const pid=p.id.toLowerCase(),own=routing.projects[pid]||''
+    const repos=[...lmRepos(p.id)]
+    const knownRepos=new Set(repos.map(r=>r.id.toLowerCase()))
+    for(const [rid,v] of Object.entries(routing.repos))if(v.projectId===pid&&!knownRepos.has(rid))repos.push({id:rid,name:'（目前無法讀取的存放庫）',projectId:pid})
+    const label=pname(p.id,p.name),hay=(label+' '+p.name+' '+(p.description||'')).toLowerCase()
+    const repoHit=filter?repos.filter(r=>r.name.toLowerCase().includes(filter)):repos
+    if(filter&&!hay.includes(filter)&&!repoHit.length)continue
+    const open=rtOpen.has(pid)||!!filter&&!hay.includes(filter)
+    const li=node('li',undefined,'rtproj'+(open?' open':'')),head=node('div',undefined,'rthead')
+    const tog=node('button',undefined,'rttoggle');tog.type='button';tog.setAttribute('aria-expanded',String(open))
+    const ownRepos=repos.filter(r=>routing.repos[r.id.toLowerCase()]).length
+    tog.append(node('span','▸','chev'),icon('project'),node('span',label,'rtlabel'),node('span',repos.length+' 個存放庫'+(ownRepos?' · '+ownRepos+' 個個別指定':''),'rtsub'))
+    tog.title=(open?'收合':'展開')+'「'+label+'」的存放庫'+(aliasOf(p.id)?'\n原始名稱：'+p.name:'')
+    tog.onclick=()=>{if(rtOpen.has(pid))rtOpen.delete(pid);else rtOpen.add(pid);renderRouting()}
+    const pinfo=routeInfo(resolveRoute({projects:routing.projects,repos:{}},pid,'',botId),bots,botId,botsKnown())
+    const ctl=node('div',undefined,'rtctl')
+    ctl.append(routeSelect('project',pid,'',own,'繼承全域預設（'+gName+'）','「'+label+'」的預設 Bot'))
+    if(own){const back=btn('恢復繼承','small ghost','改回繼承全域預設 Bot');back.onclick=()=>saveRoute('project',pid,'','',ctl.querySelector('select'),own);ctl.append(back)}
+    head.append(tog,ctl,routeLine(pinfo,!!own,'繼承全域'))
+    li.append(head)
+    if(open){
+      const ul=node('ul',undefined,'rtrepos')
+      for(const r of repoHit){
+        const rid=r.id.toLowerCase(),rown=routing.repos[rid]?.botId||'',info=routeFor(pid,rid)
+        const rli=node('li',undefined,'rtrepo'),rhead=node('div',undefined,'rtrhead')
+        const nm=node('span',undefined,'rtrname');nm.append(icon('repo'),node('span',r.name,'rtlabel'))
+        const rctl=node('div',undefined,'rtctl')
+        rctl.append(routeSelect('repo',pid,rid,rown,own?'繼承專案（'+botName(own)+'）':'繼承全域預設（'+gName+'）','「'+label+' / '+r.name+'」的預設 Bot'))
+        if(rown){const back=btn('恢復繼承','small ghost','改回繼承'+(own?'專案':'全域預設')+'的 Bot');back.onclick=()=>saveRoute('repo',pid,rid,'',rctl.querySelector('select'),rown);rctl.append(back)}
+        rhead.append(nm,rctl,routeLine(info,!!rown,own?'繼承專案':'繼承全域'));rli.append(rhead);ul.append(rli)
+      }
+      if(!repoHit.length)ul.append(node('li',repos.length?'沒有符合篩選的存放庫。':'這個專案沒有存放庫。','muted'))
+      li.append(ul)
+    }
+    items.push(li)
+  }
+  list.replaceChildren(...items)
+  status.textContent=(inv.loading?'正在更新專案清單… ':'')+(items.length?'':filter?'沒有符合「'+filter+'」的專案或存放庫。':'沒有可讀取的專案。')+(items.length?inv.projects.length+' 個專案 · 個別指定：專案 '+c.projects+'、存放庫 '+c.repos+(c.bad?' · ⚠ '+c.bad+' 個指定的 Bot 不存在或已暫停':''):'')
+}
+$('routingFilter').oninput=()=>renderRouting()
+$('routingReload').onclick=()=>{loadRouting();loadInventory(true)}
 async function start(){
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   applyDetailLayout()
   await loadRepoColors()
   await loadLayout()
   applyPrefsToControls();explainCacheMode()
-  try{const dismissed=await store.get(INTRO_KEY);$('onboarding').hidden=introDismissed||dismissed===true}catch{$('onboarding').hidden=false}
+  let setup=null,dismissed=null,stored=true
+  try{setup=await store.get(SETUP_KEY);dismissed=await store.get(INTRO_KEY)}catch{stored=false}
+  introDismissed=introDismissed||setupComplete(setup,dismissed)
   loadDataCenter()
-  try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured===true;$('collectionUrl').value=connection.base||'';if(!connectionConfigured){$('onboarding').hidden=false;showConnectionNeeded()}}catch{connectionConfigured=false;$('onboarding').hidden=false;showConnectionNeeded()}
-  try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;renderIntro();prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
+  try{const connection=await bridge.request('connection.get');connectionConfigured=connection.configured===true;savedBase=connection.base||''}catch{connectionConfigured=false}
+  fillConnection('conn',savedBase);fillConnection('intro',savedBase);paintConnState()
+  if(!connectionConfigured){showConnectionNeeded();openWizard(1)}
+  else if(!introDismissed&&stored){
+    // A saved connection from an earlier version: setup is done; record it once instead of showing the wizard.
+    introDismissed=true;try{await store.set(SETUP_KEY,{completed:true,at:new Date().toISOString(),via:'upgrade'})}catch{}
+  }
+  try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
   $('queryRange').value=prefs.range
-  renderIntro();if(!$('onboarding').hidden)$('introTitle').focus()
-  loadBots()
+  renderIntro();renderPrefsSummary();if(!$('onboarding').hidden)$('introTitle').focus()
+  loadBots();if(connectionConfigured)loadRouting()
   schedule(true)
   if(connectionConfigured&&(prefs.projects.length||prefs.repos.length))loadRepos()
 }

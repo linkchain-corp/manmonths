@@ -1,7 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { randomUUID } from 'node:crypto'
 import { getBase, prIdOf, type PR } from './core'
-import { DEFAULT_SOUL, SUGGESTED_BOT_NAME } from './soul'
 import { findSameVersionReview, reviewSummary, reviewDigest, reviewTimeline } from './review-history'
 import { createDispatcher, confirmReasons, subjectOf, phaseOf, latestSent, UUID, DEFAULT_BOT, IN_FLIGHT, FINAL_PHASES, CliError, type Dispatcher, type LedgerEntry, type Bot, type Chat, type Watch } from './dispatch'
 
@@ -36,10 +35,11 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   settings?: { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
   /** v0.6.0: a reason no send may start now (the data center is switching), or ''. */
   paused?: () => string
-  /** v0.7.0: the PR review template's SOUL.md for the manual setup guide (falls back to soul.ts). */
-  defaultSoul?: () => { name: string; soul: string } | null
-  /** v0.7.0: Bots created from a template (bindings in the data center), by Bot ID. */
-  boundBots?: () => Record<string, { template: { id: string; version: string; name: string }; installedAt: string; sameDataCenter: boolean }> } = {}) {
+  /**
+   * v0.7.1: the Bot a PR is meant for by its project / repository setting (source 'repo' or 'project'), or null when the
+   * setting cannot be read. Dispatch still goes to one Bot (the global default); a PR meant for another Bot is refused.
+   */
+  route?: (pr: PR) => Promise<{ botId: string; source: string } | null> } = {}) {
   const d = options.dispatcher ?? createDispatcher()
   const settings = options.settings ?? orca.storage
   const paused = options.paused ?? (() => '')
@@ -243,13 +243,10 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       // The saved choice is optional: an unreadable data center falls back to the default Bot name.
       const bots = await d.bots(), saved = String(await settings.get(BOT).catch(() => '') ?? '')
       const selected = bots.find(b => b.id === saved && !b.paused) ?? bots.find(b => b.name === DEFAULT_BOT && !b.paused) ?? null
-      let bound: Record<string, any> = {}
-      try { bound = options.boundBots?.() ?? {} } catch {}
-      return { ok: true, bots: bots.map(b => bound[b.id] ? { ...b, template: bound[b.id].template, sameDataCenter: bound[b.id].sameDataCenter } : b), selected: selected?.id ?? '', relay: d.relayStatus() }
+      return { ok: true, bots, selected: selected?.id ?? '', relay: d.relayStatus() }
     } catch (e) { return { ok: false, bots: [], selected: '', error: errorOf(e), relay: d.relayStatus() } }
   })
   handle('bot.orca', async () => d.orcaSupport())
-  handle('bot.defaultSoul', async () => { try { const t = options.defaultSoul?.(); if (t) return t } catch {} return { name: SUGGESTED_BOT_NAME, soul: DEFAULT_SOUL } })
   handle('bot.select', async (input: any) => {
     const id = String(input?.botId ?? '')
     if (!UUID.test(id)) throw new Error('Bot ID 格式不正確')
@@ -273,6 +270,12 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       if (pr.status !== 'active') return { state: 'error', error: { code: 'not_active', message: 'PR 目前為「' + ({ completed: '已完成', abandoned: '已放棄' } as any)[pr.status] + '」，只能送進行中的 PR。' }, status: pr.status }
       let bot: Bot
       try { bot = await d.resolveBot(String(input?.botId ?? '')) } catch (e) { return { state: 'error', error: errorOf(e) } }
+      if (options.route) {
+        const r = await options.route(pr).catch(() => null)
+        if (!r) return { state: 'error', error: { code: 'bot_route_unknown', message: '無法讀取 Bot 關聯設定，無法確認這個 PR 應由哪個 Bot 審核，未送出。' } }
+        if ((r.source === 'repo' || r.source === 'project') && r.botId !== bot.id.toLowerCase())
+          return { state: 'error', error: { code: 'bot_route_unsupported', message: '這個 PR 的' + (r.source === 'repo' ? '存放庫' : '專案') + '指定由另一個 Bot 審核；目前版本只能送給全域預設 Bot，尚未支援派送給其他 Bot。未送出。' } }
+      }
       const all = await ledger()
       const history = await botLedger()
       let ownPrevious = history[botKey(pr.key, bot.id)] ?? (all[pr.key]?.botId === bot.id ? all[pr.key] : undefined)

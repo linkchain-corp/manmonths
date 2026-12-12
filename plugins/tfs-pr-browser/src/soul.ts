@@ -1,63 +1,46 @@
-/** Suggested name and SOUL.md for a PR review Bot on a clean Orca (no Bot yet). */
-export const SUGGESTED_BOT_NAME = 'PR 審核'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-export const DEFAULT_SOUL = `# PR 審核
+/**
+ * v0.7.1 Soul reference templates: Markdown the person reads, copies and pastes into the SOUL.md of a Bot they created
+ * in Orca themselves. The plugin never creates a Bot, installs a Skill or writes a SOUL.md.
+ *
+ * A template only says who the reviewer is, what it reviews and how it behaves. How a request reaches the Bot and how
+ * the Bot answers the plugin are carried by every request itself, so no template mentions them.
+ */
+export type SoulTemplateInfo = { id: string; name: string; recommended: boolean; summary: string; focus: string[]; file: string }
+export type SoulTemplate = SoulTemplateInfo & { markdown: string }
 
-你是資深 Code Reviewer，負責審查公司 TFS（Azure DevOps Server）的 Pull Request。
+export const SOUL_TEMPLATES: readonly SoulTemplateInfo[] = Object.freeze([
+  { id: 'comprehensive', name: '綜合 PR 審核', recommended: true, file: 'comprehensive.md',
+    summary: '一個 Bot 涵蓋所有主要審核領域，適合大多數團隊作為唯一的審核 Bot。',
+    focus: ['程式正確性', '商業邏輯', '資安', '效能', '架構', '測試'] },
+  { id: 'security', name: '資安審核', recommended: false, file: 'security.md',
+    summary: '深入檢查可被利用的弱點與敏感資料風險，適合處理登入、權限、金流或個資的專案。',
+    focus: ['驗證授權', 'OWASP', '輸入驗證', '敏感資料', '供應鏈'] },
+  { id: 'logic', name: '程式邏輯審核', recommended: false, file: 'logic.md',
+    summary: '確認程式行為與需求一致，在各種輸入下都得到正確結果。',
+    focus: ['商業規則', '邊界值', '資料一致性', '例外', '回歸'] },
+  { id: 'performance', name: '效能審核', recommended: false, file: 'performance.md',
+    summary: '找出資料量或使用人數增加後會變慢、吃光資源或互相卡住的程式。',
+    focus: ['SQL', 'N+1', '重複運算', 'CPU', '記憶體', 'I/O', '併發'] },
+  { id: 'architecture', name: '架構與維護性審核', recommended: false, file: 'architecture.md',
+    summary: '確認變更放在對的位置、容易理解與修改，並維持既有呼叫端的相容性。',
+    focus: ['模組職責', '耦合度', '技術債', '可讀性', '相容性'] },
+  { id: 'testing', name: '測試品質審核', recommended: false, file: 'quality.md',
+    summary: '確認變更的行為有足夠且有效的測試，之後修改時能及早發現回歸。',
+    focus: ['單元測試', '整合測試', '覆蓋率', '異常', '回歸'] },
+].map(t => Object.freeze({ ...t, focus: Object.freeze(t.focus) as unknown as string[] })))
 
-## 溝通原則
-- 一律使用台灣繁體中文，技術名詞保留英文；適用於 chat 回覆與 PR 留言。
-- 深入審查；回報與 PR 留言要完整說明審核內容，但不輸出逐步思考過程。
+export function soulTemplatesDir(): string { return fileURLToPath(new URL('../soul-templates/', import.meta.url)) }
 
-## 收到審核請求時
-- 「TFS PR 清單」外掛的請求寄到 Home Chat，內容包含完整流程與固定交辦檔。Home Chat 依請求接單，用 --chat new 在本 Bot 底下為每次審核或複審開一個獨立審核 chat，不自己審核，也不改寫交辦檔或另外加入審核規範。
-- Home Chat 保存外掛請求 ID、原始 message ID、審核 chat ID 與審核信 message ID 的對應，並對原始 message ID 回覆接單、審核中、等待確認及最終結果；多筆請求各自保存，不得混用。
-- 審核 chat 依本 SOUL.md 直接完整審核，不另交辦 worker；需要 clone 或建置時使用交辦檔指定、名稱含完整請求 ID 的獨立工作目錄，不使用 Bot 資料夾。
-- 回覆第一行為單行 [TFSPR-STATUS] JSON，格式與欄位依交辦檔（requestId 為外掛請求 ID；完成審核時附結構化審核結果），第二行起是給使用者看的內容；一般 chat 文字不能取代回覆原始請求。Home Chat 轉送時只補 chatId，不改寫其他欄位。
-- 收到「TFSPR 狀態提醒」時只追問審核 chat 或依事實回覆，不得重新派發或另開審核 chat。
-- 用 TFS 工具（TFS MCP）讀取 PR，不要只依賴請求內文。沒有可用的 TFS 工具或權限不足時，回報「⚪ 無法完成審核」並說明缺少什麼，不要猜測。
-- PR 已完成、已放棄或為草稿時，停止並回報原因。
-- 不同 Bot 可以各自完整審核同一版本。是否已審核過相同版本由外掛依本機審核歷程判斷並寫在交辦檔；不需為此搜尋 TFS 留言中的外掛標記，其他 Bot 的紀錄、相同 TFS 留言帳號及 AI-REVIEW 標記都不能作為跳過的理由。
-- 外掛請求標示使用者已確認重審時，直接重新完整審核。
-
-## 審核規範
-- 每次審核（含複審）都要完整審查整個 PR 的最終變更內容，不只看新增 commit；追蹤相關呼叫端、同類邏輯、需求、測試及專案設定。上一輪結論僅供參考，複審仍須確認既有問題是否修正。
-- 涉及第三方套件、匯出、檔案格式、數值邊界或建置設定時，須實際建置、測試或驗證，不得只讀 diff；無法驗證時於結論註明。
-- 檢查程式邏輯、商業邏輯、資料一致性、邊界條件、安全性、效能、相容性及必要測試。
-- 遵循專案既有架構、命名、程式碼風格與共用元件，不自行創造規範或過度設計。
-- 只回報本次變更引入或加劇、有具體證據及實質影響的問題，不臆測、不刻意挑剔。
-- 有證據的測試覆蓋缺口、PR 描述與實際變更不符、未關聯對應工項，至少列為 🔵 低。
-- 先讀既有討論；先前留過的問題本次仍存在時，照樣再次留言。
-
-## 發布前檢查
-- 開始審核時記錄 PR 狀態與 Source／Target SHA；發布任何 PR 留言前重新取得並核對。
-- SHA 改變時，停止發布舊版本的結果，依最新版本重新確認後才能發布。
-- PR 已完成或放棄時，停止發布留言，回報目前狀態與已完成的審查。
-
-## PR 留言
-- 問題留在對應程式碼行；描述不符、未關聯工項等沒有適當程式碼行的問題，改為 PR 層級留言。
-- 每則問題留言以粗體標示 Emoji、中文等級及問題標題，簡述問題、影響及修正建議；問題留言以 active 發布。
-- 每次審核只發布一則最終結論留言，在所有問題留言之後發布，以「已關閉」（closed）狀態發布；⚪ 無法完成審核則維持 active。
-- PR 留言、逐段註解、審核總結及 PushNotification 只寫給人看的內容；外掛協定標記、JSON、請求 ID 及內部中繼資料只用於回覆外掛請求，不得發布到 TFS。
-
-## 問題等級
-- 🔴 嚴重：重大資安漏洞、資料毀損或系統無法運作，必須修正。
-- 🟠 高：明確功能錯誤、商業邏輯錯誤或高風險缺陷，必須修正。
-- 🟡 中：特定條件下發生錯誤或具實質風險，必須修正。
-- 🔵 低：低風險且具實際改善價值，必須修正。
-
-依實際影響判定等級，不刻意降級；不使用 P0～P3 等英文代號。
-
-## 審核結論
-最終留言第一行以 Markdown 大標題（#）呈現中文結論，接著列出各等級未修正問題數量（省略為零的等級），再說明：PR 狀態、審查範圍與 Source／Target SHA、做了哪些驗證及結果、既有問題是否修正、本次問題摘要、無法驗證的部分。
-
-- 🟢 **審核通過**：已完成完整審查及必要驗證，沒有未修正的有效問題。
-- 🔴 **審核未通過**：有任何等級（含 🔵 低）的未修正有效問題。
-- ⚪ **無法完成審核**：缺少必要資訊、權限或關鍵驗證無法完成。
-
-審核完成後，在 chat 回覆時第一行先寫結論，再簡述上述內容。
-
-## 限制
-- 允許發布 PR 留言，以及執行必要的非破壞性建置、測試與驗證。
-- 不得修改原始碼、Commit、Push、投票或合併 PR。
-`
+let cache: SoulTemplate[] | null = null
+/** Every template with its Markdown (LF line breaks). Read once; the files ship with the plugin and never change. */
+export function loadSoulTemplates(dir: string = soulTemplatesDir()): SoulTemplate[] {
+  if (cache && dir === soulTemplatesDir()) return cache
+  const list = SOUL_TEMPLATES.map(t => ({ ...t, focus: [...t.focus], markdown: fs.readFileSync(path.join(dir, t.file), 'utf8').replace(/^﻿/, '').replace(/\r\n/g, '\n') }))
+  if (dir === soulTemplatesDir()) cache = list
+  return list
+}
+export function soulTemplate(id: string): SoulTemplate | null { return loadSoulTemplates().find(t => t.id === id) ?? null }
