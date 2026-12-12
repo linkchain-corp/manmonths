@@ -258,9 +258,9 @@
       ],
       "releases": [
         {
-          "version": "0.7.3",
-          "commit": "39d3566fcbc2da345e9c06a04c608be7ef0d0312",
-          "contentHash": "c9793cdb30928c3f685d27e86e6539d28e04b5f3ba8caf1889c81cfee08c2662",
+          "version": "0.8.0",
+          "commit": "d73b727cd5f8fedad252f14b7264140ae2bc5562",
+          "contentHash": "ac64f1d4235c2102006b16d65204da7256b17ab29c8cb4985b83a56f1e4afe54",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.274",
           "name": "TFS PR 清單",
