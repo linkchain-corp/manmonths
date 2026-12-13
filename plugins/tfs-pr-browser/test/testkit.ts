@@ -23,7 +23,7 @@ export function fakeTfs(base: string) {
   })
   const page = (list: any[], params: Record<string, string>) => { const skip = Number(params.$skip || 0), top = Number(params.$top || 100); return { body: { value: list.slice(skip, skip + top) }, token: '' } }
   // The answer is taken when the request arrives (like a server), then delivered after the delay, so a slow
-  // request can bring back data that is older than a later, faster one. Bodies go through JSON like curl's output.
+  // request can bring back data that is older than a later, faster one. Bodies go through JSON like the real answers.
   const get: JsonGet = async (path, params, signal) => {
     calls.push({ path, params })
     let answer: () => { body: any; token: string }

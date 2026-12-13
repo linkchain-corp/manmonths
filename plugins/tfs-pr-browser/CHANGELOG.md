@@ -1,5 +1,17 @@
 # 變更紀錄
 
+## 0.8.1（2026-12-13）
+
+修正 Windows 更新 curl 到 8.22 之後連 TFS 一直 HTTP 401（「測試連線」顯示「TFS HTTP 401（無權限或服務失敗，未完成）」）。只改 TFS 連線方式，其他功能皆未變更。未新增外部套件、HTTP Listener 或 127.0.0.1 服務。
+
+- 原因：外掛原本用系統內建的 `curl.exe --negotiate`。curl 8.22 起不再從 Kerberos 改用 NTLM，也不支援 NTLM（8.24 相同），拿不到 Kerberos 票證的電腦 curl 不會送出驗證，TFS 回 401。用 curl 8.21／8.22／8.24 對同一個 TFS 實測：8.21 為 200，8.22、8.24 為 401。
+- `client.ts` 改用 .NET `HttpWebRequest` 搭配目前登入帳號（`UseDefaultCredentials`），由 Windows 選用 Kerberos 或 NTLM，與 curl 無關；不再使用 curl。仍只發 GET、只接受 https 網址、不追蹤重新導向，不使用其他帳號或密碼。
+- 在 Windows PowerShell 5.1 以 `-Command` 執行固定的程式（只用單引號，不使用 .ps1 檔），所以不受執行原則影響，也不使用 `-ExecutionPolicy Bypass`，不變更任何系統設定。請求與回應以 stdin／stdout 的 ASCII 行傳遞（網址已百分比編碼、回應 Base64），請求內容不會成為程式碼。
+- 效能：PowerShell 程序重複使用（每個同時進行的請求一個，最多 4 個，與原本的並行上限相同），閒置 60 秒結束；Worker 結束時程序也跟著結束（stdin 關閉）。實測第一個請求約 270 ms，之後約 16 ms（連線保持；curl 每次約 76 ms）。取消或超過 45 秒時結束該程序，下一個請求重新啟動。
+- 錯誤訊息：維持「Windows 整合驗證連線失敗或逾時（未更新）：原因」，原因改為 DNS、無法連線、逾時、憑證；HTTP 401 改說明目前的 Windows 帳號未通過 TFS 驗證；PowerShell 不存在、被原則或防毒封鎖、處於受限語言模式時說明原因，不會卡住。HTTP 404、其他狀態與 JSON 解析的訊息不變。
+- 移除 `curlReason`。
+- 測試：`tests/plugin/client.test.ts` 改寫為 9 項（固定程式內容檢查、程序重複使用與 Unicode／Continuation Token、並行與閒置結束、HTTP 狀態、網路錯誤原因、PowerShell 不存在／被封鎖／受限語言模式／意外結束、取消與逾時、測試連線的 401、在 Windows 實際啟動 PowerShell 對本機測試伺服器檢查 GET、中文、Token、不追蹤重新導向與連線被拒）。
+
 ## 0.8.0（2026-12-12）
 
 開放多 Bot 派送：可以關聯多個 Orca 既有的審核 Bot，每個 Bot 有自己的設定；全域、專案、存放庫的預設 Bot 都會實際派送；單次送審可以手動選 Bot 而不改預設；所有 Bot 共用一份審核歷程。通訊架構（v0.7.2）、共用審核 Skill（v0.7.3）、資料中心 Manifest v2、SQLite／WAL／`synchronous=FULL`、Gzip、Queue／Ledger／Outbox、搬移與備份都不變。設計、移轉與限制見 `docs/v0.8.0-多Bot派送.md`。
