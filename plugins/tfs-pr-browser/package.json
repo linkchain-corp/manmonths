@@ -1,0 +1,13 @@
+{
+  "name": "tfs-pr-browser",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "description": "TFS PR 清單外掛的開發測試設定（執行時不需要 node_modules；只有跑測試要 npm install）。",
+  "scripts": {
+    "test": "orca plugin test ."
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1"
+  }
+}

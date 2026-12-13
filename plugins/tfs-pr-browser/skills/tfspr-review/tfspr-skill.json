@@ -1,0 +1,34 @@
+{
+  "format": "orca-tfs-pr-browser.skill",
+  "formatVersion": 1,
+  "name": "tfspr-review",
+  "version": "1.1.0",
+  "description": "TFS PR Browser 官方共用審核協議 Skill（任務辨識、Home Chat 交辦、[TFSPR-STATUS] 結果回報）。",
+  "protocol": {
+    "schemaVersion": 2,
+    "markers": [
+      "[TFSPR-REQ:<requestId>]",
+      "[TFSPR-HOME:<requestId>]",
+      "[TFSPR-STATUS]",
+      "[TFSPR-DELEGATED]"
+    ]
+  },
+  "compatibility": {
+    "plugin": ">=0.8.0",
+    "orca": ">=1.4.305",
+    "agents": [
+      "claude",
+      "codex"
+    ],
+    "coexistsWith": [
+      "tfspr-review-relay"
+    ]
+  },
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "9912abf503629f4e6dd6f4cc51456b55a858689f1bf73b4c480af3286709d57c",
+      "bytes": 8786
+    }
+  ]
+}
