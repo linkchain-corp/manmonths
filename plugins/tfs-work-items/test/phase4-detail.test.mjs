@@ -3,6 +3,7 @@ import './helpers/isolate-cache.mjs';
 // 這些測試使用模擬 TFS（test/mock-tfs.mjs），不連線到真實的 TFS。
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -507,12 +508,59 @@ test('本機快取：內容加密（磁碟上沒有明文標題）、資料夾�
     const out = execFileSync('icacls', [w.cacheDir], { encoding: 'utf8' });
     assert.ok(!/BUILTIN\\Users|Authenticated Users|Everyone/i.test(out), out);
   }
-  // 換一個金鑰（例如複製到其他帳號）就無法解開：快取重建，不會讀到內容
+  // 換一個金鑰（例如複製到其他帳號）就無法解開：快取重建，不會讀到內容。
+  // 依目前的金鑰方式破壞「真正保存金鑰的地方」：DPAPI 是 meta.json 的 blob；金鑰檔模式（非 Windows 的預設）是 cache.key。
+  // v1.7.1 的測試只改 blob，在金鑰檔模式下金鑰其實沒變，所以在非 Windows 平台會失敗（平台差異，不是快取沒清除）。
   const meta = JSON.parse(fs.readFileSync(path.join(w.cacheDir, 'meta.json'), 'utf8'));
-  assert.ok(meta.key && !JSON.stringify(meta).includes('機密'));
-  fs.writeFileSync(path.join(w.cacheDir, 'meta.json'), JSON.stringify({ ...meta, key: { method: meta.key.method, blob: Buffer.alloc(64, 1).toString('base64') } }));
+  assert.ok(meta.key && meta.check && !JSON.stringify(meta).includes('機密'));
+  if (meta.key.method === 'dpapi') {
+    fs.writeFileSync(path.join(w.cacheDir, 'meta.json'), JSON.stringify({ ...meta, key: { method: 'dpapi', blob: Buffer.alloc(64, 1).toString('base64') } }));
+  } else {
+    fs.writeFileSync(path.join(w.cacheDir, 'cache.key'), crypto.randomBytes(32).toString('base64'));
+  }
   const s2 = createCacheStore({ dir: w.cacheDir });
-  assert.equal((await s2.stats()).entries, 0, '金鑰無法解開時清空快取');
+  assert.equal((await s2.stats()).entries, 0, `金鑰無法解開時清空快取（${meta.key.method}）`);
+});
+
+test('快取金鑰（金鑰檔模式，與平台無關）：金鑰被替換時開啟就清空；只改 meta 的 blob 不影響；舊版 meta 補上檢查值並保留快取', async () => {
+  const NS = '0123456789abcdef0123456789abcdef';
+  const open = (dir) => createCacheStore({ dir, encryption: 'file', protectDir: false });
+  const seed = async () => {
+    const dir = tmpDir();
+    const s = open(dir);
+    await s.set(NS, 'detail', 'k1', { title: '機密' });
+    await s.set(NS, 'detail', 'k2', { title: '機密2' });
+    return dir;
+  };
+  // 1. 金鑰檔被換成另一把（長度正確）：v1.7.1 不會發現，要逐筆讀取失敗才刪除；現在開啟時就清空
+  let dir = await seed();
+  fs.writeFileSync(path.join(dir, 'cache.key'), crypto.randomBytes(32).toString('base64'));
+  let s = open(dir);
+  assert.equal((await s.stats()).entries, 0, '金鑰不符：開啟時清空');
+  assert.equal(await s.get(NS, 'detail', 'k1'), null);
+  await s.set(NS, 'detail', 'k3', { ok: 1 });
+  assert.deepEqual((await open(dir).get(NS, 'detail', 'k3')).data, { ok: 1 }, '換新金鑰後可正常使用');
+  // 2. 金鑰檔遺失：清空並建立新金鑰
+  dir = await seed();
+  fs.rmSync(path.join(dir, 'cache.key'));
+  assert.equal((await open(dir).stats()).entries, 0);
+  // 3. 金鑰檔模式下 meta 的 blob 不是金鑰（只有 DPAPI 用）：改了也不影響，快取保留
+  dir = await seed();
+  const m = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ ...m, key: { method: 'file', blob: Buffer.alloc(64, 1).toString('base64') } }));
+  s = open(dir);
+  assert.equal((await s.stats()).entries, 2);
+  assert.deepEqual((await s.get(NS, 'detail', 'k1')).data, { title: '機密' });
+  // 4. v1.7.x 的 meta 沒有檢查值：補上，既有快取繼續使用；之後金鑰被換仍可偵測
+  dir = await seed();
+  const old = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+  delete old.check;
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(old));
+  s = open(dir);
+  assert.equal((await s.stats()).entries, 2, '舊版快取保留');
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')).check, '補上檢查值');
+  fs.writeFileSync(path.join(dir, 'cache.key'), crypto.randomBytes(32).toString('base64'));
+  assert.equal((await open(dir).stats()).entries, 0);
 });
 
 test('icacls 輸出解析', () => {

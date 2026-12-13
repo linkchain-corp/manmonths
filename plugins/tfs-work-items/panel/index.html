@@ -326,6 +326,12 @@
           <div id="links-list" class="links-list"></div>
         </div>
 
+        <div id="dispatch-section" class="form-section">
+          <h3 class="form-section-title">聊天派送對應</h3>
+          <div class="hint">工項「傳送至聊天」時，依 TFS 專案決定要開在哪個 Orca 專案。未設定的 TFS 專案會依上方「Orca 專案關聯」反查；仍無法判斷（沒有或有多個關聯）時，傳送前會請你手動選擇，不會自動改用目前的工作區。</div>
+          <div id="dispatch-map" class="cd-map"></div>
+        </div>
+
         <div id="list-section" class="form-section">
           <h3 class="form-section-title">清單與 Agent</h3>
           <div class="field">
@@ -346,8 +352,9 @@
             <div class="hint">清單最多可載入的工項數（含「載入更多」）。由 TFS 對全部符合的工項篩選與排序後，依目前的排序方式取前面這些筆；清單上方會分別顯示總數、已載入與尚未載入的筆數。範圍 50–5000，預設 1000。</div>
           </div>
           <div class="field">
-            <label for="cfg-agent">一鍵派工預設 Agent</label>
+            <label for="cfg-agent">一鍵派工預設 Agent（舊版介面相容）</label>
             <input id="cfg-agent" class="control" type="text" spellcheck="false" placeholder="claude">
+            <div class="hint">v1.8 起改用工項詳情底部的「傳送至聊天」選擇 Agent；此設定只供舊版「傳送給 Agent」介面（tfs.launchAgent）使用。</div>
           </div>
         </div>
 
@@ -517,19 +524,8 @@
           </section>
         </div>
 
-        <section class="detail-actions" aria-label="傳送給 Agent">
-          <h3 class="section-title"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>傳送給 Agent</h3>
-          <div class="detail-agent-row">
-            <select id="detail-agent-target" class="control" aria-label="傳送對象"></select>
-            <button id="btn-refresh-agents" class="btn btn-icon" type="button" title="重新偵測目前視窗的 Agent" aria-label="重新偵測 Agent">
-              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
-            </button>
-            <button id="btn-launch-agent" class="btn btn-primary" type="button">
-              <svg class="ic" aria-hidden="true"><use href="#i-send"/></svg><span>傳送到聊天視窗</span>
-            </button>
-          </div>
-          <div id="launch-agent-hint" class="hint">內容只會放進輸入框，不會自動送出，由你確認後按 Enter</div>
-        </section>
+        <!-- 傳送至聊天（內容由 chat-dispatch.js 建立）：固定在底部，不隨頁籤切換 -->
+        <section id="chat-dispatch" class="detail-actions" aria-label="傳送至聊天"></section>
       </section>
 
       <!-- 工項清單 -->
@@ -547,6 +543,7 @@
   <script src="media.js"></script>
   <script src="image-viewer.js"></script>
   <script src="detail-view.js"></script>
+  <script src="chat-dispatch.js"></script>
   <script src="panel.js"></script>
 </body>
 </html>

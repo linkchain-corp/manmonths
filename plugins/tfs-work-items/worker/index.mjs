@@ -10,9 +10,11 @@ import * as Aliases from './project-aliases.mjs';
 import { createCacheStore, defaultCacheDir, sha256 } from './cache-store.mjs';
 import * as Detail from './detail.mjs';
 import { createBlobStore } from './blob-store.mjs';
+import { createOrcaCli } from './orca-cli.mjs';
+import { createChatDispatch } from './chat-dispatch.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
-export const PLUGIN_VERSION = '1.7.1';
+export const PLUGIN_VERSION = '1.8.0-alpha.1';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
@@ -966,6 +968,7 @@ export default function activate(orca) {
   const post = (event, payload) => { try { orca.panels.post?.(event, payload); } catch { /* 面板未開啟 */ } };
 
   // 持久化快取：設定在每次讀取設定時套用（啟用、有效期限、容量）
+  const orcaCli = createOrcaCli();
   store = createCacheStore({ dir: defaultCacheDir(), log: (m) => orca.log(m) });
   blobs = createBlobStore();
   blobJobs.clear();
@@ -2182,11 +2185,8 @@ export default function activate(orca) {
     };
   });
 
-  // 把工項內容「放進」Agent 的輸入框但不送出，由使用者確認後自行按 Enter。
-  // 有指定現有終端機就送給它；否則開新的 CLI。
-  handle('tfs.launchAgent', async (input = {}) => {
-    const cfg = await ctx();
-    // 清單不含說明欄位；面板未帶說明時向 TFS 讀取（失敗就略過）
+  // 工項內容（派送給 Agent／聊天共用）：清單不含說明欄位時向 TFS 讀取，取得失敗就略過
+  async function buildWorkItemBrief(cfg, input) {
     let descSrc = input.reproSteps || input.description || '';
     if (!descSrc && Number(input.id) > 0 && !input.descriptionLoaded) {
       const raw = await tfsRequest(cfg, `_apis/wit/workitems/${Number(input.id)}?fields=${encodeURIComponent('System.Description,Microsoft.VSTS.TCM.ReproSteps')}&api-version=${encodeURIComponent(cfg.apiVersion)}`).catch(() => null);
@@ -2196,7 +2196,6 @@ export default function activate(orca) {
     const projPart = input.projectLabel
       ? `${input.projectLabel}${input.projectName && input.projectLabel !== input.projectName ? ` (${input.projectName})` : ''}`
       : '';
-
     // 上層路徑（需求 > 工作 ...），取得失敗就略過
     const ancestors = await fetchWorkItemAncestors(cfg, input.id).catch(() => []);
     const ancestorText = ancestors
@@ -2204,18 +2203,74 @@ export default function activate(orca) {
       .reverse()
       .map((p) => `${p.type} #${p.id} ${p.title}`)
       .join(' > ');
+    return { cleanDesc, projPart, ancestorText };
+  }
 
-    // 單行文字：避免換行被終端機當成 Enter 而提前送出
-    const singleLineDesc = cleanDesc.replace(/\s*\n+\s*/g, ' | ').slice(0, 1500);
-    const draftPrompt = [
+  // 終端機用：單行文字，避免換行被終端機當成 Enter 而提前送出（v1.7 格式，不變）
+  function terminalDraftOf(input, b) {
+    const singleLineDesc = b.cleanDesc.replace(/\s*\n+\s*/g, ' | ').slice(0, 1500);
+    return [
       `Azure DevOps ${input.type || 'Task'} #${input.id}`,
-      projPart ? `專案：${projPart}` : '',
-      ancestorText ? `上層：${ancestorText}` : '',
+      b.projPart ? `專案：${b.projPart}` : '',
+      b.ancestorText ? `上層：${b.ancestorText}` : '',
       `標題：${input.title || ''}`,
       input.state ? `狀態：${input.state}` : '',
       singleLineDesc ? `說明：${singleLineDesc}` : '',
       '請先閱讀並理解以上工項，等我確認後再開始動手。'
     ].filter(Boolean).join('；').slice(0, 4000);
+  }
+
+  // 聊天用：多行內容（聊天會直接送出，不經過終端機輸入框）
+  function chatMessageOf(input, b) {
+    const desc = b.cleanDesc.replace(/\n{3,}/g, '\n\n').trim();
+    const lines = [
+      `請協助處理 Azure DevOps ${input.type || 'Task'} #${input.id}：${input.title || ''}`,
+      '',
+      b.projPart || input.projectName ? `- 專案：${b.projPart || input.projectName}` : '',
+      b.ancestorText ? `- 上層：${b.ancestorText}` : '',
+      input.state ? `- 狀態：${input.state}` : '',
+      input.assignedTo ? `- 指派：${String(input.assignedTo).slice(0, 80)}` : '',
+      input.webUrl && /^https?:\/\//i.test(input.webUrl) ? `- 連結：${input.webUrl}` : ''
+    ].filter((l, i) => l !== '' || i === 1);
+    if (desc) lines.push('', '說明：', desc.length > 3000 ? `${desc.slice(0, 3000)}…（以下省略，請以工項原文為準）` : desc);
+    lines.push('', '請先閱讀並理解以上工項，等我確認後再開始動手。');
+    return lines.join('\n').slice(0, 6000);
+  }
+
+  // 開新的 CLI（v1.7 流程）：不帶 prompt 啟動（帶 prompt 時 Orca 會自動送出），待 CLI 就緒後只輸入文字、不按 Enter
+  async function launchCliWithDraft({ workspaceId, agent, text }) {
+    const res = await orca.host.call('agent.launch', { workspaceId, agent });
+    // agent.launch 是在背景開啟分頁，不會自動切換；先切過去讓使用者看到 CLI 正在啟動
+    await focusTerminal(orca, res.terminalId);
+    await waitForAgentReady(orca, workspaceId, res.terminalId);
+    await sendTextToTerminal(orca, res.terminalId, text).catch((err) => {
+      throw makeError(`已開啟新的 CLI，但無法將工項內容放入輸入框，請到該終端機手動貼上。（${err?.message || err}）`);
+    });
+    return { terminalId: res.terminalId };
+  }
+
+  // v1.8.0：傳送至聊天（新聊天、新 Claude／Codex CLI、既有聊天）。舊的 tfs.launchAgent 保留不變
+  const chat = createChatDispatch(orca, {
+    cli: orcaCli,
+    getTfsUrl: async () => (await loadConfig(orca)).tfsUrl,
+    links,
+    buildBrief: async (input) => {
+      const cfg = await ctx();
+      const b = await buildWorkItemBrief(cfg, input);
+      const title = `#${input.id} ${String(input.title || '').replace(/\s+/g, ' ')}`.slice(0, 60);
+      return { chat: chatMessageOf(input, b), terminal: terminalDraftOf(input, b), title };
+    },
+    launchCli: launchCliWithDraft,
+    sendTerminal: ({ terminalId, text }) => sendTextToTerminal(orca, terminalId, text),
+    findWorkspaceOfTerminal: (terminalId) => findWorkspaceOfTerminal(orca, terminalId)
+  });
+  chat.register(handle);
+
+  // 把工項內容「放進」Agent 的輸入框但不送出，由使用者確認後自行按 Enter。
+  // 有指定現有終端機就送給它；否則開新的 CLI。（v1.7 介面，保留相容）
+  handle('tfs.launchAgent', async (input = {}) => {
+    const cfg = await ctx();
+    const draftPrompt = terminalDraftOf(input, await buildWorkItemBrief(cfg, input));
 
     // 送給現有 Agent。下拉選單是打開工項時載入的，使用者之後可能把那個 Agent 關掉；
     // 終端機已不存在時改走下方「開新的 CLI」
@@ -2245,19 +2300,7 @@ export default function activate(orca) {
       fetchLinkedRepos: (id) => fetchLinkedRepos(cfg, id)
     });
     const agentName = String(input.agent || cfg.defaultAgent || 'claude').trim();
-
-    // 不帶 prompt 啟動（帶 prompt 時 Orca 會自動送出），待 CLI 就緒後只輸入文字、不按 Enter
-    const res = await orca.host.call('agent.launch', {
-      workspaceId: target.workspace.id,
-      agent: agentName
-    });
-
-    // agent.launch 是在背景開啟分頁，不會自動切換；先切過去讓使用者看到 CLI 正在啟動
-    await focusTerminal(orca, res.terminalId);
-    await waitForAgentReady(orca, target.workspace.id, res.terminalId);
-    await sendTextToTerminal(orca, res.terminalId, draftPrompt).catch((err) => {
-      throw makeError(`已開啟新的 CLI，但無法將工項內容放入輸入框，請到該終端機手動貼上。（${err?.message || err}）`);
-    });
+    const res = await launchCliWithDraft({ workspaceId: target.workspace.id, agent: agentName, text: draftPrompt });
 
     return {
       ok: true,

@@ -234,10 +234,10 @@ test('版本資訊一致：orca-plugin.json、CHANGELOG、README、Worker 的 PL
   const readme = fs.readFileSync(new URL('README.md', root), 'utf8');
   const worker = fs.readFileSync(new URL('worker/index.mjs', root), 'utf8');
   const v = manifest.version;
-  assert.match(v, /^\d+\.\d+\.\d+$/);
-  assert.equal(/^## (\d+\.\d+\.\d+)/m.exec(changelog)[1], v, 'CHANGELOG 最上面的版本');
+  assert.match(v, /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/, '語意化版本（開發版可帶 -alpha.N）');
+  assert.equal(/^## (\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/m.exec(changelog)[1], v, 'CHANGELOG 最上面的版本');
   assert.ok(readme.includes(`## ${v} 版本說明`), 'README 有這一版的說明');
-  assert.equal(/PLUGIN_VERSION = '([\d.]+)'/.exec(worker)[1], v, 'Worker 的版本常數');
+  assert.equal(/PLUGIN_VERSION = '([\w.-]+)'/.exec(worker)[1], v, 'Worker 的版本常數');
   assert.ok(!/Orca-TFS-WorkItems\/\d/.test(worker), 'User-Agent 不寫死版本');
 });
 
@@ -252,6 +252,6 @@ test('頁籤式詳情：五個頁籤依序、每個頁籤有對應的內容容�
     assert.ok(fixed.includes(`id="${id}"`), `固定資訊區缺少 ${id}`);
   }
   assert.ok(html.indexOf('id="detail-tabs"') < html.indexOf('id="detail-body"'), '頁籤列在內容區上方');
-  assert.ok(html.indexOf('id="detail-body"') < html.indexOf('class="detail-actions"'), '傳送給 Agent 在內容區下方（不在頁籤內）');
+  assert.ok(html.indexOf('id="detail-body"') < html.indexOf('class="detail-actions"'), '傳送至聊天在內容區下方（不在頁籤內）');
   assert.ok(!/innerHTML\s*=\s*(?!['"`]{2})/.test(detail), 'detail-view.js 不使用 innerHTML 放內容');
 });

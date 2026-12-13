@@ -80,7 +80,22 @@ export function demoItems() {
   return items;
 }
 
-export async function startHarness({ items = demoItems(), storageFile, delay = null, cacheDir = null, control = {}, attachments, commentsApi = true } = {}) {
+// v1.8.0：模擬 Orca CLI（聊天）的初始狀態。E2E 一律使用 test/fake-orca-cli.mjs，不會呼叫真實的 orca.exe。
+export function defaultOrcaCliState(now = Date.now()) {
+  return {
+    version: '1.4.308',
+    installed: [{ id: 'claude', name: 'Claude', default: false }, { id: 'codex', name: 'Codex', default: true }],
+    agents: [
+      { orcaSessionId: 'aaaaaaaa-0001-4000-8000-000000000001', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'op-shop::C:/src/shop-web', workspace: 'shop-web', repo: 'shop-web', hostId: 'local', title: '結帳流程重構討論', updatedAt: now - 5 * 60000 },
+      { orcaSessionId: 'aaaaaaaa-0002-4000-8000-000000000002', kind: 'chat', agent: 'codex', state: 'working', worktreeId: 'op-shop::C:/src/shop-web', workspace: 'shop-web', repo: 'shop-web', hostId: 'local', title: '登入頁驗證碼問題', updatedAt: now - 40 * 60000 },
+      { orcaSessionId: 'aaaaaaaa-0003-4000-8000-000000000003', kind: 'chat', agent: 'claude', state: 'waiting', worktreeId: 'op-erp::C:/src/erp-core', workspace: 'erp-core', repo: 'erp-core', hostId: 'local', title: 'ERP 報表匯出效能', updatedAt: now - 3 * 3600000 },
+      { orcaSessionId: 'aaaaaaaa-0004-4000-8000-000000000004', kind: 'chat', agent: 'codex', state: 'done', worktreeId: 'folder:f-notes', workspace: '個人筆記', hostId: 'local', title: '週報整理', updatedAt: now - 26 * 3600000 }
+    ],
+    workspaceNames: { 'ws-shop': 'shop-web', 'ws-erp': 'erp-core', 'ws-docs': 'team-docs' }
+  };
+}
+
+export async function startHarness({ items = demoItems(), storageFile, delay = null, cacheDir = null, control = {}, attachments, commentsApi = true, orcaCli = defaultOrcaCliState() } = {}) {
   const projectTypes = Object.fromEntries(Object.entries(PROJECT_TYPES).map(([k, v]) => [k, v.map(([name, color]) => ({ name, color }))]));
   const tfs = await startMockTfs({
     items, descriptions: PROJECT_DESC, projectTypes, today: '2026-12-10', control, commentsApi,
@@ -101,6 +116,12 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
   for (const w of ORCA_WORKSPACES) w.path = ORCA_PROJECTS.find((p) => p.id === w.projectId).path;
   // 持久化快取放在測試用的暫存資料夾（同一個 harness 重新啟動 worker 時沿用，模擬重新開啟 Orca）
   const cacheRoot = cacheDir || path.join(root, 'cache');
+  // 模擬 Orca CLI：Worker 優先使用 TFS_WORK_ITEMS_FAKE_ORCA_CLI（只接受 .mjs），不會執行真實的 orca.exe
+  const orcaState = path.join(root, 'orca-cli-state.json');
+  fs.writeFileSync(orcaState, JSON.stringify(orcaCli));
+  process.env.TFS_WORK_ITEMS_FAKE_ORCA_CLI = path.join(PLUGIN_DIR, 'test', 'fake-orca-cli.mjs');
+  delete process.env.ORCA_CLI_COMMAND; // 在 Orca 終端機內執行時會有這個變數：移除，避免任何情況下找到真實的 CLI
+  process.env.TFS_WI_FAKE_ORCA_STATE = orcaState;
   process.env.TFS_WORK_ITEMS_CACHE_DIR = cacheRoot;
   const state = {
     focused: 'ws-shop',
@@ -109,7 +130,11 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
     storage: new Map(storageFile && fs.existsSync(storageFile) ? Object.entries(JSON.parse(fs.readFileSync(storageFile, 'utf8'))) : []),
     sse: new Set(),
     workerEvents: new Map(),
-    handlers: new Map()
+    handlers: new Map(),
+    // Host API 的終端機 Agent（v1.7 派送流程）
+    hostAgents: { 'ws-shop': [{ terminalId: 'term-shop-1', title: 'Claude Code', agent: 'claude', state: 'waiting', stateStartedAt: Date.now() - 120000 }] },
+    launched: [],
+    sentText: []
   };
   const persist = () => { if (storageFile) fs.writeFileSync(storageFile, JSON.stringify(Object.fromEntries(state.storage))); };
   const settings = { tfsUrl: tfs.url, project: '', apiVersion: '5.0', allowInsecureTls: false, authMode: 'pat', defaultAgent: 'claude', maxLoadedItems: 1000 };
@@ -125,6 +150,7 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
     // 每次重新載入 worker 模組，模擬外掛重新開啟（模組層級的快取也會重置）
     const mod = await import(`${pathToFileURL(path.join(PLUGIN_DIR, 'worker/index.mjs')).href}?v=${Date.now()}`);
     mod.default({
+      api: { major: 1, minor: 10 },
       log() {},
       settings: { get: async (k) => (k ? settings[k] : { ...settings }), set: async (k, v) => { settings[k] = v; } },
       secrets: { get: async () => state.pat, set: async (k, v) => { state.pat = v; }, delete: async () => { state.pat = null; } },
@@ -133,15 +159,25 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
         set: async (k, v) => { state.storage.set(k, v); persist(); }
       },
       host: {
-        has: (m) => ['project.list', 'workspace.list', 'workspace.readContext', 'agents.list'].includes(m),
-        call: async (m) => {
+        has: (m) => ['project.list', 'workspace.list', 'workspace.readContext', 'agents.list', 'agent.launch', 'terminal.sendText', 'terminal.focus', 'terminal.list'].includes(m),
+        call: async (m, p = {}) => {
           if (m === 'project.list') return { projects: ORCA_PROJECTS, truncated: false };
           if (m === 'workspace.list') return { workspaces: ORCA_WORKSPACES, truncated: false };
           if (m === 'workspace.readContext') {
             const w = ORCA_WORKSPACES.find((x) => x.id === state.focused);
             return w ? { workspaceId: w.id, branch: w.branch || '', displayName: w.name, terminals: [] } : null;
           }
-          if (m === 'agents.list') return { agents: [] };
+          if (m === 'agents.list') return { agents: state.hostAgents[p?.workspaceId || state.focused] || [] };
+          if (m === 'agent.launch') {
+            await new Promise((r) => setTimeout(r, state.launchDelayMs ?? 300));
+            const t = { terminalId: `term-new-${state.launched.length + 1}`, title: `${p.agent} CLI`, agent: p.agent, state: 'waiting', stateStartedAt: Date.now() };
+            state.launched.push({ ...p, terminalId: t.terminalId });
+            (state.hostAgents[p.workspaceId] ||= []).push(t);
+            return { terminalId: t.terminalId };
+          }
+          if (m === 'terminal.list') return { terminals: (state.hostAgents[p.workspaceId] || []).map((a) => ({ id: a.terminalId })) };
+          if (m === 'terminal.focus') return { focused: true };
+          if (m === 'terminal.sendText') { state.sentText.push(p); return { accepted: true }; }
           throw Object.assign(new Error(`mock host 不支援 ${m}`), { code: 'unknown_method' });
         }
       },
@@ -252,6 +288,8 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       state.workerEvents.get('workspace.changed')?.({ context: w ? { workspaceId: w.id, branch: w.branch || '', displayName: w.name, terminals: [] } : null });
     },
     restartWorker: bootWorker,
+    orcaState: () => JSON.parse(fs.readFileSync(orcaState, 'utf8')),
+    setOrcaState: (patch) => fs.writeFileSync(orcaState, JSON.stringify({ ...JSON.parse(fs.readFileSync(orcaState, 'utf8')), ...patch })),
     cacheDir: cacheRoot,
     async close() {
       for (const r of state.sse) r.end();

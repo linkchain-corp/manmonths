@@ -84,6 +84,13 @@ export function createCacheStore({
     total = 0;
   }
 
+  // 金鑰檢查值：以金鑰加密固定字串（AES-GCM 驗證失敗即代表金鑰不符），不洩漏金鑰本身
+  const CHECK_TEXT = 'tfs-work-items-cache-key-check';
+  const keyCheckOf = (key) => encrypt(key, CHECK_TEXT, 'meta.json#check').toString('base64');
+  const keyMatches = (key, check) => {
+    try { return decrypt(key, Buffer.from(String(check), 'base64'), 'meta.json#check') === CHECK_TEXT; } catch { return false; }
+  };
+
   // 加密的附加資料：命名空間資料夾＋檔名（檔案被搬到其他身分的資料夾後無法解開）
   const aadOf = (file) => path.relative(dir, file).split(path.sep).join('/');
 
@@ -128,10 +135,20 @@ export function createCacheStore({
         k = await loadDataKey(dir, null, { mode: encryption }); // 再失敗就丟出：改為只用記憶體
         fresh = true;
       }
+      // v1.8.0：金鑰檢查值。金鑰「讀得到但不是原本那把」（例如金鑰檔被替換、DPAPI 解出其他內容）時，
+      // 舊版不會發現，快取檔只會在逐筆讀取失敗時才刪除；現在開啟時就確認，不符就整個清空並換新金鑰。
+      if (!fresh && k.key && meta.check && !keyMatches(k.key, meta.check)) {
+        await wipeDir();
+        meta = { format: CACHE_FORMAT, salt: crypto.randomBytes(24).toString('hex') };
+        k = await loadDataKey(dir, null, { mode: encryption });
+        fresh = true;
+        log('TFS 快取金鑰與快取資料不符，已清空快取並建立新的金鑰。');
+      }
       dataKey = k.key;
       keyMethod = k.method;
-      if (k.created || fresh) {
-        meta = { ...meta, key: k.metaKey || undefined };
+      if (k.created || fresh || (k.key && !meta.check)) {
+        // 舊版（v1.7.x）的 meta 沒有檢查值：補上，既有快取繼續使用
+        meta = { ...meta, key: k.metaKey || undefined, check: k.key ? keyCheckOf(k.key) : undefined };
         await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta));
       }
       salt = meta.salt;

@@ -31,6 +31,8 @@
   let allItems = [];
   let items = [];
   let selectedItem = null;
+  let chatDispatch = null;   // 工項詳情底部的「傳送至聊天」（chat-dispatch.js）
+  let dispatchMap = null;    // 設定頁「聊天派送對應」
   let listSeq = 0;              // 只採用最後一次查詢的結果
   let inflightKey = '';         // 進行中查詢的條件；條件相同時不重複送出
   let lastKey = '';             // 目前畫面上結果的查詢條件
@@ -190,20 +192,18 @@
   const btnDetailRefresh = $('btn-detail-refresh');
   const detailParents = $('detail-parents');
   const detailParentsWrap = $('detail-parents-wrap');
-  const detailAgentTarget = $('detail-agent-target');
-  const btnRefreshAgents = $('btn-refresh-agents');
-  const btnLaunchAgent = $('btn-launch-agent');
-  const launchAgentHint = $('launch-agent-hint');
+  const chatDispatchRoot = $('chat-dispatch');
+  const dispatchMapRoot = $('dispatch-map');
   const btnDetailOpen = $('btn-detail-open');
   const btnDetailCopy = $('btn-detail-copy');
   const btnCloseDetail = $('btn-close-detail');
 
   // --- Helpers ---
-  function callWorker(method, input) {
+  function callWorker(method, input, options) {
     if (!window.orca || !window.orca.plugin) {
       return Promise.reject(new Error('Orca Plugin Bridge 尚未就緒'));
     }
-    return window.orca.plugin.request(method, input);
+    return options ? window.orca.plugin.request(method, input, options) : window.orca.plugin.request(method, input);
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -3465,46 +3465,6 @@
     }
   }
 
-  // 偵測目前視窗的 Agent：有就預設送給它，沒有就開新的 CLI
-  async function loadCurrentAgentsForDetail() {
-    const newLabel = `開新的 ${cfgAgent.value || 'claude'} CLI`;
-    const setNewOnly = () => {
-      detailAgentTarget.innerHTML = '';
-      const opt = document.createElement('option');
-      opt.value = '__NEW__';
-      opt.textContent = newLabel;
-      detailAgentTarget.appendChild(opt);
-      detailAgentTarget.value = '__NEW__';
-    };
-    setNewOnly();
-    btnRefreshAgents.classList.add('is-loading');
-    try {
-      const res = await callWorker('tfs.listCurrentAgents');
-      const agents = res?.agents || [];
-      if (agents.length === 0) return;
-      const stateLabelMap = { waiting: '等待輸入', done: '已完成', working: '執行中', blocked: '待確認' };
-      detailAgentTarget.innerHTML = '';
-      for (const a of agents) {
-        const opt = document.createElement('option');
-        opt.value = a.terminalId;
-        const name = a.title || a.agent || 'Agent';
-        const st = stateLabelMap[a.state] || a.state || '';
-        opt.textContent = `目前視窗：${name}${st ? `（${st}）` : ''}`;
-        detailAgentTarget.appendChild(opt);
-      }
-      const newOpt = document.createElement('option');
-      newOpt.value = '__NEW__';
-      newOpt.textContent = newLabel;
-      detailAgentTarget.appendChild(newOpt);
-      const preferred = agents.find((a) => a.state === 'waiting' || a.state === 'done') || agents[0];
-      detailAgentTarget.value = preferred.terminalId;
-    } catch {
-      setNewOnly();
-    } finally {
-      btnRefreshAgents.classList.remove('is-loading');
-    }
-  }
-
   function addInfoItem(label, iconName, value, { tip, wide = false } = {}) {
     if (!value) return;
     const wrap = el('div', `info-item${wide ? ' is-wide' : ''}`);
@@ -3857,7 +3817,7 @@
       detailBody.scrollTop = top;
       requestAnimationFrame(() => { detailBody.scrollTop = top; });
     }
-    launchAgentHint.textContent = '內容只會放進輸入框，不會自動送出，由你確認後按 Enter';
+    chatDispatch?.setItem(entry.item); // 切換工項：重新解析專案對應並清除上一筆的傳送對象
     loadAncestorsForItem(entry.item);
     loadDetail(entry);
   }
@@ -3866,7 +3826,6 @@
   function openDetail(item) {
     detailNav = [{ id: item.id, item: { ...item }, detail: null, scrollTop: 0 }];
     showDetailEntry(detailNav[0]);
-    loadCurrentAgentsForDetail();
   }
 
   // 在詳情內開啟另一筆工項（關聯、上層、內文中的工項連結）
@@ -4140,6 +4099,7 @@
     renderAliases();
     renderColorSettings();
     loadLinks();
+    dispatchMap?.load();
     loadCacheStats();
   }
 
@@ -5006,37 +4966,6 @@
       copyWithFeedback(btnDetailCopy, `#${selectedItem.id} ${selectedItem.title}`, '已複製編號與標題');
     });
 
-    btnRefreshAgents.addEventListener('click', loadCurrentAgentsForDetail);
-
-    const launchLabel = btnLaunchAgent.querySelector('span');
-    btnLaunchAgent.addEventListener('click', async () => {
-      if (!selectedItem) return;
-      hideBanner();
-      btnLaunchAgent.disabled = true;
-      launchLabel.textContent = '傳送中…';
-      try {
-        const targetVal = detailAgentTarget.value;
-        const payload = agentPayloadOf(selectedItem);
-        // 說明尚未載入時由 Worker 讀取；已載入（即使是空的）就不再讀取
-        if (targetVal && targetVal !== '__NEW__') {
-          payload.terminalId = targetVal;
-        }
-        const res = await callWorker('tfs.launchAgent', payload);
-        if (res.mode === 'existing') {
-          showBanner(`#${selectedItem.id} 的內容已放入「${res.agent}」的輸入框，確認後請自行按 Enter 送出`, 'success');
-        } else {
-          const why = res.matchReason ? `（${res.matchReason}）` : '';
-          showBanner(`已在工作區「${res.workspaceName}」${why}開啟新的 ${res.agent} CLI，#${selectedItem.id} 的內容已放入輸入框，確認後請自行按 Enter 送出`, 'success');
-        }
-      } catch (err) {
-        showBanner(err.message || String(err), 'error');
-      } finally {
-        btnLaunchAgent.disabled = false;
-        launchLabel.textContent = '傳送到聊天視窗';
-        // 傳送後 Agent 清單可能改變（新開或已關閉），重新載入避免下次選到不存在的 Agent
-        loadCurrentAgentsForDetail();
-      }
-    });
   }
 
   // --- Bootstrap ---
@@ -5048,6 +4977,19 @@
       });
     }
     setupDetailModules();
+    if (window.TfsChatDispatch && chatDispatchRoot) {
+      chatDispatch = window.TfsChatDispatch.create({
+        root: chatDispatchRoot,
+        callWorker,
+        payloadOf: agentPayloadOf,
+        getItem: () => selectedItem,
+        showBanner,
+        openSettings: async () => { await openSettings(); expandSection('dispatch-section'); $('dispatch-section')?.scrollIntoView({ block: 'start' }); }
+      });
+    }
+    if (window.TfsChatDispatch && dispatchMapRoot) {
+      dispatchMap = window.TfsChatDispatch.createMappingSettings({ root: dispatchMapRoot, callWorker, getTfsProjects: () => projects.map((p) => p.name) });
+    }
 
     setupEvents();
     subscribeHostEvents();

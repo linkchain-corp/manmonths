@@ -4,8 +4,8 @@
   "id": "tfs-work-items",
   "publisher": "linkchain-corp",
   "name": "Azure DevOps",
-  "version": "1.7.1",
-  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug）與一鍵派工給 Orca Agent。",
+  "version": "1.8.0-alpha.1",
+  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天）。",
   "icon": "assets/icon.png",
   "author": {
     "name": "人月",
@@ -77,7 +77,7 @@
       {
         "key": "defaultAgent",
         "title": "一鍵派工預設 Agent",
-        "description": "從工項點擊「傳送到聊天視窗」時開啟的預設 Coding Agent（例如 claude、codex）。",
+        "description": "舊版「傳送給 Agent」介面（tfs.launchAgent）開新 CLI 時使用的 Agent（例如 claude、codex）。v1.8 起工項詳情的「傳送至聊天」可直接選擇 Agent。",
         "type": "string",
         "default": "claude",
         "placeholder": "claude"

@@ -367,15 +367,17 @@ try {
     await page.eval(`
       const orig = window.orca.plugin.request;
       window.__sent = [];
-      window.orca.plugin.request = (name, input) => name === 'tfs.launchAgent' ? (window.__sent.push(input), Promise.resolve({ mode: 'existing', agent: 'Mock Agent' })) : orig(name, input);`);
+      window.orca.plugin.request = (name, input, opts) => name === 'chat.dispatch' ? (window.__sent.push(input), Promise.resolve({ ok: true, mode: 'new-chat', surface: 'chat', agent: 'claude', workspaceName: 'shop-web', projectName: 'shop-web' })) : orig(name, input, opts);`);
     await tab('links');
-    await page.click('#btn-launch-agent');
+    // v1.8.0：「傳送給 Agent」改為「傳送至聊天」（#chat-dispatch）
+    await page.waitFor(`!document.querySelector('#chat-dispatch .cd-send').disabled`, { label: '可傳送', timeout: 15000 });
+    await page.click('#chat-dispatch .cd-send');
     await page.waitFor(`window.__sent.length === 1`, { label: '傳送' });
     const sent = await page.eval(`return window.__sent[0];`);
-    assert.equal(sent.id, 9021);
-    assert.match(sent.title, /討論格式/);
+    assert.equal(sent.item.id, 9021);
+    assert.match(sent.item.title, /討論格式/);
     assert.equal(await activeTab(), 'links');
-    assert.match(await text('#banner-text'), /#9021 的內容已放入「Mock Agent」/);
+    await page.waitFor(`/#9021 已送出/.test(document.querySelector('#chat-dispatch .cd-status').textContent)`, { label: '派送結果' });
   });
 
   for (const [w, hgt] of [[300, 720], [360, 760], [640, 820]]) {

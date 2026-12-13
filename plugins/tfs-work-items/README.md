@@ -27,19 +27,69 @@
 - **快取與背景更新**：重新開啟或切換查詢條件時，先顯示相同條件上次的結果，再在背景向 TFS 更新；結果列顯示資料時間與更新狀態，更新失敗時保留資料並可重試。
 - **精簡／詳細兩種清單模式**：精簡模式顯示編號、標題、類型與狀態；詳細模式另外顯示指派對象、Iteration 與最後更新時間。會記住上次選擇。點工項編號可直接複製。
 - **直接新增工項**：支援在 Orca 側邊欄建立 **Task** 與 **Bug**（查詢可看到所有類型，新增仍只支援這兩種）（標題、說明 / 重現步驟、優先權、Iteration Path、指派給我）。
-- **工項詳情與傳送給 Agent**：
+- **工項詳情與傳送至聊天**：
   - 詳情頁以**頁籤**呈現：描述（說明、重現步驟、驗收條件、系統資訊與自訂欄位，安全的 HTML 含表格、程式碼與內嵌圖片）、討論、附件（預覽、下載與批次下載）、連結（上層路徑、關聯工項可在外掛內逐層瀏覽並返回、超連結）、其他（建立者、時間、優先權、Area、Iteration 等）。編號、標題、狀態、專案、指派對象固定在上方。返回清單時保留篩選、展開狀態與捲動位置。詳見下方 1.7.1、1.7.0 說明。
-  - 一鍵點擊 **「傳送到聊天視窗」**：目前視窗已有 Agent 就送給它，沒有就開新的 Coding Agent CLI；會把工項編號、標題、上層路徑與詳細說明放進輸入框，內容**不會自動送出**，由你確認後自行按 Enter。
+  - **傳送至聊天**（1.8.0 起）：詳情底部可選擇「開新的聊天」（Claude、Codex 等，由 Orca 直接送出）、「開新的 Claude CLI／Codex CLI」（只放進輸入框，由你按 Enter）或「傳送至既有聊天」（可搜尋，顯示名稱、類型與所屬專案）。依 TFS 專案對應的 Orca 專案決定位置，未設定時請你手動選擇。詳見下方 1.8.0-alpha.1 說明。
   - 狀態變更與留言交給 Agent 處理，面板不再提供快速變更狀態與留言欄位。
 
 ## 🚀 使用方式
 
-1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1 沒有新增權限）。
+1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1、1.8.0-alpha.1 沒有新增權限）。
 2. 點擊右側邊欄的 **Azure DevOps** 圖示開啟面板。
 3. 在設定畫面填入：
    - **TFS Collection 網址**（例如 `https://tfs.company.com/tfs/DefaultCollection`）
    - **PAT**（需具備 `Work Items (Read & Write)` 權限）
    - 點擊 **「測試連線並載入專案」** 選擇專案並儲存即可開始使用。
+
+## 1.8.0-alpha.1 版本說明（第一階段：傳送至聊天，開發版）
+
+> 開發版：功能已以自動化測試（模擬 Orca CLI 與模擬 Host）驗證，並在 Orca 1.4.308 以本機 CLI 實際建立聊天與傳送訊息；**外掛安裝進 Orca 後的完整操作（面板 → Worker → Orca）尚未實機驗證**，見下方「驗證狀態」。
+
+### 傳送方式
+
+| 選項 | 做法 | 內容 |
+|---|---|---|
+| 開新的聊天 | Orca CLI `agent launch --surface chat --prompt …`（可選 Agent，預設為 Orca 的預設 Agent） | 多行，Orca 直接送出；聊天以「#編號 標題」命名 |
+| 開新的 Claude CLI／Codex CLI | Host API `agent.launch` ＋ `terminal.sendText`（v1.7 流程） | 單行，只放進輸入框，不按 Enter |
+| 傳送至既有聊天（聊天） | Orca CLI `agent send` | 多行，Orca 直接送出；聊天忙碌時排在目前回合之後 |
+| 傳送至既有聊天（終端機 Agent） | Host API `terminal.sendText` | 單行，只放進輸入框 |
+
+- 選項依 Orca 實際能力顯示：外掛啟動時讀取 CLI 的說明文字與 `agent installed`（沒有副作用）；不支援的選項停用並說明原因，不提供無效的操作。
+- 既有聊天：預設只列「此專案」（工項對應的 Orca 專案）並自動選最近的聊天（優先聊天，其次終端機 Agent）；可切換「全部專案」與搜尋名稱、專案、工作區。
+- 處理狀態與結果顯示在派送區；傳送中按鈕停用；Worker 另有防重複（同一請求只執行一次、同一工項送往同一對象進行中時拒絕、完成後 4 秒內不重送）。
+
+### 專案對應
+
+1. 設定頁「聊天派送對應」：TFS 專案 → Orca 專案（可新增、修改、清除；依 Collection 分開保存）。
+2. 沒有設定時，依「Orca 專案關聯」反查：恰好一個 Orca 專案關聯到這個 TFS 專案就使用它。
+3. 仍無法判斷（沒有或有多個關聯、對應的專案已移除）：派送區顯示「選擇 Orca 專案與工作區」，必須手動選擇；可勾選「記住」寫入派送對應。
+
+工作區：專案內目前聚焦的工作區優先，其次最近使用的。切換工項時重新解析並清除上一筆的對象；送出時 Worker 重新確認目標所在的 Orca 專案，與預期不同就拒絕（既有聊天在其他專案時要勾選「允許傳送到其他專案」）。
+
+### 使用的 Orca API 與權限
+
+- Host API（既有權限）：`project.list`、`workspace.list`、`workspace.readContext`（`workspace:read`）、`agents.list`（`agent:read`）、`agent.launch`（`agent:launch`）、`terminal.sendText`、`terminal.focus`、`terminal.list`（`terminal:send`／`workspace:write`）、`storage.get/set`（`storage:own`）。
+- Orca CLI（`<Orca>/resources/bin/orca.exe`，由 trusted-worker 以 `execFile` 執行、不經過 shell、不傳遞 Orca 終端機識別）：`--version`、`agent installed`、`agent list`、`agent launch --surface chat`、`agent send`、`chat rename`。不需要新的 Orca 權限。
+- 儲存：`chatDispatch.v1`（派送對應與上次的派送方式），不含工項內容。
+
+### 已知限制
+
+- Host API 1.10 沒有聊天方法，聊天功能依賴 Orca CLI；找不到 `orca.exe`（非標準安裝位置）或 CLI 不支援 `--surface chat` 時，只能使用 Claude／Codex CLI 與既有終端機 Agent。
+- 「一般聊天」在 Orca 中一定由某個 Agent（Claude、Codex…）驅動，沒有不綁 Agent 的聊天；Agent 不支援聊天時 Orca 會拒絕或改開終端機，結果會說明。
+- 終端機 Agent 不能用 `agent send`，所以既有終端機 Agent 只會放進輸入框；既有終端機 Agent 的清單來自 Host API（目前工作區與有終端機的本機工作區，最多 20 個）。
+- 既有聊天只列出這台 Orca 主機的聊天；SSH／遠端主機的聊天不在清單中。
+- 建立聊天的回覆逾時時不自動重試（不使用未列在文件中的 `--retry-launch` 自訂編號），請先到 Orca 確認，避免重複建立。
+- 新聊天會切換到該聊天（`--focus`）；開新 CLI 沿用 v1.7，切換到新終端機。
+
+### 驗證狀態
+
+- ✅ 自動化測試：`test/chat-dispatch.test.mjs`（模擬 Host ＋ 模擬 Orca CLI）、`test/e2e/run-e2e-v180.mjs`（真實 Worker ＋ 無頭 Chrome，11 個情境）。
+- ✅ 實機（Orca 1.4.308，本機 CLI，經由本外掛的 `worker/orca-cli.mjs`）：能力偵測、`agent installed`、`agent list` 的格式解析；以 `identity:` 工作區建立 Claude 聊天並送出多行內容、聊天改名、`agent send` 到既有聊天，兩則訊息皆送達且 Agent 回覆。
+- ⚠️ 尚未實機驗證：外掛安裝到 Orca 後由面板操作的完整流程（Orca 外掛 Worker 環境中找到並執行 `orca.exe`）、Codex 聊天、開新 Claude／Codex CLI（沿用 v1.7 程式碼，v1.7 已實機使用）、既有終端機 Agent 清單（Host API 1.10 的 `agents.list({ workspaceId })`）、SSH 工作區。
+
+### 快取金鑰測試修正
+
+v1.7.1 的「金鑰失效時清除快取」測試在非 Windows（金鑰檔模式）會失敗：測試只改 meta.json 的 DPAPI blob，金鑰檔模式下金鑰其實沒變（平台差異）。另外發現實際問題：金鑰被換成另一把時開啟不會發現。已加入金鑰檢查值，開啟時不符就清空；舊版快取自動補上檢查值。
 
 ## 1.7.1 版本說明（討論修正與頁籤式詳情）
 
