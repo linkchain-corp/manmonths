@@ -274,6 +274,10 @@
               "name": "TFS PR 清單"
             },
             {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
               "kind": "statusBarItems",
               "name": "全部 PR —"
             }

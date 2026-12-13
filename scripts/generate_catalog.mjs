@@ -138,6 +138,9 @@ function deriveContributionSummary(manifest) {
   if (c.iconThemes) {
     for (const t of c.iconThemes) items.push({ kind: 'iconThemes', name: t.title || t.id });
   }
+  if (c.fonts) {
+    for (const f of c.fonts) items.push({ kind: 'fonts', name: f.family });
+  }
   if (c.syntaxes) {
     for (const s of c.syntaxes) items.push({ kind: 'syntaxes', name: s.title || s.id });
   }
@@ -147,8 +150,19 @@ function deriveContributionSummary(manifest) {
   if (c.commands) {
     for (const cmd of c.commands) items.push({ kind: 'commands', name: cmd.title || cmd.id });
   }
+  // Orca 安裝時會用 manifest 重算 contributes，再與這裡逐項（kind + name）比對；
+  // 少列任何一種都會讓安裝失敗（the listed contributions do not match the catalog release）。
+  if (c.events) {
+    for (const ev of c.events) items.push({ kind: 'events', name: ev.on });
+  }
+  if (c.hooks) {
+    for (const h of c.hooks) items.push({ kind: 'hooks', name: h.event });
+  }
   if (c.keybindings) {
     for (const k of c.keybindings) items.push({ kind: 'keybindings', name: k.key });
+  }
+  if (c.vmRecipes) {
+    for (const r of c.vmRecipes) items.push({ kind: 'vmRecipes', name: r.path });
   }
   if (c.customEditors) {
     for (const ed of c.customEditors) {
@@ -156,12 +170,19 @@ function deriveContributionSummary(manifest) {
       items.push({ kind: 'customEditors', name: ed.title || ed.id, ...(detail ? { detail } : {}) });
     }
   }
+  if (c.newFiles) {
+    for (const nf of c.newFiles) items.push({ kind: 'newFiles', name: nf.title });
+  }
   if (c.statusBarItems) {
     for (const item of c.statusBarItems) {
       items.push({ kind: 'statusBarItems', name: item.text || item.id });
     }
   }
-  return items;
+  if (c.mcpServers) {
+    for (const s of c.mcpServers) items.push({ kind: 'mcpServers', name: s.name });
+  }
+  // Orca 最多只列 64 項
+  return items.slice(0, 64);
 }
 
 function deriveCapabilities(manifest) {
