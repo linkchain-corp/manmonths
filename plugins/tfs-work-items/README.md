@@ -29,17 +29,60 @@
 - **直接新增工項**：支援在 Orca 側邊欄建立 **Task** 與 **Bug**（查詢可看到所有類型，新增仍只支援這兩種）（標題、說明 / 重現步驟、優先權、Iteration Path、指派給我）。
 - **工項詳情與傳送至聊天**：
   - 詳情頁以**頁籤**呈現：描述（說明、重現步驟、驗收條件、系統資訊與自訂欄位，安全的 HTML 含表格、程式碼與內嵌圖片）、討論、附件（預覽、下載與批次下載）、連結（上層路徑、關聯工項可在外掛內逐層瀏覽並返回、超連結）、其他（建立者、時間、優先權、Area、Iteration 等）。編號、標題、狀態、專案、指派對象固定在上方。返回清單時保留篩選、展開狀態與捲動位置。詳見下方 1.7.1、1.7.0 說明。
-  - **傳送至聊天**（1.8.0 起）：詳情底部可選擇「開新的聊天」（Claude、Codex 等，由 Orca 直接送出）、「開新的 Claude CLI／Codex CLI」（只放進輸入框，由你按 Enter）或「傳送至既有聊天」（可搜尋，顯示名稱、類型與所屬專案）。依 TFS 專案對應的 Orca 專案決定位置，未設定時請你手動選擇。可選 AI 任務類型（一般聊天、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃）、自訂 Prompt 與傳送模式（完整內容／MCP 精簡）。詳見下方 1.8.0-alpha.2、1.8.0-alpha.1 說明。
+  - **傳送至聊天**（1.8.0 起）：詳情底部可選擇「開新的聊天」（Claude、Codex 等，由 Orca 直接送出）、「開新的 Claude CLI／Codex CLI」（只放進輸入框，由你按 Enter）或「傳送至既有聊天」（可搜尋，顯示名稱、類型與所屬專案）。依 TFS 專案對應的 Orca 專案決定位置，未設定時請你手動選擇。可選 AI 任務類型（一般聊天、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃）、自訂 Prompt 與傳送模式（完整內容／MCP 精簡）。詳見下方 1.8.0 說明（功能細節見 1.8.0-alpha.2、1.8.0-alpha.1 兩節）。
   - 狀態變更與留言交給 Agent 處理，面板不再提供快速變更狀態與留言欄位。
 
 ## 🚀 使用方式
 
-1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1、1.8.0-alpha.1、1.8.0-alpha.2 沒有新增權限）。
+1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1、1.8.0 沒有新增權限）。
 2. 點擊右側邊欄的 **Azure DevOps** 圖示開啟面板。
 3. 在設定畫面填入：
    - **TFS Collection 網址**（例如 `https://tfs.company.com/tfs/DefaultCollection`）
    - **PAT**（需具備 `Work Items (Read & Write)` 權限）
    - 點擊 **「測試連線並載入專案」** 選擇專案並儲存即可開始使用。首次安裝時可在同一次「儲存設定」一併設定專案自訂名稱與 AI 任務 Prompt。
+
+## 1.8.0 版本說明（正式版：傳送至聊天、AI 任務與 Prompt）
+
+整合 1.8.0-alpha.1 與 1.8.0-alpha.2，完成整合驗收；不新增功能。功能說明見下方 alpha.2（任務、Prompt、傳送模式、設定儲存）與 alpha.1（傳送方式、專案對應、使用的 Orca API）兩節，以下為正式版的修正、驗證狀態與已知限制。
+
+### 驗收時發現並修正
+
+- **派送失敗的原因在 Orca 中傳不到面板**：Orca 的外掛橋接只把固定幾種錯誤碼傳給面板，派送的「聊天已關閉」「對應已變更」「跨專案」等原因在實機都變成一般錯誤，面板因此不會重新整理清單、重新解析對應或顯示「允許傳送到其他專案」。已改為由 Worker 以結果回傳原因；模擬環境也改成與 Orca 相同的規則。
+- **工項描述的 emoji 與符號以 `&#128205;` 這類文字送出**：描述轉純文字時改為解碼 HTML 實體，並去掉 HTML 縮排與多餘空行。
+- **切換 Orca 工作區時「目前 Orca 專案」偶爾停在前一個專案**：較舊的讀取結果晚到時不再覆蓋新的結果。
+
+### 安裝與升級
+
+- 安裝 ZIP（`tfs-work-items-v1.8.0.zip`）只包含 `orca-plugin.json`、`assets`、`panel`、`worker`、README、CHANGELOG，不含測試程式與模擬資料。帳密、PAT、個人設定與快取不在外掛資料夾中（存在 Orca 的外掛儲存區、系統金鑰圈與使用者資料夾），所以不會被打包，也不會因重新安裝而遺失。
+- 由 1.7.1 升級：設定、PAT、偏好、專案自訂名稱、Orca 專案關聯與加密快取都直接沿用；新功能使用預設值（一般聊天、完整內容）。沒有新增權限，Orca 不會要求重新核准。
+- 開發者打包：`node plugins/tfs-work-items/test/release/build-release.mjs`（產生 `dist/tfs-work-items-v<版本>/` 與 ZIP，並逐檔比對原始碼、dist 與 ZIP）。
+
+### 1.8.0 驗證狀態
+
+- ✅ 自動化測試（模擬 TFS、模擬 Orca Host 與 Orca CLI、無頭 Chrome）：單元測試與六組 E2E 全數通過；由 1.7.1 升級以 git 取出 1.7.1 的 Worker 實際產生儲存與加密快取後驗證（`test/e2e/upgrade-from-v171.mjs`）。
+- ✅ 實機（Orca 1.4.309；以 `orca plugin dev load` 載入，`orca plugin dev request` 呼叫外掛 Worker，與面板的 `plugin.request` 走同一個橋接；公司 TFS 只讀取）：
+  - 外掛 Worker 環境中找到並執行 `orca.exe`、能力偵測、Agent 清單（含 Orca 預設 Agent）。
+  - 讀取真實工項、依 Orca 專案關聯解析派送對應、兩種傳送模式的預覽（含上述描述修正）。
+  - 開新的 Claude 聊天與 Codex 聊天（以「#編號 標題」命名，Agent 實際收到並回覆）、傳送至既有聊天、開新的 Claude CLI（內容放入輸入框、未送出）。
+  - 既有聊天清單（聊天與 Host API 1.10 的終端機 Agent）、跨專案保護、防重複、聊天已關閉的錯誤。
+  - 面板在 Orca 中的畫面（`orca plugin shot`，深色、360px 與 300px）。
+- ⚠️ 尚未實機驗證（請安裝後確認）：
+  - 面板上的點擊操作：派送區、Prompt 展開／編輯／預覽、設定頁「AI 任務與 Prompt」與「聊天派送對應」的操作（以無頭 Chrome E2E 驗證；實機只確認 Worker 端與清單畫面）。
+  - 淺色主題下的實機畫面（`orca plugin shot` 只能在 Orca 視窗隱藏時切換主題）。
+  - 以「從 ZIP 安裝」全新安裝 1.8.0、首次設定流程（實機目前以開發資料夾載入，未清除既有設定）。
+  - 開新的 Codex CLI、放入既有終端機 Agent 的輸入框（與 Claude CLI、v1.7 相同的程式流程）。
+  - SSH／遠端工作區的聊天與 CLI。
+
+### 已知限制
+
+- 聊天功能依賴 Orca CLI（`orca.exe`）；找不到或版本不支援 `--surface chat` 時只能使用 Claude／Codex CLI 與既有終端機 Agent。
+- **開新的 Claude／Codex CLI 時，若 CLI 啟動後先顯示一次性的公告或選單**（例如 CLI 版本更新的設定提示），內容會被輸入到該選單而不是輸入框（不會按 Enter，也不會選擇選項）。請按 Esc 關閉選單後，到派送區再傳送一次，或改用「開新的聊天」。
+- 既有終端機 Agent 只會放進輸入框（不能用 `agent send`）；既有聊天只列出這台 Orca 主機的聊天。
+- 建立聊天的回覆逾時時不自動重試，請先到 Orca 確認，避免重複建立。
+- 無法偵測 Agent 是否已安裝 TFS MCP；MCP 精簡模式下 Agent 讀不到工項時，請改用完整內容重新傳送。
+- 描述轉成純文字：清單符號、表格與圖片不保留；終端機目標合併為單行（最多 4000 字，聊天 8000 字）。
+- Prompt 範本保存在本機（不分 Collection、不同步）；臨時修改只保留到切換工項或任務為止。
+- 防重複以「同一工項、同一對象」判斷：4 秒內換了任務再送同一個對象也會被擋下，稍候即可。
 
 ## 1.8.0-alpha.2 版本說明（第二階段：AI 任務與 Prompt，開發版）
 

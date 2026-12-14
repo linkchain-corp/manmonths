@@ -14,7 +14,7 @@ import { createOrcaCli } from './orca-cli.mjs';
 import { createChatDispatch } from './chat-dispatch.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
-export const PLUGIN_VERSION = '1.8.0-alpha.2';
+export const PLUGIN_VERSION = '1.8.0';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
@@ -880,17 +880,33 @@ function normalizeWorkItem(config, item, projectMap) {
   };
 }
 
-function stripHtml(html) {
+// HTML 實體：數字實體（TFS 會把 emoji 存成 &#128205; 這類）與常見的具名實體；單次替換，&amp;lt; 只解成 &lt;（v1.8.0 修正）
+const NAMED_ENTITIES = { nbsp: ' ', lt: '<', gt: '>', amp: '&', quot: '"', apos: "'", ensp: ' ', emsp: ' ', thinsp: ' ', ndash: '–', mdash: '—', hellip: '…', middot: '·', bull: '•', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', laquo: '«', raquo: '»', copy: '©', reg: '®', trade: '™', times: '×', divide: '÷', deg: '°', plusmn: '±', rarr: '→', larr: '←', uarr: '↑', darr: '↓' };
+function decodeEntities(text) {
+  return text.replace(/&(#\d{1,7}|#x[0-9a-f]{1,6}|[a-z]{2,8});/gi, (m, e) => {
+    if (e[0] === '#') {
+      const cp = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      // 無效碼位與控制字元（換行、Tab 除外）原樣保留，不帶進終端機輸入
+      if (!(cp > 0) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) || (cp < 0x20 && cp !== 9 && cp !== 10) || (cp >= 0x7f && cp <= 0x9f)) return m;
+      return cp === 0xa0 ? ' ' : String.fromCodePoint(cp);
+    }
+    const v = NAMED_ENTITIES[e.toLowerCase()];
+    return v === undefined ? m : v;
+  });
+}
+
+export function stripHtml(html) {
   if (!html) return '';
-  return String(html)
+  const text = decodeEntities(String(html)
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
+    .replace(/<[^>]+>/g, ''));
+  // HTML 原始碼的縮排與空白行不是內容：每行去掉前後空白，連續空行只留一行
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t ]+/g, ' ').trim())
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

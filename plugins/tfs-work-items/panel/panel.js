@@ -33,7 +33,7 @@
   let selectedItem = null;
   let chatDispatch = null;   // 工項詳情底部的「傳送至聊天」（chat-dispatch.js）
   let dispatchMap = null;    // 設定頁「聊天派送對應」
-  let promptSettings = null; // 設定頁「AI 任務與 Prompt」（v1.8.0-alpha.2）
+  let promptSettings = null; // 設定頁「AI 任務與 Prompt」（v1.8.0）
   let listSeq = 0;              // 只採用最後一次查詢的結果
   let inflightKey = '';         // 進行中查詢的條件；條件相同時不重複送出
   let lastKey = '';             // 目前畫面上結果的查詢條件
@@ -2348,16 +2348,22 @@
     return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('逾時')), ms))]);
   }
 
+  // 只採用最後一次請求的結果：開啟設定頁（force，較慢）與切換工作區（用快取，較快）同時讀取時，
+  // 較舊的回應晚到不可蓋掉較新的 Orca 專案（v1.8.0 修正）
+  let orcaCtxSeq = 0;
   async function refreshOrcaContext(force = false) {
     if (!orcaSupported) {
       orcaCtx = { supported: false, tfsProjects: [] };
       return orcaCtx;
     }
+    const seq = ++orcaCtxSeq;
+    let next;
     try {
-      orcaCtx = await withTimeout(callWorker('orca.links.current', { force }), 8000);
+      next = await withTimeout(callWorker('orca.links.current', { force }), 8000);
     } catch (err) {
-      orcaCtx = { supported: true, tfsProjects: [], state: 'error', error: err.message || String(err) };
+      next = { supported: true, tfsProjects: [], state: 'error', error: err.message || String(err) };
     }
+    if (seq === orcaCtxSeq) orcaCtx = next;
     return orcaCtx;
   }
 
@@ -3922,7 +3928,7 @@
     const keys = ['id', 'type', 'title', 'state', 'projectName', 'projectLabel', 'assignedTo', 'priority', 'iterationPath', 'areaPath', 'tags', 'webUrl'];
     const out = {};
     for (const k of keys) if (item[k] !== undefined) out[k] = item[k];
-    // v1.8.0-alpha.2：本外掛的專案自訂名稱（Prompt 變數 {projectAlias}）；projectLabel 仍是 TFS 的顯示資訊
+    // v1.8.0：本外掛的專案自訂名稱（Prompt 變數 {projectAlias}）；projectLabel 仍是 TFS 的顯示資訊
     const alias = findProjectByName(item.projectName)?.alias;
     if (alias) out.projectAlias = alias;
     const desc = String(item.description || '');

@@ -246,6 +246,29 @@ try {
     await shot('v180-11-error');
   });
 
+  await step('v1.8.0 修正：選定的聊天已關閉時，依 Worker 回傳的原因清除選擇並重新整理清單（錯誤碼規則與 Orca 相同）', async () => {
+    h.setOrcaState({ fail: {} });
+    await setMode('existing');
+    await waitCd(`q('.cd-target-main').textContent.trim().length > 0 && !/讀取|解析/.test(q('.cd-target-main').textContent)`, '自動選擇聊天');
+    const before = (await cd()).target;
+    const st = h.orcaState();
+    const gone = st.agents.find((a) => a.kind === 'chat' && a.title && before.includes(a.title));
+    assert.ok(gone, `找得到選定的聊天：${before}`);
+    // 在 Orca 中關閉這個聊天（面板的清單還沒更新）
+    h.setOrcaState({ agents: st.agents.filter((a) => a.orcaSessionId !== gone.orcaSessionId) });
+    const lists = h.orcaState().log.filter((l) => l.cmd === 'agent list').length;
+    await page.click('#chat-dispatch .cd-send');
+    await waitCd(`q('.cd-status').classList.contains('is-error')`, '顯示錯誤', 30000);
+    assert.match((await cd()).status, /找不到這個聊天/);
+    await page.waitFor(`!document.querySelector('#chat-dispatch .cd-target-main').textContent.includes(${JSON.stringify(gone.title)})`, { label: '清除已關閉的聊天', timeout: 15000 });
+    // 送出前確認目標一次（+1），失敗後重新讀取清單（+1）
+    const until = Date.now() + 10000;
+    while (h.orcaState().log.filter((l) => l.cmd === 'agent list').length < lists + 2 && Date.now() < until) await sleep(200);
+    assert.ok(h.orcaState().log.filter((l) => l.cmd === 'agent list').length >= lists + 2, '重新讀取聊天清單');
+    assert.ok(!(h.orcaState().sent || []).some((x) => x.sessionId === gone.orcaSessionId), '沒有送出');
+    await shot('v180-11b-chat-gone');
+  });
+
   await step('設定頁：聊天派送對應可修改與清除', async () => {
     await page.eval(`document.querySelector('#btn-settings').click();`);
     await page.waitFor(`document.querySelector('#dispatch-map .cd-map-row:not(.cd-map-add)')`, { label: '對應清單' });

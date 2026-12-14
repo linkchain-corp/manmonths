@@ -472,6 +472,33 @@ try {
     await settle();
   });
 
+  await step('v1.8.0 修正：較舊的 Orca 專案讀取晚到時，不蓋掉切換後的 Orca 專案', async () => {
+    // 範圍為「目前 Orca 專案」（erp-core）。設定頁重新偵測（force）讀到 erp-core 但回應很慢；
+    // 期間切換到 shop-web（用快取，很快）。舊的回應晚到時不可把目前 Orca 專案改回 erp-core。
+    await page.click('#btn-settings');
+    await page.waitFor(`!document.querySelector('#view-settings').classList.contains('hidden')`);
+    await sleep(300);
+    h.setHostDelay('project.list', 1500);
+    await page.click('#btn-links-refresh');
+    await sleep(100);
+    h.focus('ws-shop');
+    await sleep(2500);
+    h.setHostDelay('project.list', 0);
+    // 設定頁的「目前 Orca 專案」是面板記住的結果（還原修正時晚到的 erp-core 會蓋掉 shop-web）
+    assert.match(await text('#links-current'), /目前 Orca 專案：shop-web/);
+    await page.click('#btn-close-settings');
+    await settle();
+    // 重新選「目前 Orca 專案」：使用面板記住的結果，不重新讀取
+    await page.click('#pk-project');
+    await clickRow('目前 Orca 專案');
+    await settle();
+    assert.match(await text('#pk-project .pk-label'), /Orca：shop-web/);
+    h.focus('ws-erp');
+    await sleep(500);
+    await settle();
+    assert.match(await text('#pk-project .pk-label'), /Orca：erp-core/);
+  });
+
   await step('目前 Orca 專案未關聯且範圍為 Orca：不查詢、不猜測，提供設定入口', async () => {
     h.focus('ws-docs');
     await sleep(500);

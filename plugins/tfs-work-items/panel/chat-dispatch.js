@@ -10,7 +10,7 @@
  *   - 結果回來時若已切換到其他工項，只以橫幅通知，不改動目前工項的派送區
  * 防重複：同一工項傳送中時停用按鈕；每次點擊帶唯一的 requestId，Worker 端另有防重複。
  *
- * v1.8.0-alpha.2：任務類型（一般聊天、功能開發…）、傳送模式（完整內容／MCP 精簡）與 Prompt。
+ * v1.8.0：任務類型（一般聊天、功能開發…）、傳送模式（完整內容／MCP 精簡）與 Prompt。
  *   - 任務與傳送模式記在 Worker（chat.prefs.set），下次開啟沿用。
  *   - 「Prompt」可展開：臨時修改這次的範本（只對目前工項有效，切換工項或任務即還原），並預覽實際送出的內容。
  *     預覽由 Worker 的 chat.preview 產生，與送出時使用同一個組合函式。
@@ -669,6 +669,8 @@
       setStatus('busy', S.mode === 'new-chat' ? '建立聊天並送出內容中…' : S.mode.startsWith('new-cli') ? '開啟 CLI 中，就緒後放入內容…' : '傳送中…');
       try {
         const r = await callWorker('chat.dispatch', input, { timeoutMs: 120000 });
+        // Orca 只把固定幾種錯誤碼傳給面板；派送失敗的原因由 Worker 以結果回傳（v1.8.0 修正）
+        if (r && r.ok === false && r.dispatchError) throw Object.assign(new Error(r.dispatchError.message || '傳送失敗'), { code: r.dispatchError.code, data: r.dispatchError.data });
         const msg = resultText(item, r);
         if (seq === S.seq) {
           setStatus(r.warning ? 'warn' : 'ok', r.warning ? `${msg}（${r.warning}）` : msg);
@@ -924,7 +926,7 @@
     return { load, render };
   }
 
-  // ---------------------------------------------------------------- 設定頁：AI 任務與 Prompt（v1.8.0-alpha.2）
+  // ---------------------------------------------------------------- 設定頁：AI 任務與 Prompt（v1.8.0）
   // 修改後跟其他設定一起按「儲存設定」保存（儲存順序見 settings-save.js）；未儲存的編輯在重新開啟設定頁時保留。
   function createPromptSettings({ root, callWorker }) {
     let data = null;          // chat.settings.get

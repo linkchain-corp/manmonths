@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import activate from '../worker/index.mjs';
 import { createOrcaCli, worktreeSelector, projectIdOfWorktree, versionBelow, resolveCli, CliError } from '../worker/orca-cli.mjs';
-import { createChatDispatch, sanitizeStore, DISPATCH_KEY } from '../worker/chat-dispatch.mjs';
+import { createChatDispatch, sanitizeStore, DISPATCH_KEY, ORCA_BRIDGE_CODES, dispatchFailure } from '../worker/chat-dispatch.mjs';
 import { startMockTfs, makeItems } from './mock-tfs.mjs';
 
 const FAKE_CLI = fileURLToPath(new URL('./fake-orca-cli.mjs', import.meta.url));
@@ -91,8 +91,20 @@ async function boot({ items = makeItems({ perProject: { ProjA: 3, ProjB: 3 } }),
     events: { on() {} },
     panels: { handle: (n, f) => handlers.set(n, f), post() {} }
   });
-  const call = (name, input) => handlers.get(name)(input || {}, {});
-  return { call, host, store, settings, tfs: server, items };
+  // 模擬 Orca 外掛橋接（1.4.309 實測）：錯誤碼只保留允許清單（其他變成 action_failed）、data 丟掉；
+  // chat.dispatch 的失敗結果依面板的做法還原成錯誤（panel/chat-dispatch.js）
+  const call = async (name, input) => {
+    let r;
+    try {
+      r = await handlers.get(name)(input || {}, {});
+    } catch (e) {
+      throw Object.assign(new Error(e?.message || String(e)), { code: ORCA_BRIDGE_CODES.has(e?.code) ? e.code : 'action_failed' });
+    }
+    if (name === 'chat.dispatch' && r && r.ok === false && r.dispatchError) throw Object.assign(new Error(r.dispatchError.message), { code: r.dispatchError.code, data: r.dispatchError.data });
+    return r;
+  };
+  const raw = (name, input) => handlers.get(name)(input || {}, {});
+  return { call, raw, host, store, settings, tfs: server, items };
 }
 
 const collKeyOf = (url) => { const u = new URL(url); return `${u.hostname.toLowerCase()}${u.port ? `:${u.port}` : ''}${u.pathname.replace(/\/+$/, '').toLowerCase()}`; };
@@ -503,4 +515,28 @@ test('MCP 精簡模式不向 TFS 讀取描述與上層路徑；完整內容模�
   await w.call('chat.settings.set', { defaultSendMode: 'mcp' });
   const p = await w.call('chat.preview', { item, task: 'chat' });
   assert.equal(p.sendMode, 'mcp');
+});
+
+// v1.8.0 修正：實機（Orca 1.4.309）只把固定幾種錯誤碼傳給面板，其他變成 action_failed、data 丟掉。
+// 派送失敗的原因改以結果回傳，面板才能依原因處理（重新整理聊天清單、重新解析對應、顯示跨專案勾選）。
+test('派送失敗的原因能通過 Orca 橋接：Orca 不認得的錯誤碼以結果回傳，Orca 認得的照常拋出', async () => {
+  const fail = dispatchFailure(Object.assign(new Error('找不到這個聊天'), { code: 'chat_gone', data: { a: 1 } }));
+  assert.deepEqual(fail, { ok: false, dispatchError: { code: 'chat_gone', message: '找不到這個聊天', data: { a: 1 } } });
+  for (const code of ['timeout', 'invalid_params', 'action_failed']) {
+    assert.throws(() => dispatchFailure(Object.assign(new Error('x'), { code })), (e) => e.code === code, `${code} 照常拋出`);
+  }
+  assert.throws(() => dispatchFailure(new Error('沒有錯誤碼')), /沒有錯誤碼/);
+  for (const code of ['chat_gone', 'terminal_gone', 'workspace_gone', 'mapping_changed', 'cross_project', 'busy', 'duplicate', 'unknown_outcome', 'not_accepted', 'no_cli']) {
+    assert.ok(!ORCA_BRIDGE_CODES.has(code), `${code} 不在 Orca 的允許清單（會被改成 action_failed）`);
+  }
+
+  // Worker 的 handler 直接回傳失敗結果（不經過測試的橋接模擬），錯誤碼保留
+  const w = await boot();
+  const item = itemOf(w);
+  const r = await w.raw('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: '44444444-4444-4444-8444-444444444444' } });
+  assert.equal(r.ok, false);
+  assert.equal(r.dispatchError.code, 'chat_gone');
+  assert.match(r.dispatchError.message, /找不到這個聊天/);
+  // 參數錯誤是 Orca 認得的錯誤碼：照常拋出
+  await assert.rejects(w.raw('chat.dispatch', { item, target: { kind: 'new-cli', agent: 'claude', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'invalid_params');
 });

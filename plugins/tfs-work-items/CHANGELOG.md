@@ -2,6 +2,21 @@
 
 版號規則沿用本外掛既有做法：新功能或介面調整升次版號（1.x.0），修正升修訂號（1.x.y）。各版詳細說明另見 README。
 
+## 1.8.0
+
+正式版：整合 1.8.0-alpha.1（傳送至聊天、專案對應）與 1.8.0-alpha.2（AI 任務類型、自訂 Prompt、MCP 精簡／完整內容傳送模式、設定儲存順序修正），完成整合驗收。本版不新增功能，只修正驗收時發現的問題。
+
+- **修正：派送失敗的原因在 Orca 中傳不到面板**（實機驗收發現）：
+  - 根因：Orca 的外掛橋接（1.4.309 實測）只把固定幾種錯誤碼（`invalid_params`、`timeout`、`conflict`、`unavailable`…）原樣傳給面板，其他一律變成 `action_failed`，錯誤的 `data` 也不會傳過去。派送的錯誤碼 `chat_gone`、`terminal_gone`、`workspace_gone`、`mapping_changed`、`cross_project` 因此在實機都變成 `action_failed`：聊天已關閉時不會重新整理清單、對應已變更時不會重新解析、既有聊天跨專案時不會顯示「允許傳送到其他專案」。訊息文字仍會顯示，所以不易察覺。自動化測試的模擬 Host 會原樣傳遞錯誤碼，因此沒有測出來。
+  - 修正：`chat.dispatch` 遇到 Orca 不認得的錯誤碼時改以結果 `{ ok: false, dispatchError: { code, message, data } }` 回傳，面板收到後還原成錯誤再依原因處理；逾時、參數錯誤等 Orca 認得的錯誤照常拋出。
+  - 測試：單元測試與 E2E 的模擬 Host 改為與 Orca 相同（只保留允許清單內的錯誤碼、丟掉 `data`），之後同類問題會被測出來。
+- **修正：工項描述中的 emoji 與符號以 `&#128205;` 這類 HTML 實體送進 Prompt**（實機預覽發現）：完整內容模式與 `{description}` 變數的純文字轉換原本只處理 5 種實體。改為解碼數字實體與常見具名實體（單次替換，`&amp;lt;` 只解成 `&lt;`，不會變成標籤），並去掉 HTML 原始碼的縮排與多餘空行。v1.7 的「傳送給 Agent」（`tfs.launchAgent`）共用同一個轉換，一併改善。
+- **修正：切換 Orca 工作區時，「目前 Orca 專案」偶爾停在前一個專案**（回歸測試發現）：開啟設定頁或重新偵測時會讀取目前 Orca 專案（較慢），若期間切換工作區（較快），較舊的回應晚到會蓋掉新的結果。改為只採用最後一次讀取的結果。
+- **發佈**：安裝 ZIP 與 `dist` 只包含執行所需的檔案（`orca-plugin.json`、`assets`、`panel`、`worker`、README、CHANGELOG），不再包含 `test/`（模擬資料與測試程式）。不包含帳密、PAT、個人設定與快取（這些存在 Orca 的外掛儲存區與使用者資料夾，不在外掛資料夾中）。
+- **相容性**：沒有新增 Orca 權限；由 1.7.1 升級時，設定、PAT、偏好、專案自訂名稱、Orca 專案關聯與加密快取都直接沿用，新功能使用預設值（一般聊天、完整內容）。`tfs.launchAgent`、`tfs.listCurrentAgents` 保留。
+- **實機驗證**（Orca 1.4.309，以 `orca plugin dev load` 載入、`orca plugin dev request` 呼叫外掛 Worker，與面板的 `plugin.request` 走同一個橋接；讀取公司 TFS 為唯讀）：外掛 Worker 環境中找到並執行 `orca.exe`、能力偵測、Agent 清單；讀取真實工項、解析派送對應（依 Orca 專案關聯反查）、兩種傳送模式的預覽；開新的 Claude 聊天與 Codex 聊天（以「#編號 標題」命名）、傳送至既有聊天（Agent 實際回覆）、開新的 Claude CLI（內容放入、未送出）、既有聊天清單（含 Host API 1.10 的終端機 Agent）；跨專案保護、防重複、聊天已關閉的錯誤。面板以 `orca plugin shot` 在 Orca 中擷取（360px、300px）。尚未實機驗證的項目見 README「1.8.0 驗證狀態」。
+- 測試：`test/prompt-templates.test.mjs` 新增描述轉純文字；`test/chat-dispatch.test.mjs` 新增派送失敗原因通過 Orca 橋接，並改用與 Orca 相同的錯誤碼規則；`test/e2e/run-e2e.mjs` 新增「較舊的 Orca 專案讀取晚到」情境（`harness.mjs` 可模擬 Host 回應變慢）；`test/e2e/run-e2e-v180.mjs` 新增「選定的聊天已關閉」情境（面板依原因清除選擇並重新整理清單）；新增 `test/e2e/upgrade-from-v171.mjs`（以 git 取出 v1.7.1 的 Worker 產生真實的儲存與加密快取，再以目前版本開啟）；新增 `test/release-package.test.mjs` 與 `test/release/build-release.mjs`（安裝 ZIP 的檔案清單、不含測試與敏感資料、與原始碼一致）。
+
 ## 1.8.0-alpha.2
 
 第二階段（開發版）：AI 任務類型、自訂 Prompt、工項傳送模式；修正設定儲存順序。

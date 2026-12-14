@@ -73,3 +73,24 @@ test('範本保存：只留合法任務、去掉與預設相同或空白的內�
   assert.equal(eff.find((t) => t.id === 'chat').template, P.DEFAULT_TEMPLATES.chat);
   assert.deepEqual(P.sanitizeTemplates(['x']), {});
 });
+
+// v1.8.0 修正：實機預覽發現 TFS 描述中的 emoji 以數字實體（&#128205;）保存，原本只解碼 5 種實體，原樣送進 Prompt
+test('工項描述轉純文字：解碼數字與常見具名實體、不重複解碼，去掉 HTML 縮排與多餘空行', async () => {
+  const { stripHtml } = await import('../worker/index.mjs');
+  const html = '<div>【說明】</div>\n<div>&#128205; 首頁 &gt; 登入</div>\n<div>&#x1F517; 關聯工項：#147699</div>\n'
+    + '<ul>\n    <li>\n      與密碼錯誤的訊息完全相同&nbsp; \n    </li>\n\n\n\n    <li>A&amp;B&nbsp;&mdash;&nbsp;&quot;x&quot; &#39;y&#39;</li>\n</ul>'
+    + '<p>&amp;lt;script&amp;gt; 不可變成標籤</p><p>&bogus; &#0; &#xD800; &#27; &#x9B; 保持原樣</p><style>p{color:red}</style>';
+  const text = stripHtml(html);
+  assert.ok(text.includes('📍 首頁 > 登入'), text);
+  assert.ok(text.includes('🔗 關聯工項：#147699'), text);
+  assert.ok(text.includes('A&B — "x" \'y\''), text);
+  assert.ok(text.includes('&lt;script&gt; 不可變成標籤'), '&amp;lt; 只解碼一次');
+  assert.ok(text.includes('&bogus; &#0; &#xD800; &#27; &#x9B; 保持原樣'), '不認得、無效的實體與控制字元原樣保留');
+  assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(text), '沒有控制字元');
+  assert.ok(!/color:red/.test(text), 'style 內容不是文字');
+  assert.ok(!/&#\d+;/.test(text.replace('&#0;', '').replace('&#27;', '')), '沒有殘留的數字實體');
+  assert.ok(!/\n{3,}/.test(text), '連續空行只留一行');
+  assert.ok(text.split('\n').every((l) => l === l.trim()), '每行沒有前後空白');
+  assert.equal(stripHtml(''), '');
+  assert.equal(stripHtml(null), '');
+});

@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { startMockTfs, ME, PEOPLE } from '../mock-tfs.mjs';
+import { ORCA_BRIDGE_CODES } from '../../worker/chat-dispatch.mjs';
 
 const PLUGIN_DIR = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -134,7 +135,8 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
     // Host API 的終端機 Agent（v1.7 派送流程）
     hostAgents: { 'ws-shop': [{ terminalId: 'term-shop-1', title: 'Claude Code', agent: 'claude', state: 'waiting', stateStartedAt: Date.now() - 120000 }] },
     launched: [],
-    sentText: []
+    sentText: [],
+    hostDelays: {}
   };
   const persist = () => { if (storageFile) fs.writeFileSync(storageFile, JSON.stringify(Object.fromEntries(state.storage))); };
   const settings = { tfsUrl: tfs.url, project: '', apiVersion: '5.0', allowInsecureTls: false, authMode: 'pat', defaultAgent: 'claude', maxLoadedItems: 1000 };
@@ -161,6 +163,8 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       host: {
         has: (m) => ['project.list', 'workspace.list', 'workspace.readContext', 'agents.list', 'agent.launch', 'terminal.sendText', 'terminal.focus', 'terminal.list'].includes(m),
         call: async (m, p = {}) => {
+          // 模擬 Host 回應變慢（例如重新讀取 Orca 專案清單），驗證面板只採用最後一次請求的結果
+          if (state.hostDelays[m]) await new Promise((r) => setTimeout(r, state.hostDelays[m]));
           if (m === 'project.list') return { projects: ORCA_PROJECTS, truncated: false };
           if (m === 'workspace.list') return { workspaces: ORCA_WORKSPACES, truncated: false };
           if (m === 'workspace.readContext') {
@@ -244,7 +248,8 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       try {
         res.end(JSON.stringify({ ok: true, result: await h(input ?? {}, { panel: { id: 'tfs-work-items' } }) }));
       } catch (e) {
-        res.end(JSON.stringify({ ok: false, error: e.message, code: e.code }));
+        // 與 Orca 外掛橋接相同（1.4.309 實測）：只有允許清單內的錯誤碼原樣傳給面板，其他一律變成 action_failed，data 丟掉
+        res.end(JSON.stringify({ ok: false, error: e.message, code: ORCA_BRIDGE_CODES.has(e.code) ? e.code : 'action_failed' }));
       }
       return;
     }
@@ -288,6 +293,7 @@ export async function startHarness({ items = demoItems(), storageFile, delay = n
       state.workerEvents.get('workspace.changed')?.({ context: w ? { workspaceId: w.id, branch: w.branch || '', displayName: w.name, terminals: [] } : null });
     },
     restartWorker: bootWorker,
+    setHostDelay(method, ms) { if (ms) state.hostDelays[method] = ms; else delete state.hostDelays[method]; },
     orcaState: () => JSON.parse(fs.readFileSync(orcaState, 'utf8')),
     setOrcaState: (patch) => fs.writeFileSync(orcaState, JSON.stringify({ ...JSON.parse(fs.readFileSync(orcaState, 'utf8')), ...patch })),
     cacheDir: cacheRoot,

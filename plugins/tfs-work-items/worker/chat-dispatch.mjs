@@ -12,7 +12,7 @@
 //   3. 都沒有：要求使用者手動選擇（不會自動改用目前或最近的工作區）
 // 派送時 Worker 會再確認一次：目標所在的 Orca 專案與面板顯示的預期專案一致，否則拒絕（避免切換工項後誤送）。
 //
-// v1.8.0-alpha.2：任務類型與 Prompt 範本、傳送模式（MCP 精簡／完整內容），見 prompt-templates.mjs。
+// v1.8.0：任務類型與 Prompt 範本、傳送模式（MCP 精簡／完整內容），見 prompt-templates.mjs。
 //   內容一律由 Worker 依「任務＋範本（可含派送前的臨時修改）＋傳送模式」組出；面板預覽也走同一個函式（chat.preview）。
 import { worktreeSelector, projectIdOfWorktree, CliError } from './orca-cli.mjs';
 import * as Prompts from './prompt-templates.mjs';
@@ -569,7 +569,7 @@ export function createChatDispatch(orca, deps) {
     handle('chat.capabilities', (input) => capabilities(input));
     handle('chat.resolveTarget', (input) => resolveTarget(input));
     handle('chat.listExisting', (input) => listExisting(input));
-    handle('chat.dispatch', (input) => dispatch(input));
+    handle('chat.dispatch', (input) => dispatch(input).catch(dispatchFailure));
     handle('chat.mapping.list', () => mappingList());
     handle('chat.mapping.set', (input) => mappingSet(input));
     handle('chat.mapping.clear', (input) => mappingClear(input));
@@ -580,6 +580,20 @@ export function createChatDispatch(orca, deps) {
   }
 
   return { capabilities, resolveTarget, resolveMapping, listExisting, dispatch, mappingList, mappingSet, mappingClear, prefsSet, preview, settingsGet, settingsSet, register };
+}
+
+/**
+ * Orca 外掛橋接（1.4.309 實測）只把這些錯誤碼原樣傳給面板，其他一律變成 action_failed，錯誤的 data 也不會傳過去。
+ * 派送失敗時面板要依原因處理（聊天已關閉→重新整理清單、對應已變更→重新解析、跨專案→顯示允許勾選），
+ * 所以 Orca 不認得的錯誤碼改以結果 { ok: false, dispatchError: { code, message, data } } 回傳，面板收到後還原成錯誤（v1.8.0 修正）。
+ */
+export const ORCA_BRIDGE_CODES = new Set(['invalid_request', 'invalid_params', 'unknown_method', 'capability_denied', 'consent_required', 'not_permitted', 'rate_limited', 'unavailable', 'action_failed', 'cancelled', 'timeout', 'conflict', 'too_large']);
+export function dispatchFailure(e) {
+  const code = typeof e?.code === 'string' ? e.code : '';
+  if (!code || ORCA_BRIDGE_CODES.has(code)) throw e;
+  let data;
+  try { data = e.data === undefined ? undefined : JSON.parse(JSON.stringify(e.data)); } catch { data = undefined; }
+  return { ok: false, dispatchError: { code: code.slice(0, 64), message: String(e.message || e).slice(0, 4000), ...(data === undefined ? {} : { data }) } };
 }
 
 export { CliError };
