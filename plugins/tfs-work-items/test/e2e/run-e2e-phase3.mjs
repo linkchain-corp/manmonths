@@ -561,7 +561,7 @@ try {
     await page.waitFor(`document.querySelector('#perf-section .fs-toggle')`, { label: '區塊標題' });
     const expanded = (id) => page.eval(`const b = document.getElementById(${JSON.stringify(id + '-body')}); return document.querySelector('#' + ${JSON.stringify(id)} + ' .fs-toggle').getAttribute('aria-expanded') === 'true' && !b.hidden && b.offsetHeight > 0;`);
     const ids = await page.eval(`return [...document.querySelectorAll('#view-settings .form-section .fs-toggle')].map((b) => b.closest('.form-section').id);`);
-    assert.deepEqual(ids, ['conn-section', 'alias-section', 'links-section', 'dispatch-section', 'list-section', 'perf-section']);
+    assert.deepEqual(ids, ['conn-section', 'alias-section', 'links-section', 'dispatch-section', 'prompt-section', 'list-section', 'perf-section']);
     for (const id of ids) assert.ok(await expanded(id), `${id} 預設展開`);
     for (const id of ['alias-section', 'links-section', 'perf-section']) await page.click(`#${id} .fs-toggle`);
     assert.ok(!(await expanded('perf-section')));

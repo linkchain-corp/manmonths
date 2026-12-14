@@ -33,6 +33,7 @@
   let selectedItem = null;
   let chatDispatch = null;   // 工項詳情底部的「傳送至聊天」（chat-dispatch.js）
   let dispatchMap = null;    // 設定頁「聊天派送對應」
+  let promptSettings = null; // 設定頁「AI 任務與 Prompt」（v1.8.0-alpha.2）
   let listSeq = 0;              // 只採用最後一次查詢的結果
   let inflightKey = '';         // 進行中查詢的條件；條件相同時不重複送出
   let lastKey = '';             // 目前畫面上結果的查詢條件
@@ -194,6 +195,7 @@
   const detailParentsWrap = $('detail-parents-wrap');
   const chatDispatchRoot = $('chat-dispatch');
   const dispatchMapRoot = $('dispatch-map');
+  const promptSettingsRoot = $('prompt-settings');
   const btnDetailOpen = $('btn-detail-open');
   const btnDetailCopy = $('btn-detail-copy');
   const btnCloseDetail = $('btn-close-detail');
@@ -233,7 +235,7 @@
     return b;
   }
 
-  const BANNER_ICONS = { info: 'info', success: 'success', error: 'alert', warn: 'alert' };
+  const BANNER_ICONS = { info: 'info', success: 'success', error: 'alert', warn: 'alert', warning: 'alert' };
   function showBanner(msg, kind = 'info') {
     bannerText.textContent = msg;
     banner.className = `banner ${kind}`;
@@ -574,8 +576,18 @@
     return s;
   }
 
-  function populateProjectsUI(list) {
+  // sourceUrl：這份專案清單所屬的 Collection 網址（測試連線時是表單上尚未儲存的網址）
+  function populateProjectsUI(list, sourceUrl = currentTfsUrl) {
     if (!Array.isArray(list) || list.length === 0) return;
+    const nextUrl = window.TfsSettingsSave.normUrl(sourceUrl);
+    // 換成另一個 Collection 的專案清單：舊 Collection 的名稱編輯不能套用到新清單，捨棄並說明
+    if (aliasDrafts.size && aliasDraftsUrl !== null && aliasDraftsUrl !== nextUrl) {
+      const n = aliasDrafts.size;
+      aliasDrafts.clear();
+      aliasDraftsUrl = null;
+      showBanner(`專案清單已換成另一個 Collection，原本 ${n} 個尚未儲存的專案名稱編輯屬於舊的 Collection，已捨棄。`, 'warning');
+    }
+    projectsUrl = nextUrl;
     projects = list;
     ensureProjectColors(projects.map((p) => p.name));
 
@@ -3910,6 +3922,9 @@
     const keys = ['id', 'type', 'title', 'state', 'projectName', 'projectLabel', 'assignedTo', 'priority', 'iterationPath', 'areaPath', 'tags', 'webUrl'];
     const out = {};
     for (const k of keys) if (item[k] !== undefined) out[k] = item[k];
+    // v1.8.0-alpha.2：本外掛的專案自訂名稱（Prompt 變數 {projectAlias}）；projectLabel 仍是 TFS 的顯示資訊
+    const alias = findProjectByName(item.projectName)?.alias;
+    if (alias) out.projectAlias = alias;
     const desc = String(item.description || '');
     const repro = String(item.reproSteps || '');
     if (item.descriptionLoaded && desc.length + repro.length <= 40000) {
@@ -4100,6 +4115,7 @@
     renderColorSettings();
     loadLinks();
     dispatchMap?.load();
+    promptSettings?.load();
     loadCacheStats();
   }
 
@@ -4153,6 +4169,8 @@
   // 別名存在 Worker（以 Collection ID＋Project ID 對應），面板只拿來顯示與搜尋；
   // 查詢、收藏、配色、Orca 關聯與 Agent 派送一律使用原始專案名稱 p.name
   const aliasDrafts = new Map(); // projectId -> 尚未儲存的別名（'' = 還原原始名稱）
+  let aliasDraftsUrl = null;     // 名稱編輯所屬的 Collection 網址（正規化；沒有編輯時為 null）
+  let projectsUrl = '';          // 目前專案清單所屬的 Collection 網址（正規化）
   let aliasFilterMode = 'all';
   let aliasImport = null;        // { data, preview, checked:Set }
 
@@ -4234,7 +4252,11 @@
     const sync = () => {
       const v = input.value.replace(/\s+/g, ' ').trim();
       if (v === savedAlias(p)) aliasDrafts.delete(pid(p));
-      else aliasDrafts.set(pid(p), v);
+      else {
+        if (!aliasDrafts.size) aliasDraftsUrl = projectsUrl;
+        aliasDrafts.set(pid(p), v);
+      }
+      if (!aliasDrafts.size) aliasDraftsUrl = null;
       row.classList.toggle('is-dirty', aliasDrafts.has(pid(p)));
       reset.disabled = !input.value.trim();
       updateAliasActions();
@@ -4292,18 +4314,22 @@
     renderLinks();
   }
 
+  // 名稱編輯綁定編輯當時的 Collection：Worker 會比對已儲存的連線設定，不同就拒絕（不會寫到其他 Collection）
   async function saveAliasDrafts({ quiet = false } = {}) {
     if (!aliasDrafts.size) return;
     const changes = [...aliasDrafts].map(([projectId, alias]) => ({ projectId, alias }));
     btnAliasSave.disabled = true;
     try {
-      const res = await callWorker('aliases.set', { changes });
+      const res = await callWorker('aliases.set', { changes, expectedTfsUrl: aliasDraftsUrl ?? projectsUrl });
       aliasDrafts.clear();
+      aliasDraftsUrl = null;
       applyAliasProjects(res.projects);
       renderAliases();
-      if (!quiet) showBanner(res.changed ? `已更新 ${res.changed} 個專案的名稱` : '名稱沒有變更', 'success');
+      const missed = Array.isArray(res.unknown) ? res.unknown.length : 0;
+      if (missed) showBanner(`${missed} 個專案已不在目前的 Collection，名稱未儲存。`, 'warning');
+      else if (!quiet) showBanner(res.changed ? `已更新 ${res.changed} 個專案的名稱` : '名稱沒有變更', 'success');
     } catch (err) {
-      showBanner(err.message || String(err), 'error');
+      if (!quiet) showBanner(err.message || String(err), 'error');
       throw err;
     } finally {
       btnAliasSave.disabled = false;
@@ -4408,7 +4434,7 @@
     hideBanner();
     if (!String(text || '').trim()) { showBanner('請先選擇檔案或貼上 JSON 內容。', 'error'); return; }
     try {
-      const preview = await callWorker('aliases.previewImport', { data: String(text) });
+      const preview = await callWorker('aliases.previewImport', { data: String(text), expectedTfsUrl: projectsUrl });
       // 預設勾選新增的項目；已有不同名稱的項目預設不勾（保留現有），不會直接覆蓋
       const checked = new Set(preview.rows.filter((r) => r.status === 'new').map((r) => r.projectId));
       aliasImport = { data: String(text), preview, checked };
@@ -4497,7 +4523,7 @@
     // 只套用勾選的項目；已有名稱但未勾選的項目保留現有名稱
     const exclude = preview.rows.filter((r) => !checked.has(r.projectId) && r.projectId).map((r) => r.projectId);
     try {
-      const res = await callWorker('aliases.applyImport', { data, conflict: 'replace', exclude });
+      const res = await callWorker('aliases.applyImport', { data, conflict: 'replace', exclude, expectedTfsUrl: projectsUrl });
       // 匯入的項目以匯入結果為準，捨棄這些專案尚未儲存的編輯
       for (const r of preview.rows) if (checked.has(r.projectId)) aliasDrafts.delete(r.projectId);
       closeAliasIo();
@@ -4537,7 +4563,7 @@
       renderAliases();
     });
     btnAliasSave.addEventListener('click', () => saveAliasDrafts().catch(() => {}));
-    btnAliasDiscard.addEventListener('click', () => { aliasDrafts.clear(); renderAliases(); });
+    btnAliasDiscard.addEventListener('click', () => { aliasDrafts.clear(); aliasDraftsUrl = null; renderAliases(); });
     btnAliasImport.addEventListener('click', openAliasImport);
     btnAliasExport.addEventListener('click', openAliasExport);
   }
@@ -4663,7 +4689,7 @@
           authMode: cfgAuthMode.value,
           ...(cfgPat.value.trim() ? { pat: cfgPat.value.trim() } : {})
         });
-        populateProjectsUI(res.projects || []);
+        populateProjectsUI(res.projects || [], cfgUrl.value);
         setStatus('connected');
         const count = (res.projects || []).length;
         let authNote = '';
@@ -4693,32 +4719,47 @@
       }
     });
 
+    // 儲存順序見 settings-save.js：連線設定 → Prompt 範本 → 專案名稱（依賴連線）。部分失敗時保留未儲存的資料
     btnSaveSettings.addEventListener('click', async () => {
       hideBanner();
       btnSaveSettings.disabled = true;
       btnSaveSettings.textContent = '儲存中…';
+      const prevUrl = window.TfsSettingsSave.normUrl(currentTfsUrl);
+      const projectToSave = settingsCombo.commit();
       try {
-        // 專案名稱有未儲存的編輯時一併儲存
-        if (aliasDrafts.size) await saveAliasDrafts({ quiet: true });
-        const projectToSave = settingsCombo.commit();
-        await callWorker('tfs.saveConfig', {
-          tfsUrl: cfgUrl.value,
-          project: projectToSave,
-          apiVersion: cfgApiVersion.value,
-          allowInsecureTls: cfgInsecureTls.checked,
-          defaultAgent: cfgAgent.value,
-          // 留空代表用預設值；超出 50–5000 的數字由 worker 夾回範圍
-          ...(cfgMaxItems.value.trim() === '' ? {} : { maxLoadedItems: Number(cfgMaxItems.value) }),
-          // 效能與快取（留空用預設值，超出範圍由 worker 夾回）
-          cacheEnabled: cfgCacheEnabled.checked,
-          backgroundRefresh: cfgBgRefresh.checked,
-          autoRefreshMinutes: Number(cfgAutoRefresh.value) || 0,
-          ...(cfgCacheTtl.value.trim() === '' ? {} : { cacheTtlDays: Number(cfgCacheTtl.value) }),
-          ...(cfgCacheMax.value.trim() === '' ? {} : { cacheMaxMB: Number(cfgCacheMax.value) }),
-          ...(cfgPageSize.value.trim() === '' ? {} : { pageSize: Number(cfgPageSize.value) }),
-          authMode: cfgAuthMode.value,
-          ...(cfgPat.value.trim() ? { pat: cfgPat.value.trim() } : {})
+        const res = await window.TfsSettingsSave.run({
+          saveConnection: () => callWorker('tfs.saveConfig', {
+            tfsUrl: cfgUrl.value,
+            project: projectToSave,
+            apiVersion: cfgApiVersion.value,
+            allowInsecureTls: cfgInsecureTls.checked,
+            defaultAgent: cfgAgent.value,
+            // 留空代表用預設值；超出 50–5000 的數字由 worker 夾回範圍
+            ...(cfgMaxItems.value.trim() === '' ? {} : { maxLoadedItems: Number(cfgMaxItems.value) }),
+            // 效能與快取（留空用預設值，超出範圍由 worker 夾回）
+            cacheEnabled: cfgCacheEnabled.checked,
+            backgroundRefresh: cfgBgRefresh.checked,
+            autoRefreshMinutes: Number(cfgAutoRefresh.value) || 0,
+            ...(cfgCacheTtl.value.trim() === '' ? {} : { cacheTtlDays: Number(cfgCacheTtl.value) }),
+            ...(cfgCacheMax.value.trim() === '' ? {} : { cacheMaxMB: Number(cfgCacheMax.value) }),
+            ...(cfgPageSize.value.trim() === '' ? {} : { pageSize: Number(cfgPageSize.value) }),
+            authMode: cfgAuthMode.value,
+            ...(cfgPat.value.trim() ? { pat: cfgPat.value.trim() } : {})
+          }),
+          savePrompts: promptSettings?.isDirty() ? () => promptSettings.save() : null,
+          aliases: aliasDrafts.size ? {
+            count: aliasDrafts.size,
+            draftUrl: aliasDraftsUrl ?? projectsUrl,
+            savedUrl: () => cfgUrl.value,
+            save: () => saveAliasDrafts({ quiet: true }),
+            discard: () => { aliasDrafts.clear(); aliasDraftsUrl = null; renderAliases(); }
+          } : null
         });
+        if (!res.connectionSaved) {
+          expandSection('conn-section'); // 儲存錯誤多半與連線設定有關
+          showBanner(res.messages.join(' '), 'error');
+          return;
+        }
         const prevDefault = defaultProject;
         defaultProject = projectToSave || '';
         // 預設專案變更時，清單改查新的預設專案（與第一階段相同）；沒變更時保留目前條件
@@ -4730,10 +4771,19 @@
         }
         await loadConfigIntoForm().catch(() => {}); // 取得夾回範圍後的設定值
         updateFilterButtons();
+        if (window.TfsSettingsSave.normUrl(currentTfsUrl) !== prevUrl) dispatchMap?.load(); // 派送對應依 Collection 分開
+        if (res.steps.prompts.status === 'ok') chatDispatch?.reloadSettings?.();
+        if (!res.ok) {
+          // 部分失敗：留在設定頁，未儲存的資料保留在表單中
+          if (res.steps.aliases.status === 'error') { expandSection('alias-section'); renderAliases(); }
+          if (res.steps.prompts.status === 'error') expandSection('prompt-section');
+          showBanner(res.messages.join(' '), 'error');
+          return;
+        }
         showView('list');
         await refreshWorkItems({ force: true });
+        if (res.messages.length) showBanner(res.messages.join(' '), 'warning');
       } catch (err) {
-        expandSection('conn-section'); // 儲存錯誤多半與連線設定有關
         showBanner(err.message || String(err), 'error');
       } finally {
         btnSaveSettings.disabled = false;
@@ -4988,7 +5038,12 @@
       });
     }
     if (window.TfsChatDispatch && dispatchMapRoot) {
-      dispatchMap = window.TfsChatDispatch.createMappingSettings({ root: dispatchMapRoot, callWorker, getTfsProjects: () => projects.map((p) => p.name) });
+      // 設定頁改了 Collection 網址但尚未儲存時，Worker 會拒絕修改派送對應（避免寫到舊的 Collection）
+      dispatchMap = window.TfsChatDispatch.createMappingSettings({ root: dispatchMapRoot, callWorker, getTfsProjects: () => projects.map((p) => p.name), getExpectedTfsUrl: () => cfgUrl.value });
+    }
+    if (window.TfsChatDispatch && promptSettingsRoot) {
+      promptSettings = window.TfsChatDispatch.createPromptSettings({ root: promptSettingsRoot, callWorker });
+      promptSettings.load(); // 首次安裝直接顯示設定頁（不經過 openSettings），範本也要能一起設定
     }
 
     setupEvents();

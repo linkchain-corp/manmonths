@@ -332,6 +332,12 @@
           <div id="dispatch-map" class="cd-map"></div>
         </div>
 
+        <div id="prompt-section" class="form-section">
+          <h3 class="form-section-title">AI 任務與 Prompt</h3>
+          <div class="hint">傳送至聊天時可選擇任務類型（一般聊天、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃），每種任務使用這裡的 Prompt 範本；派送前可展開「Prompt」預覽並臨時修改（不影響範本）。修改後請按下方「儲存設定」。</div>
+          <div id="prompt-settings" class="ps"></div>
+        </div>
+
         <div id="list-section" class="form-section">
           <h3 class="form-section-title">清單與 Agent</h3>
           <div class="field">
@@ -543,6 +549,7 @@
   <script src="media.js"></script>
   <script src="image-viewer.js"></script>
   <script src="detail-view.js"></script>
+  <script src="settings-save.js"></script>
   <script src="chat-dispatch.js"></script>
   <script src="panel.js"></script>
 </body>

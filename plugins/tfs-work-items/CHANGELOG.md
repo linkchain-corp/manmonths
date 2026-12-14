@@ -2,6 +2,33 @@
 
 版號規則沿用本外掛既有做法：新功能或介面調整升次版號（1.x.0），修正升修訂號（1.x.y）。各版詳細說明另見 README。
 
+## 1.8.0-alpha.2
+
+第二階段（開發版）：AI 任務類型、自訂 Prompt、工項傳送模式；修正設定儲存順序。
+
+- **修正：設定儲存順序**（alpha.1 `panel.js` 先存專案名稱、再存連線設定）：
+  - 根因：專案名稱（別名）寫入時，Worker 以「已儲存」的連線設定判斷 Collection 與專案清單。先存名稱時，首次安裝必定失敗（還沒有連線設定），整個儲存中斷；改了 Collection 時，名稱會依舊的連線設定寫入；名稱寫入失敗時連線設定也沒有儲存。
+  - 改為依序儲存：連線設定（含清單、效能等一般設定）→ AI 任務 Prompt 與預設傳送模式 → 專案名稱（依賴連線）。順序邏輯獨立成 `panel/settings-save.js`，可單獨測試。
+  - 首次安裝：連線、專案名稱與 Prompt 範本可在同一次「儲存設定」完成。
+  - 修改 Collection：名稱編輯記住所屬的 Collection；與剛儲存的 Collection 不同時不寫入（捨棄並以橫幅說明）。測試連線改載入其他 Collection 的專案清單時，舊的名稱編輯也會捨棄並說明。Worker 另外檢查 `expectedTfsUrl`（`aliases.set`、`aliases.previewImport`、`aliases.applyImport`、`chat.mapping.set`、`chat.mapping.clear`），與已儲存的 Collection 不同就以 `collection_changed` 拒絕；不帶此參數的舊呼叫方式仍可使用。
+  - 部分儲存失敗：連線設定儲存失敗時其他設定都不寫入、全部保留；連線已儲存但 Prompt 或專案名稱失敗時，留在設定頁，失敗的部分保留未儲存的資料並說明，可再按一次儲存。
+  - 專案名稱寫入時，已不在目前 Collection 的專案改為提示（原本靜默略過）。
+  - 首次安裝直接顯示設定頁時，「AI 任務與 Prompt」區塊也會載入。
+  - 橫幅新增 `warning` 樣式（alpha.1 派送區的切換工項通知使用了未定義的樣式）。
+- **AI 任務類型**：一般聊天（預設）、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃。四種聊天派送方式（新聊天、Claude CLI、Codex CLI、既有聊天／終端機 Agent）都適用。
+- **自訂 Prompt**：
+  - 每種任務有簡短的預設 Prompt；設定頁「AI 任務與 Prompt」可修改、還原預設，隨「儲存設定」保存（`chatDispatch.v1.settings.templates`，只保存與預設不同的內容，最多 2000 字）。
+  - 變數：`{id}`、`{title}`、`{project}`（原始專案名稱）、`{projectAlias}`（本外掛的專案自訂名稱，未設定時用面板顯示的專案名稱）、`{url}`、`{description}`（純文字，最多 3000 字）、`{type}`。只替換一次（標題或描述中的「{title}」等文字不會再被替換）；不認得的變數原樣送出並在預覽提示。
+  - 派送區可展開「Prompt」：臨時修改這次的 Prompt（不影響範本；切換工項或任務時還原），並預覽實際傳送的內容（字數、聊天多行或終端機單行）。預覽由 Worker 的 `chat.preview` 產生，與送出使用同一個組合函式。Prompt 空白時不能傳送。Ctrl+Enter 可直接傳送。
+- **工項傳送模式**：
+  - 完整內容（預設）：Prompt ＋ 工項詳細資訊（編號、標題、專案、上層、狀態、指派、優先順序、連結、說明）。
+  - MCP 精簡：Prompt ＋ 編號、標題與連結，請 Agent 用 TFS MCP 讀取內容；並請 Agent 讀不到時先回報，不要自行猜測。不向 TFS 讀取描述與上層路徑（範本用到 `{description}` 時例外）。
+  - 不假設 Agent 已安裝 TFS MCP：預設為完整內容；選 MCP 精簡時派送區顯示提示。
+  - 設定頁可選預設傳送模式；派送區記住上次的任務與傳送模式。變更預設傳送模式並儲存時，派送區記住的模式也改為新的預設，立即生效。
+- **介面**：派送區多一行「任務 ▾｜完整內容／MCP 精簡｜Prompt ▸」，Prompt 區預設收合；延續 alpha.1 的設計、深淺主題與窄側欄（340px 以下任務選單獨佔一行）。跨專案確認、防重複派送（同一工項同一對象 4 秒內不重送）與錯誤處理不變。傳送結果在非預設任務、MCP 精簡或臨時 Prompt 時附註。
+- **相容性**：終端機內容仍為單行、只放進輸入框；`tfs.launchAgent`、`tfs.listCurrentAgents` 不變。一般聊天＋完整內容的內容與 alpha.1 相近（Prompt 改放在最前面）。沒有新增 Orca 權限。
+- 測試：新增 `test/prompt-templates.test.mjs`（任務、變數、兩種模式、範本保存）、`test/settings-save.test.mjs`（儲存順序、首次安裝、部分失敗、修改 Collection；Worker 首次安裝與 Collection 保護）；`test/chat-dispatch.test.mjs` 新增 Prompt 設定、預覽＝送出、四種派送 × 兩種模式、MCP 不讀 TFS；新增 `test/e2e/run-e2e-v180a2.mjs`（首次安裝、修改 Collection、任務、Prompt、兩種模式、四種派送、防重複、記住選擇、設定頁、主題與寬度）。`run-e2e-v180.mjs` 的派送區高度上限配合多一行調整為 190px；`run-e2e-phase3.mjs` 的設定頁區塊清單加入「AI 任務與 Prompt」。
+
 ## 1.8.0-alpha.1
 
 第一階段（開發版）：工項「傳送至聊天」。原本的「傳送給 Agent」改為「傳送至聊天」，可開新的聊天、新的 Claude／Codex CLI，或傳送到既有聊天；支援 TFS 專案對應 Orca 專案。

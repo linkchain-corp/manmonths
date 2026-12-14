@@ -14,7 +14,7 @@ import { createOrcaCli } from './orca-cli.mjs';
 import { createChatDispatch } from './chat-dispatch.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
-export const PLUGIN_VERSION = '1.8.0-alpha.1';
+export const PLUGIN_VERSION = '1.8.0-alpha.2';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
@@ -1139,6 +1139,7 @@ export default function activate(orca) {
     windowsAuthFailedAt.clear();
     clearMetaCache();
     verified.clear();
+    briefCache.clear();
     blobs.clear();
     blobJobs.clear();
     links.invalidate();
@@ -1161,6 +1162,7 @@ export default function activate(orca) {
     blobs.clear();
     blobJobs.clear();
     clearMetaCache();
+    briefCache.clear();
     await orca.secrets.delete(SECRET_PAT_KEY);
     post('tfs.cacheReset', { reason: 'logout' });
     return { ok: true };
@@ -1235,14 +1237,21 @@ export default function activate(orca) {
     if (!s.entries.length) return projects.map((p) => ({ ...p, alias: '' }));
     return Aliases.applyAliases(projects, s, await currentCollection(cfg, opts));
   }
-  async function aliasContext() {
+  // expectedTfsUrl：面板編輯別名時專案清單所屬的 Collection 網址。與已儲存的連線設定不同時拒絕，
+  // 避免設定頁改了 Collection（或還沒儲存）時把舊 Collection 的別名寫進新的 Collection。
+  async function aliasContext(input = {}) {
     const cfg = await ctx();
+    if (!cfg.tfsUrl) throw makeError('尚未儲存 TFS 連線設定，請先儲存連線設定。', 'not_configured');
+    if (input.expectedTfsUrl !== undefined && input.expectedTfsUrl !== null &&
+        Aliases.normalizeCollectionUrl(normalizeBaseUrl(input.expectedTfsUrl)) !== Aliases.normalizeCollectionUrl(cfg.tfsUrl)) {
+      throw makeError('這些專案名稱屬於其他 Collection（與已儲存的連線設定不同），未寫入。請先按「儲存設定」儲存連線設定，或重新載入專案清單後再編輯。', 'collection_changed');
+    }
     const { projects } = await fetchProjectsCatalog(cfg, false);
     return { cfg, projects, coll: await currentCollection(cfg) };
   }
 
   handle('aliases.set', async (input = {}) => {
-    const { cfg, projects, coll } = await aliasContext();
+    const { cfg, projects, coll } = await aliasContext(input);
     const res = await updateAliasStore((s) => Aliases.setAliases(s, coll, projects, input.changes));
     return { ...res, projects: await withAliases(cfg, projects) };
   });
@@ -1253,7 +1262,7 @@ export default function activate(orca) {
   });
 
   handle('aliases.previewImport', async (input = {}) => {
-    const { projects, coll } = await aliasContext();
+    const { projects, coll } = await aliasContext(input);
     try {
       return Aliases.previewImport(await readAliasStore(), coll, projects, input.data);
     } catch (e) {
@@ -1262,7 +1271,7 @@ export default function activate(orca) {
   });
 
   handle('aliases.applyImport', async (input = {}) => {
-    const { cfg, projects, coll } = await aliasContext();
+    const { cfg, projects, coll } = await aliasContext(input);
     let res;
     try {
       res = await updateAliasStore((s) => Aliases.applyImport(s, coll, projects, input.data, {
@@ -2220,23 +2229,6 @@ export default function activate(orca) {
     ].filter(Boolean).join('；').slice(0, 4000);
   }
 
-  // 聊天用：多行內容（聊天會直接送出，不經過終端機輸入框）
-  function chatMessageOf(input, b) {
-    const desc = b.cleanDesc.replace(/\n{3,}/g, '\n\n').trim();
-    const lines = [
-      `請協助處理 Azure DevOps ${input.type || 'Task'} #${input.id}：${input.title || ''}`,
-      '',
-      b.projPart || input.projectName ? `- 專案：${b.projPart || input.projectName}` : '',
-      b.ancestorText ? `- 上層：${b.ancestorText}` : '',
-      input.state ? `- 狀態：${input.state}` : '',
-      input.assignedTo ? `- 指派：${String(input.assignedTo).slice(0, 80)}` : '',
-      input.webUrl && /^https?:\/\//i.test(input.webUrl) ? `- 連結：${input.webUrl}` : ''
-    ].filter((l, i) => l !== '' || i === 1);
-    if (desc) lines.push('', '說明：', desc.length > 3000 ? `${desc.slice(0, 3000)}…（以下省略，請以工項原文為準）` : desc);
-    lines.push('', '請先閱讀並理解以上工項，等我確認後再開始動手。');
-    return lines.join('\n').slice(0, 6000);
-  }
-
   // 開新的 CLI（v1.7 流程）：不帶 prompt 啟動（帶 prompt 時 Orca 會自動送出），待 CLI 就緒後只輸入文字、不按 Enter
   async function launchCliWithDraft({ workspaceId, agent, text }) {
     const res = await orca.host.call('agent.launch', { workspaceId, agent });
@@ -2250,15 +2242,28 @@ export default function activate(orca) {
   }
 
   // v1.8.0：傳送至聊天（新聊天、新 Claude／Codex CLI、既有聊天）。舊的 tfs.launchAgent 保留不變
+  const briefCache = new Map();
   const chat = createChatDispatch(orca, {
     cli: orcaCli,
     getTfsUrl: async () => (await loadConfig(orca)).tfsUrl,
     links,
-    buildBrief: async (input) => {
+    loadBrief: async (raw, { detail = true } = {}) => {
+      // 有自訂名稱時，工項資訊的「專案」以自訂名稱顯示（原始名稱放括號）
+      const input = raw.projectAlias ? { ...raw, projectLabel: String(raw.projectAlias) } : raw;
+      if (!detail) {
+        const projPart = input.projectLabel && input.projectLabel !== input.projectName ? `${input.projectLabel} (${input.projectName})` : '';
+        return { cleanDesc: '', projPart, ancestorText: '' };
+      }
+      // 預覽與送出常在幾秒內連續呼叫：同一工項的描述與上層路徑短暫重複使用，避免重複呼叫 TFS。
+      // 依 Collection 與登入身分分開（換帳號或換 Collection 不會用到前一身分的內容）
       const cfg = await ctx();
-      const b = await buildWorkItemBrief(cfg, input);
-      const title = `#${input.id} ${String(input.title || '').replace(/\s+/g, ' ')}`.slice(0, 60);
-      return { chat: chatMessageOf(input, b), terminal: terminalDraftOf(input, b), title };
+      const key = `${urlKey(cfg.tfsUrl)}|${cfg.idKey || cfg.authMode}|${input.id}|${input.descriptionLoaded ? 1 : 0}|${String(input.description || '').length}|${String(input.reproSteps || '').length}|${input.projectLabel || ''}`;
+      const hit = briefCache.get(key);
+      if (hit && Date.now() - hit.at < 60000) return hit.brief;
+      const brief = await buildWorkItemBrief(cfg, input);
+      briefCache.set(key, { at: Date.now(), brief });
+      if (briefCache.size > 50) briefCache.delete(briefCache.keys().next().value);
+      return brief;
     },
     launchCli: launchCliWithDraft,
     sendTerminal: ({ terminalId, text }) => sendTextToTerminal(orca, terminalId, text),

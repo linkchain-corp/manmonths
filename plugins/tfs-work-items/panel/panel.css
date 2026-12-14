@@ -664,6 +664,8 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .banner.error .banner-icon { color: var(--bad); }
 .banner.success { border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: color-mix(in srgb, var(--ok) 8%, var(--bg)); }
 .banner.success .banner-icon { color: var(--ok); }
+.banner.warn, .banner.warning { border-color: color-mix(in srgb, var(--warn) 50%, transparent); background: color-mix(in srgb, var(--warn) 9%, var(--bg)); }
+.banner.warn .banner-icon, .banner.warning .banner-icon { color: var(--warn); }
 .banner.warn { border-color: color-mix(in srgb, var(--warn) 50%, transparent); background: color-mix(in srgb, var(--warn) 9%, var(--bg)); }
 .banner.warn .banner-icon { color: var(--warn); }
 
@@ -1656,6 +1658,47 @@ html.light .cd-pop { box-shadow: 0 10px 28px rgba(31, 35, 40, .16); }
 .cd-map-add { padding-top: 6px; border-top: 1px dashed var(--line-soft); }
 .cd-map-error { font-size: 11.5px; color: var(--bad); }
 
+/* v1.8.0-alpha.2：任務、傳送模式與 Prompt */
+.cd-task { flex: 1 1 110px; min-width: 0; }
+.cd-sendmode { flex: none; height: 28px; }
+.cd-sendmode button { padding: 0 8px; font-size: 11.5px; white-space: nowrap; }
+.cd-prompt-toggle { flex: none; gap: 3px; padding: 0 6px; color: var(--sub); }
+.cd-prompt-toggle .cd-chev { width: 12px; height: 12px; transition: transform .15s ease; }
+.cd-prompt-toggle.is-open .cd-chev { transform: rotate(90deg); }
+.cd-prompt-toggle.is-edited { color: var(--fg); }
+.cd-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
+.cd-mcp-note { display: flex; align-items: flex-start; gap: 5px; font-size: 11.5px; line-height: 1.4; color: var(--muted); }
+.cd-mcp-note .ic { flex: none; width: 13px; height: 13px; margin-top: 1px; color: var(--info); }
+.cd-prompt { display: flex; flex-direction: column; gap: 5px; padding: 7px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: color-mix(in srgb, var(--fg) 3%, var(--bg)); }
+.cd-prompt-input { width: 100%; min-height: 54px; max-height: 160px; resize: vertical; font: inherit; font-size: 12px; line-height: 1.45; }
+.cd-prompt-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cd-prompt-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.cd-prompt-note.is-edited { color: var(--warn); }
+.cd-preview-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.cd-preview-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.cd-preview-meta.is-warn { color: var(--warn); }
+.cd-preview {
+  margin: 0; max-height: 150px; overflow: auto; padding: 6px 8px; border-radius: var(--radius);
+  background: var(--field-bg, var(--bg)); border: 1px solid var(--line-soft);
+  font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--sub);
+}
+.cd-preview.is-loading { opacity: .55; }
+.cd-preview:empty { display: none; }
+
+/* 設定頁：AI 任務與 Prompt */
+.ps { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.ps-mode { align-self: flex-start; }
+.ps-template { width: 100%; min-height: 76px; resize: vertical; font: inherit; font-size: 12.5px; line-height: 1.45; margin-top: 6px; }
+.ps-tools { justify-content: space-between; }
+.ps-info.is-dirty { color: var(--warn); }
+.ps-vars { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.ps-var {
+  padding: 1px 6px; border: 1px solid var(--line-soft); border-radius: 4px; background: var(--acc); color: var(--sub);
+  font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 11px; cursor: pointer;
+}
+.ps-var:hover { color: var(--fg); background: var(--hover); }
+.ps-var:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
 /* 窄側欄：Agent 與按鈕換到下一行 */
 @media (max-width: 360px) {
   .cd-row { flex-wrap: wrap; }
@@ -1665,5 +1708,9 @@ html.light .cd-pop { box-shadow: 0 10px 28px rgba(31, 35, 40, .16); }
   .cd-target-src { display: none; }
   .cd-map-row { grid-template-columns: minmax(0, 1fr) auto; }
   .cd-map-row .cd-map-arrow { display: none; }
+  .cd-task-row { flex-wrap: wrap; }
+  .cd-task { flex: 1 1 100%; }
+  .cd-sendmode { flex: 1 1 auto; }
+  .cd-sendmode button { flex: 1 1 0; padding: 0 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .cd-spin { animation: none; } }

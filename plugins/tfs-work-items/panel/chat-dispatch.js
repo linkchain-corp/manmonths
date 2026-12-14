@@ -9,6 +9,11 @@
  *   - 送出時帶工項編號與預期的 Orca 專案；Worker 再確認一次，不同就拒絕
  *   - 結果回來時若已切換到其他工項，只以橫幅通知，不改動目前工項的派送區
  * 防重複：同一工項傳送中時停用按鈕；每次點擊帶唯一的 requestId，Worker 端另有防重複。
+ *
+ * v1.8.0-alpha.2：任務類型（一般聊天、功能開發…）、傳送模式（完整內容／MCP 精簡）與 Prompt。
+ *   - 任務與傳送模式記在 Worker（chat.prefs.set），下次開啟沿用。
+ *   - 「Prompt」可展開：臨時修改這次的範本（只對目前工項有效，切換工項或任務即還原），並預覽實際送出的內容。
+ *     預覽由 Worker 的 chat.preview 產生，與送出時使用同一個組合函式。
  */
 (function () {
   'use strict';
@@ -56,7 +61,8 @@
       item: null, seq: 0, caps: null, capsLoading: null,
       target: null, sel: null,         // 新聊天／新 CLI 的專案與工作區
       chats: null, chatsLoading: false, chatSel: null, scope: 'project', query: '',
-      mode: '', agent: '', busy: new Set(), allowCross: false, popOpen: ''
+      mode: '', agent: '', busy: new Set(), allowCross: false, popOpen: '',
+      task: '', sendMode: '', promptDraft: null, promptOpen: false, preview: null, previewSeq: 0
     };
 
     // ---------------------------------------------------------------- DOM
@@ -99,13 +105,55 @@
     const crossText = el('span', '', '允許傳送到其他專案');
     crossWrap.append(crossBox, crossText);
 
+    // 任務、傳送模式、Prompt（可展開）
+    const taskRow = el('div', 'cd-row cd-task-row');
+    const taskSel = el('select', 'control cd-task');
+    taskSel.setAttribute('aria-label', 'AI 任務類型');
+    taskSel.title = 'AI 任務類型（可在設定頁修改各任務的 Prompt）';
+    const modeSeg = el('div', 'seg cd-sendmode');
+    modeSeg.setAttribute('role', 'group');
+    modeSeg.setAttribute('aria-label', '工項傳送模式');
+    const btnPrompt = el('button', 'btn btn-sm btn-ghost cd-prompt-toggle');
+    btnPrompt.type = 'button';
+    btnPrompt.setAttribute('aria-expanded', 'false');
+    btnPrompt.title = '預覽或臨時修改這次的 Prompt';
+    const promptLabel = el('span', '', 'Prompt');
+    const promptDot = el('span', 'cd-dot hidden');
+    promptDot.title = '已臨時修改';
+    btnPrompt.append(icon('chevron-right', 'cd-chev'), promptLabel, promptDot);
+    taskRow.append(taskSel, modeSeg, btnPrompt);
+
+    const promptBox = el('div', 'cd-prompt hidden');
+    promptBox.id = `cd-prompt-${Math.random().toString(36).slice(2, 8)}`;
+    btnPrompt.setAttribute('aria-controls', promptBox.id);
+    const promptInput = el('textarea', 'control cd-prompt-input');
+    promptInput.rows = 3;
+    promptInput.spellcheck = false;
+    promptInput.setAttribute('aria-label', '這次傳送的 Prompt（臨時修改，不影響範本）');
+    const promptTools = el('div', 'cd-prompt-tools');
+    const promptNote = el('span', 'cd-prompt-note hint');
+    const btnPromptReset = el('button', 'btn btn-sm btn-ghost', '還原範本');
+    btnPromptReset.type = 'button';
+    btnPromptReset.title = '放棄臨時修改，改回設定頁的範本';
+    promptTools.append(promptNote, el('span', 'cd-grow'), btnPromptReset);
+    const previewHead = el('div', 'cd-preview-head');
+    const previewTitle = el('span', 'cd-label', '實際傳送內容');
+    const previewMeta = el('span', 'cd-preview-meta hint');
+    previewHead.append(previewTitle, previewMeta);
+    const previewBody = el('pre', 'cd-preview');
+    previewBody.setAttribute('aria-live', 'polite');
+    promptBox.append(promptInput, promptTools, previewHead, previewBody);
+
+    const mcpNote = el('div', 'cd-mcp-note hidden');
+    mcpNote.append(icon('info'), el('span', '', 'MCP 精簡模式需要 Agent 已安裝 TFS MCP；未安裝請改用「完整內容」。'));
+
     const status = el('div', 'cd-status');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
 
     const pop = el('div', 'cd-pop hidden');
     pop.setAttribute('role', 'dialog');
-    root.append(head, row, targetBtn, crossWrap, status, pop);
+    root.append(head, row, targetBtn, taskRow, mcpNote, promptBox, crossWrap, status, pop);
 
     // ---------------------------------------------------------------- 狀態顯示
     function setStatus(kind, text) {
@@ -152,6 +200,103 @@
       if (S.agent) agentSel.value = S.agent;
     }
 
+    function tasks() { return S.caps?.tasks || []; }
+    function currentTask() { return tasks().find((t) => t.id === S.task) || null; }
+    function chooseTaskAndMode() {
+      const p = S.caps?.prefs || {};
+      const ids = tasks().map((t) => t.id);
+      S.task = ids.includes(S.task) ? S.task : ids.includes(p.task) ? p.task : (S.caps?.defaultTask && ids.includes(S.caps.defaultTask) ? S.caps.defaultTask : ids[0] || '');
+      const modes = (S.caps?.sendModes || []).map((m) => m.id);
+      S.sendMode = modes.includes(S.sendMode) ? S.sendMode : modes.includes(p.sendMode) ? p.sendMode : (S.caps?.defaultSendMode || modes[0] || '');
+    }
+    const promptText = () => (S.promptDraft !== null ? S.promptDraft : currentTask()?.template || '');
+    const promptEdited = () => S.promptDraft !== null && S.promptDraft !== (currentTask()?.template || '');
+    const isTerminalSurface = () => ['new-cli', 'terminal'].includes(modeKind());
+
+    function renderTaskRow() {
+      if (taskSel.options.length !== tasks().length || [...taskSel.options].some((o, i) => o.value !== tasks()[i].id)) {
+        taskSel.textContent = '';
+        for (const t of tasks()) {
+          const op = el('option', '', t.label);
+          op.value = t.id;
+          taskSel.appendChild(op);
+        }
+      }
+      taskSel.value = S.task;
+      taskSel.disabled = !tasks().length;
+      if (modeSeg.childElementCount !== (S.caps?.sendModes || []).length) {
+        modeSeg.textContent = '';
+        for (const m of S.caps?.sendModes || []) {
+          const b = el('button', '', m.label);
+          b.type = 'button';
+          b.dataset.mode = m.id;
+          b.title = m.hint || '';
+          modeSeg.appendChild(b);
+        }
+      }
+      for (const b of modeSeg.querySelectorAll('button')) {
+        const on = b.dataset.mode === S.sendMode;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', String(on));
+      }
+      mcpNote.classList.toggle('hidden', S.sendMode !== 'mcp');
+      const edited = promptEdited();
+      promptDot.classList.toggle('hidden', !edited);
+      btnPrompt.setAttribute('aria-expanded', String(S.promptOpen));
+      btnPrompt.classList.toggle('is-open', S.promptOpen);
+      btnPrompt.classList.toggle('is-edited', edited);
+      promptBox.classList.toggle('hidden', !S.promptOpen);
+      if (S.promptOpen) {
+        if (document.activeElement !== promptInput && promptInput.value !== promptText()) promptInput.value = promptText();
+        btnPromptReset.disabled = !edited;
+        promptNote.textContent = edited ? '已臨時修改（只用於這次傳送，不影響範本）' : `使用「${currentTask()?.label || ''}」範本${currentTask() && !currentTask().isDefault ? '（已自訂）' : ''}`;
+        promptNote.classList.toggle('is-edited', edited);
+      }
+    }
+
+    // ---------------------------------------------------------------- 預覽
+    let previewTimer = 0;
+    function schedulePreview(delay = 250) {
+      clearTimeout(previewTimer);
+      if (!S.promptOpen || !S.item) return;
+      previewTimer = setTimeout(loadPreview, delay);
+    }
+    async function loadPreview() {
+      if (!S.promptOpen || !S.item || !S.caps?.tasks) return;
+      const seq = ++S.previewSeq;
+      const itemSeq = S.seq;
+      const text = promptText();
+      previewMeta.textContent = '更新中…';
+      previewBody.classList.add('is-loading');
+      if (!text.trim()) {
+        previewBody.classList.remove('is-loading');
+        previewBody.textContent = '';
+        previewMeta.textContent = 'Prompt 不可空白';
+        return;
+      }
+      try {
+        const r = await callWorker('chat.preview', {
+          item: payloadOf(latest(S.item)), task: S.task, sendMode: S.sendMode,
+          ...(S.promptDraft !== null ? { promptTemplate: S.promptDraft } : {})
+        });
+        if (seq !== S.previewSeq || itemSeq !== S.seq) return;
+        S.preview = r;
+        const body = isTerminalSurface() ? r.terminal : r.chat;
+        previewBody.textContent = body;
+        const parts = [`${Array.from(body).length} 字`, isTerminalSurface() ? '終端機：單行、只放進輸入框' : '聊天：多行'];
+        if (r.unknown?.length) parts.push(`不認得的變數：${r.unknown.map((k) => `{${k}}`).join('、')}（會原樣送出）`);
+        previewMeta.textContent = parts.join(' · ');
+        previewMeta.classList.toggle('is-warn', Boolean(r.unknown?.length));
+      } catch (e) {
+        if (seq !== S.previewSeq) return;
+        previewBody.textContent = '';
+        previewMeta.textContent = `無法產生預覽：${e.message || e}`;
+        previewMeta.classList.add('is-warn');
+      } finally {
+        if (seq === S.previewSeq) previewBody.classList.remove('is-loading');
+      }
+    }
+
     function chooseInitialMode() {
       const p = S.caps?.prefs || {};
       const avail = (S.caps?.options || []).filter((o) => o.available).map(optionKey);
@@ -159,6 +304,7 @@
       S.mode = avail.includes(S.mode) ? S.mode : avail.includes(pref) ? pref : avail[0] || '';
       const agents = (S.caps?.chatAgents || []).map((a) => a.id);
       S.agent = agents.includes(S.agent) ? S.agent : agents.includes(p.chatAgent) ? p.chatAgent : (S.caps?.defaultAgent || agents[0] || '');
+      chooseTaskAndMode();
     }
 
     function projectName(projectId) {
@@ -218,9 +364,11 @@
       crossWrap.classList.toggle('hidden', !cross);
       if (cross) crossText.textContent = `允許傳送到其他專案（這個聊天屬於「${S.chatSel.projectName || '資料夾工作區'}」，工項對應「${S.target.mapping.name}」）`;
       if (!cross) { S.allowCross = false; crossBox.checked = false; }
+      renderTaskRow();
       // 按鈕
       const busy = S.item && S.busy.has(S.item.id);
-      const ready = Boolean(opt?.available) && (S.mode === 'existing' ? Boolean(S.chatSel) && (!cross || S.allowCross) : Boolean(S.sel?.workspaceId) && (S.mode !== 'new-chat' || Boolean(S.agent)));
+      const promptOk = !tasks().length || Boolean(promptText().trim());
+      const ready = promptOk && Boolean(opt?.available) && (S.mode === 'existing' ? Boolean(S.chatSel) && (!cross || S.allowCross) : Boolean(S.sel?.workspaceId) && (S.mode !== 'new-chat' || Boolean(S.agent)));
       btnSend.disabled = !S.item || busy || !ready;
       btnSend.classList.toggle('is-loading', Boolean(busy));
       sendLabel.textContent = busy ? '傳送中…' : '傳送';
@@ -506,6 +654,9 @@
         requestId: uuid(),
         item: payloadOf(latest(item)),
         target,
+        ...(S.task ? { task: S.task } : {}),
+        ...(S.sendMode ? { sendMode: S.sendMode } : {}),
+        ...(S.promptDraft !== null ? { promptTemplate: S.promptDraft } : {}),
         expectedProjectId: expected?.projectId || '',
         expectedHostId: expected?.hostId ?? null,
         allowCrossProject: Boolean(manualOther || (S.mode === 'existing' && S.allowCross)),
@@ -529,6 +680,7 @@
         if (r.mode === 'new-chat' && S.caps?.prefs) S.caps.prefs = { ...S.caps.prefs, kind: 'new-chat', chatAgent: r.agent };
         if (r.mode === 'new-cli' && S.caps?.prefs) S.caps.prefs = { ...S.caps.prefs, kind: 'new-cli', cliAgent: r.agent };
         if (r.mode?.startsWith('existing') && S.caps?.prefs) S.caps.prefs = { ...S.caps.prefs, kind: 'existing' };
+        if (S.caps?.prefs && r.task) S.caps.prefs = { ...S.caps.prefs, task: r.task, sendMode: r.sendMode };
       } catch (e) {
         const text = errorText(e);
         if (seq === S.seq) {
@@ -552,6 +704,12 @@
     }
 
     function resultText(item, r) {
+      const base = resultBase(item, r);
+      const t = tasks().find((x) => x.id === r.task);
+      const tag = [t && t.id !== S.caps?.defaultTask ? t.label : '', r.sendMode === 'mcp' ? 'MCP 精簡' : '', r.edited ? '臨時 Prompt' : ''].filter(Boolean).join('、');
+      return tag ? `${base}（${tag}）` : base;
+    }
+    function resultBase(item, r) {
       const where = `${r.projectName && r.projectName !== r.workspaceName ? `${r.projectName} › ` : ''}${r.workspaceName || ''}`;
       const name = (S.caps?.agents || []).find((a) => a.id === r.agent)?.name || r.agent || '';
       if (r.mode === 'new-chat') {
@@ -578,6 +736,45 @@
       if (S.mode === 'existing' && !S.chats && !S.chatsLoading) loadChats(false);
       render();
       idleStatus();
+      schedulePreview(0); // 聊天（多行）與終端機（單行）內容不同
+    });
+    taskSel.addEventListener('change', () => {
+      S.task = taskSel.value;
+      S.promptDraft = null; // 換任務就改用該任務的範本
+      callWorker('chat.prefs.set', { task: S.task }).catch(() => {});
+      if (S.caps?.prefs) S.caps.prefs = { ...S.caps.prefs, task: S.task };
+      render();
+      schedulePreview(0);
+    });
+    modeSeg.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-mode]');
+      if (!b || b.dataset.mode === S.sendMode) return;
+      S.sendMode = b.dataset.mode;
+      callWorker('chat.prefs.set', { sendMode: S.sendMode }).catch(() => {});
+      if (S.caps?.prefs) S.caps.prefs = { ...S.caps.prefs, sendMode: S.sendMode };
+      render();
+      schedulePreview(0);
+    });
+    btnPrompt.addEventListener('click', () => {
+      S.promptOpen = !S.promptOpen;
+      render();
+      if (S.promptOpen) { promptInput.value = promptText(); schedulePreview(0); }
+    });
+    promptInput.addEventListener('input', () => {
+      S.promptDraft = promptInput.value;
+      if (S.promptDraft === (currentTask()?.template || '')) S.promptDraft = null;
+      render();
+      schedulePreview();
+    });
+    promptInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); send(); }
+    });
+    btnPromptReset.addEventListener('click', () => {
+      S.promptDraft = null;
+      promptInput.value = promptText();
+      render();
+      schedulePreview(0);
+      promptInput.focus();
     });
     agentSel.addEventListener('change', () => { S.agent = agentSel.value; render(); });
     targetBtn.addEventListener('click', () => {
@@ -608,6 +805,9 @@
       S.chatSel = null;
       S.allowCross = false;
       S.query = '';
+      S.promptDraft = null; // 臨時修改只對當次工項有效
+      S.preview = null;
+      previewBody.textContent = '';
       closePop();
       if (!S.item) { render(); return; }
       if (!S.caps) loadCaps(false);
@@ -615,19 +815,36 @@
       idleStatus();
       loadTarget(S.item, S.seq);
       if (S.mode === 'existing') loadChats(false);
+      schedulePreview(0);
     }
     /** 同一工項的內容更新（例如說明載入完成）：只更新內容，不重設對象 */
     function updateItem(item) {
-      if (S.item && item && item.id === S.item.id) S.item = { ...item };
+      if (S.item && item && item.id === S.item.id) { S.item = { ...item }; schedulePreview(); }
+    }
+    /** 設定頁儲存 Prompt 範本或預設傳送模式後：套用新的範本；預設模式變更時改用新的預設 */
+    async function reloadSettings() {
+      try {
+        const st = await callWorker('chat.settings.get');
+        const prevDefault = S.caps?.defaultSendMode;
+        S.caps = { ...(S.caps || { options: [], chatAgents: [], prefs: {} }), ...st };
+        if (st.defaultSendMode !== prevDefault) {
+          S.sendMode = st.defaultSendMode;
+          if (S.caps.prefs) S.caps.prefs = { ...S.caps.prefs, sendMode: st.defaultSendMode };
+        }
+        chooseTaskAndMode();
+        render();
+        schedulePreview(0);
+      } catch { /* 下次開啟工項時再讀取 */ }
     }
 
     loadCaps(false);
     render();
-    return { setItem, updateItem, reload: () => btnRefresh.click(), get state() { return S; } };
+    return { setItem, updateItem, reloadSettings, reload: () => btnRefresh.click(), get state() { return S; } };
   }
 
   // ---------------------------------------------------------------- 設定頁：聊天派送對應
-  function createMappingSettings({ root, callWorker, getTfsProjects }) {
+  function createMappingSettings({ root, callWorker, getTfsProjects, getExpectedTfsUrl }) {
+    const guard = () => (getExpectedTfsUrl ? { expectedTfsUrl: getExpectedTfsUrl() } : {});
     let data = null;
     let loading = false;
     async function load() {
@@ -669,12 +886,12 @@
         const name = el('span', 'cd-map-tfs', r.tfsProject);
         name.title = r.tfsProject;
         const arrow = el('span', 'cd-map-arrow', '→');
-        const sel = projectSelect(r.valid ? `${r.hostId || ''}|${r.projectId}` : '', (v) => { if (v) save(() => callWorker('chat.mapping.set', { tfsProject: r.tfsProject, ...split(v) })); }, r.valid ? '請選擇' : `（已不存在：${r.projectName}）`);
+        const sel = projectSelect(r.valid ? `${r.hostId || ''}|${r.projectId}` : '', (v) => { if (v) save(() => callWorker('chat.mapping.set', { tfsProject: r.tfsProject, ...split(v), ...guard() })); }, r.valid ? '請選擇' : `（已不存在：${r.projectName}）`);
         sel.setAttribute('aria-label', `${r.tfsProject} 對應的 Orca 專案`);
         const clear = el('button', 'btn btn-sm btn-ghost', '清除');
         clear.type = 'button';
         clear.title = `清除「${r.tfsProject}」的派送對應`;
-        clear.addEventListener('click', () => save(() => callWorker('chat.mapping.clear', { tfsProject: r.tfsProject }), clear));
+        clear.addEventListener('click', () => save(() => callWorker('chat.mapping.clear', { tfsProject: r.tfsProject, ...guard() }), clear));
         row.append(name, arrow, sel, clear);
         list.appendChild(row);
       }
@@ -699,7 +916,7 @@
       const sync = () => { btn.disabled = !tSel.value || !oSel.value; };
       tSel.addEventListener('change', sync);
       oSel.addEventListener('change', sync);
-      btn.addEventListener('click', () => save(() => callWorker('chat.mapping.set', { tfsProject: tSel.value, ...split(oSel.value) }), btn));
+      btn.addEventListener('click', () => save(() => callWorker('chat.mapping.set', { tfsProject: tSel.value, ...split(oSel.value), ...guard() }), btn));
       sync();
       add.append(tSel, el('span', 'cd-map-arrow', '→'), oSel, btn);
       root.appendChild(add);
@@ -707,5 +924,140 @@
     return { load, render };
   }
 
-  window.TfsChatDispatch = { create, createMappingSettings };
+  // ---------------------------------------------------------------- 設定頁：AI 任務與 Prompt（v1.8.0-alpha.2）
+  // 修改後跟其他設定一起按「儲存設定」保存（儲存順序見 settings-save.js）；未儲存的編輯在重新開啟設定頁時保留。
+  function createPromptSettings({ root, callWorker }) {
+    let data = null;          // chat.settings.get
+    let error = '';
+    const drafts = new Map(); // task -> 未儲存的範本文字
+    let modeDraft = null;     // 未儲存的預設傳送模式
+    let cur = 'chat';
+
+    const savedOf = (id) => data?.tasks?.find((t) => t.id === id) || null;
+    const textOf = (id) => (drafts.has(id) ? drafts.get(id) : savedOf(id)?.template || '');
+    const isDirty = () => drafts.size > 0 || (modeDraft !== null && modeDraft !== data?.defaultSendMode);
+
+    async function load() {
+      try {
+        data = await callWorker('chat.settings.get');
+        error = '';
+        for (const [k, v] of [...drafts]) if (v === savedOf(k)?.template) drafts.delete(k);
+      } catch (e) {
+        error = String(e.message || e);
+      }
+      if (data && !data.tasks.some((t) => t.id === cur)) cur = data.tasks[0]?.id || 'chat';
+      render();
+    }
+
+    async function save() {
+      if (!isDirty()) return null;
+      const templates = {};
+      for (const [k, v] of drafts) templates[k] = v.trim() === savedOf(k)?.defaultTemplate ? '' : v;
+      const res = await callWorker('chat.settings.set', {
+        ...(drafts.size ? { templates } : {}),
+        ...(modeDraft !== null ? { defaultSendMode: modeDraft } : {})
+      });
+      data = { ...data, ...res };
+      drafts.clear();
+      modeDraft = null;
+      render();
+      return res;
+    }
+
+    function setDraft(id, v) {
+      const saved = savedOf(id)?.template || '';
+      if (v === saved) drafts.delete(id); else drafts.set(id, v);
+    }
+
+    function render() {
+      root.textContent = '';
+      if (error) root.appendChild(el('div', 'cd-map-error', `無法讀取 Prompt 設定：${error}`));
+      if (!data) { if (!error) root.appendChild(el('div', 'hint', '讀取中…')); return; }
+
+      // 預設傳送模式
+      const modeField = el('div', 'field');
+      const modeLabelId = 'ps-mode-label';
+      const ml = el('span', 'label', '預設傳送模式');
+      ml.id = modeLabelId;
+      const seg = el('div', 'seg ps-mode');
+      seg.setAttribute('role', 'radiogroup');
+      seg.setAttribute('aria-labelledby', modeLabelId);
+      const modeNow = modeDraft ?? data.defaultSendMode;
+      const modeHint = el('div', 'hint');
+      for (const m of data.sendModes || []) {
+        const b = el('button', modeNow === m.id ? 'active' : '', m.label);
+        b.type = 'button';
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', String(modeNow === m.id));
+        b.dataset.mode = m.id;
+        b.title = m.hint || '';
+        b.addEventListener('click', () => { modeDraft = m.id === data.defaultSendMode ? null : m.id; render(); root.querySelector(`.ps-mode button[data-mode="${m.id}"]`)?.focus(); });
+        seg.appendChild(b);
+      }
+      modeHint.textContent = `${(data.sendModes || []).find((m) => m.id === modeNow)?.hint || ''}。不會假設 Agent 已安裝 TFS MCP；派送區可隨時切換，並記住上次使用的模式。${modeDraft !== null ? '（尚未儲存）' : ''}`;
+      modeField.append(ml, seg, modeHint);
+
+      // 任務範本
+      const taskField = el('div', 'field');
+      const tl = el('label', '', '任務 Prompt 範本');
+      tl.htmlFor = 'ps-task';
+      const tSel = el('select', 'control');
+      tSel.id = 'ps-task';
+      for (const t of data.tasks) {
+        const mark = drafts.has(t.id) ? '（未儲存）' : t.isDefault ? '' : '（已自訂）';
+        const op = el('option', '', `${t.label}${mark}`);
+        op.value = t.id;
+        tSel.appendChild(op);
+      }
+      tSel.value = cur;
+      tSel.addEventListener('change', () => { cur = tSel.value; render(); root.querySelector('#ps-task')?.focus(); });
+      const ta = el('textarea', 'control ps-template');
+      ta.rows = 4;
+      ta.spellcheck = false;
+      ta.maxLength = data.templateMax || 2000;
+      ta.setAttribute('aria-label', `${savedOf(cur)?.label || ''} 的 Prompt 範本`);
+      ta.value = textOf(cur);
+      const tools = el('div', 'field-row ps-tools');
+      const info = el('span', 'hint ps-info');
+      const btnReset = el('button', 'btn btn-sm btn-ghost', '還原預設');
+      btnReset.type = 'button';
+      btnReset.title = '改回這個任務的預設 Prompt（按「儲存設定」後生效）';
+      const sync = () => {
+        const saved = savedOf(cur);
+        const n = Array.from(ta.value).length;
+        const isDefaultText = ta.value.trim() === saved?.defaultTemplate;
+        info.textContent = `${n}／${data.templateMax || 2000} 字 · ${drafts.has(cur) ? '尚未儲存' : saved?.isDefault ? '預設' : '已自訂'}${!ta.value.trim() ? ' · 空白時使用預設' : ''}`;
+        info.classList.toggle('is-dirty', drafts.has(cur));
+        btnReset.disabled = isDefaultText;
+        const op = tSel.querySelector(`option[value="${cur}"]`);
+        if (op) op.textContent = `${saved?.label || ''}${drafts.has(cur) ? '（未儲存）' : saved?.isDefault ? '' : '（已自訂）'}`;
+      };
+      ta.addEventListener('input', () => { setDraft(cur, ta.value); sync(); });
+      btnReset.addEventListener('click', () => { ta.value = savedOf(cur)?.defaultTemplate || ''; setDraft(cur, ta.value); sync(); ta.focus(); });
+      tools.append(info, btnReset);
+      // 變數：點一下插入到游標位置
+      const vars = el('div', 'ps-vars');
+      vars.appendChild(el('span', 'hint', '變數（點選插入）：'));
+      for (const v of data.variables || []) {
+        const chip = el('button', 'ps-var', `{${v.key}}`);
+        chip.type = 'button';
+        chip.title = v.label;
+        chip.addEventListener('click', () => {
+          const a = ta.selectionStart ?? ta.value.length;
+          const b = ta.selectionEnd ?? a;
+          ta.setRangeText(`{${v.key}}`, a, b, 'end');
+          ta.dispatchEvent(new Event('input'));
+          ta.focus();
+        });
+        vars.appendChild(chip);
+      }
+      taskField.append(tl, tSel, ta, tools, vars);
+      root.append(modeField, taskField);
+      sync();
+    }
+
+    return { load, save, isDirty, render, discard: () => { drafts.clear(); modeDraft = null; render(); }, get state() { return { data, drafts, modeDraft, cur }; } };
+  }
+
+  window.TfsChatDispatch = { create, createMappingSettings, createPromptSettings };
 })();

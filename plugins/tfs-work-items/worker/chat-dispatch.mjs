@@ -11,7 +11,11 @@
 //   2. 既有「Orca 專案關聯」反查：恰好一個 Orca 專案關聯到這個 TFS 專案
 //   3. 都沒有：要求使用者手動選擇（不會自動改用目前或最近的工作區）
 // 派送時 Worker 會再確認一次：目標所在的 Orca 專案與面板顯示的預期專案一致，否則拒絕（避免切換工項後誤送）。
+//
+// v1.8.0-alpha.2：任務類型與 Prompt 範本、傳送模式（MCP 精簡／完整內容），見 prompt-templates.mjs。
+//   內容一律由 Worker 依「任務＋範本（可含派送前的臨時修改）＋傳送模式」組出；面板預覽也走同一個函式（chat.preview）。
 import { worktreeSelector, projectIdOfWorktree, CliError } from './orca-cli.mjs';
+import * as Prompts from './prompt-templates.mjs';
 
 export const DISPATCH_KEY = 'chatDispatch.v1';
 const MAX_MAPPINGS = 500;
@@ -33,13 +37,18 @@ function collectionKeyOf(tfsUrl) {
 }
 
 export function sanitizeStore(raw) {
-  const out = { prefs: {}, maps: {} };
+  const out = { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: Prompts.DEFAULT_SEND_MODE } };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   const p = raw.prefs && typeof raw.prefs === 'object' ? raw.prefs : {};
   if (['new-chat', 'new-cli', 'existing'].includes(p.kind)) out.prefs.kind = p.kind;
   if (typeof p.chatAgent === 'string' && /^[a-z0-9-]{1,40}$/.test(p.chatAgent)) out.prefs.chatAgent = p.chatAgent;
   if (CLI_AGENTS.includes(p.cliAgent)) out.prefs.cliAgent = p.cliAgent;
   if (['project', 'all'].includes(p.existingScope)) out.prefs.existingScope = p.existingScope;
+  if (Prompts.isTask(p.task)) out.prefs.task = p.task;
+  if (Prompts.isSendMode(p.sendMode)) out.prefs.sendMode = p.sendMode;
+  const st = raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings) ? raw.settings : {};
+  out.settings.templates = Prompts.sanitizeTemplates(st.templates);
+  if (Prompts.isSendMode(st.defaultSendMode)) out.settings.defaultSendMode = st.defaultSendMode;
   for (const [coll, m] of Object.entries(raw.maps && typeof raw.maps === 'object' ? raw.maps : {}).slice(0, 50)) {
     if (!m || typeof m !== 'object') continue;
     const rows = {};
@@ -84,13 +93,14 @@ const typeLabel = (kind, agent, agentNames = {}) => {
  *   cli               createOrcaCli()
  *   getTfsUrl()       目前的 Collection 網址
  *   links             createOrcaLinks()（反查既有的 Orca 專案關聯；可省略）
- *   buildBrief(item)  → { chat, terminal, title }：聊天用的多行內容、終端機用的單行內容、聊天名稱
+ *   loadBrief(item, { detail })  → { cleanDesc, projPart, ancestorText }：工項描述（純文字）、專案顯示、上層路徑。
+ *                    detail=false（MCP 精簡且範本沒有用到 {description}）時可不向 TFS 讀取
  *   launchCli({ workspaceId, agent, text })  → { terminalId }：沿用 v1.7 的新 CLI 流程
  *   sendTerminal({ terminalId, text })       沿用 v1.7 的終端機輸入流程
  *   findWorkspaceOfTerminal(terminalId)     → workspaceId | null
  */
 export function createChatDispatch(orca, deps) {
-  const { cli, getTfsUrl, links = null, buildBrief, launchCli, sendTerminal, findWorkspaceOfTerminal, now = () => Date.now() } = deps;
+  const { cli, getTfsUrl, links = null, loadBrief, launchCli, sendTerminal, findWorkspaceOfTerminal, now = () => Date.now() } = deps;
   const has = (m) => Boolean(orca.host?.has?.(m));
   let writes = Promise.resolve();
   let listCache = null; // { at, data }
@@ -164,8 +174,89 @@ export function createChatDispatch(orca, deps) {
       chatAgents: agents,
       defaultAgent: agents.find((a) => a.default)?.id || agents[0]?.id || '',
       options,
-      prefs: store.prefs
+      prefs: store.prefs,
+      ...promptSettingsOf(store)
     };
+  }
+
+  // ---------------------------------------------------------------- 任務與 Prompt 範本
+  function promptSettingsOf(store) {
+    return {
+      tasks: Prompts.effectiveTasks(store.settings.templates),
+      defaultTask: Prompts.DEFAULT_TASK,
+      sendModes: [
+        { id: 'full', label: '完整內容', hint: '附加工項詳細資訊（編號、標題、專案、上層、狀態、連結與說明），未安裝 TFS MCP 的 Agent 也能處理' },
+        { id: 'mcp', label: 'MCP 精簡', hint: '只傳工項編號、標題、連結與任務提示詞，由 Agent 用 TFS MCP 讀取內容；Agent 需已安裝 TFS MCP' }
+      ],
+      defaultSendMode: store.settings.defaultSendMode,
+      variables: Prompts.VARIABLES,
+      templateMax: Prompts.TEMPLATE_MAX
+    };
+  }
+
+  async function settingsGet() {
+    return promptSettingsOf(await readStore());
+  }
+
+  /**
+   * 設定頁儲存：templates { task: 文字 }（空白或與預設相同＝使用預設）、defaultSendMode。
+   * 變更預設傳送模式時，派送區上次記住的模式也改成新的預設，讓設定立即生效。
+   */
+  async function settingsSet(input = {}) {
+    if (input.templates !== undefined && (typeof input.templates !== 'object' || input.templates === null || Array.isArray(input.templates))) {
+      throw err('範本格式不正確。', 'invalid_params');
+    }
+    if (input.defaultSendMode !== undefined && !Prompts.isSendMode(input.defaultSendMode)) throw err('不支援的傳送模式。', 'invalid_params');
+    for (const [k, v] of Object.entries(input.templates || {})) {
+      if (!Prompts.isTask(k)) throw err(`不支援的任務類型：${k}`, 'invalid_params');
+      if (typeof v !== 'string') throw err('範本必須是文字。', 'invalid_params');
+      if (Array.from(v.trim()).length > Prompts.TEMPLATE_MAX) throw err(`範本最多 ${Prompts.TEMPLATE_MAX} 字。`, 'invalid_params');
+    }
+    const s = await writeStore((st) => {
+      if (input.templates) {
+        const next = { ...st.settings.templates };
+        for (const [k, v] of Object.entries(input.templates)) {
+          const t = Prompts.cleanTemplate(v);
+          if (!t || t === Prompts.DEFAULT_TEMPLATES[k]) delete next[k]; else next[k] = t;
+        }
+        st.settings.templates = next;
+      }
+      if (input.defaultSendMode && input.defaultSendMode !== st.settings.defaultSendMode) {
+        st.settings.defaultSendMode = input.defaultSendMode;
+        st.prefs.sendMode = input.defaultSendMode;
+      }
+    });
+    return { ...promptSettingsOf(s), prefs: s.prefs };
+  }
+
+  function normalizeCompose(input = {}, store) {
+    const task = Prompts.isTask(input.task) ? input.task : Prompts.DEFAULT_TASK;
+    const sendMode = Prompts.isSendMode(input.sendMode) ? input.sendMode : store.settings.defaultSendMode;
+    const saved = Prompts.effectiveTasks(store.settings.templates).find((t) => t.id === task).template;
+    let template = saved;
+    let edited = false;
+    if (typeof input.promptTemplate === 'string') {
+      const t = Prompts.cleanTemplate(input.promptTemplate, Prompts.OVERRIDE_MAX);
+      if (!t) throw err('Prompt 不可空白。', 'invalid_params');
+      if (Array.from(input.promptTemplate.trim()).length > Prompts.OVERRIDE_MAX) throw err(`Prompt 最多 ${Prompts.OVERRIDE_MAX} 字。`, 'invalid_params');
+      edited = t !== saved;
+      template = t;
+    }
+    return { task, sendMode, template, edited };
+  }
+
+  async function compose(item, opts) {
+    const brief = await loadBrief(item, { detail: Prompts.needsBrief(opts.template, opts.sendMode) });
+    return Prompts.composeMessage({ item, brief: brief || {}, template: opts.template, sendMode: opts.sendMode });
+  }
+
+  /** 派送前預覽：與實際送出使用同一個組合函式 */
+  async function preview(input = {}) {
+    const item = input.item || {};
+    if (!(Number(item.id) > 0)) throw err('工項編號不正確。', 'invalid_params');
+    const opts = normalizeCompose(input, await readStore());
+    const m = await compose(item, opts);
+    return { itemId: Number(item.id), task: opts.task, sendMode: opts.sendMode, edited: opts.edited, template: opts.template, ...m };
   }
 
   // ---------------------------------------------------------------- 專案對應
@@ -230,11 +321,20 @@ export function createChatDispatch(orca, deps) {
     return { collectionKey: coll, rows, projects: projects.filter((p) => !p.hidden), supported: has('project.list') && Boolean(orca.storage) };
   }
 
-  async function mappingSet({ tfsProject, projectId, hostId = null } = {}) {
+  // 面板帶來的 Collection 網址與已儲存的不同（設定頁改了網址但還沒儲存）：拒絕，避免寫到錯的 Collection
+  function assertCollection(coll, expectedTfsUrl) {
+    if (expectedTfsUrl === undefined || expectedTfsUrl === null) return;
+    if (collectionKeyOf(String(expectedTfsUrl)) !== coll) {
+      throw err('Collection 網址已變更但尚未儲存，請先儲存連線設定再修改派送對應。', 'collection_changed');
+    }
+  }
+
+  async function mappingSet({ tfsProject, projectId, hostId = null, expectedTfsUrl } = {}) {
     const name = String(tfsProject || '').trim();
     if (!name) throw err('請指定 TFS 專案。', 'invalid_params');
     const coll = collectionKeyOf(await getTfsUrl());
     if (!coll) throw err('尚未設定 TFS Collection 網址。', 'invalid_params');
+    assertCollection(coll, expectedTfsUrl);
     const projects = await orcaProjects();
     const p = projects.find((x) => x.id === projectId && (x.hostId ?? null) === (hostId ?? null)) || projects.find((x) => x.id === projectId);
     if (!p) throw err('找不到這個 Orca 專案，請重新整理後再試。', 'invalid_params');
@@ -247,8 +347,9 @@ export function createChatDispatch(orca, deps) {
     return mappingList();
   }
 
-  async function mappingClear({ tfsProject } = {}) {
+  async function mappingClear({ tfsProject, expectedTfsUrl } = {}) {
     const coll = collectionKeyOf(await getTfsUrl());
+    assertCollection(coll, expectedTfsUrl);
     await writeStore((s) => { if (s.maps[coll]) delete s.maps[coll][lower(tfsProject)]; });
     return mappingList();
   }
@@ -397,7 +498,9 @@ export function createChatDispatch(orca, deps) {
       throw err(`傳送對象屬於「${gotName}」，與這筆工項對應的 Orca 專案「${wantName}」不同，未送出。若確定要傳送到其他專案，請勾選「允許傳送到其他專案」。`, 'cross_project', { data: { expected: wantName, actual: gotName } });
     }
 
-    const brief = await buildBrief(item);
+    const opts = normalizeCompose(input, await readStore());
+    const brief = await compose(item, opts);
+    brief.title = `#${itemId} ${String(item.title || '').replace(/\s+/g, ' ')}`.slice(0, 60);
     let result;
     if (target.kind === 'new-chat') {
       const r = await cli.launchChat({ agent: target.agent, selector: worktreeSelector(target.workspaceId), prompt: brief.chat, focus: true }).catch((e) => {
@@ -429,11 +532,15 @@ export function createChatDispatch(orca, deps) {
       await mappingSet({ tfsProject, projectId: loc.projectId, hostId: loc.hostId }).catch(() => {});
       result.remembered = true;
     }
-    await prefsSet(target.kind === 'new-chat' ? { kind: 'new-chat', chatAgent: target.agent }
-      : target.kind === 'new-cli' ? { kind: 'new-cli', cliAgent: target.agent }
-        : { kind: 'existing' }).catch(() => {});
+    await prefsSet({
+      ...(target.kind === 'new-chat' ? { kind: 'new-chat', chatAgent: target.agent }
+        : target.kind === 'new-cli' ? { kind: 'new-cli', cliAgent: target.agent }
+          : { kind: 'existing' }),
+      task: opts.task,
+      sendMode: opts.sendMode
+    }).catch(() => {});
     listCache = null;
-    return { ok: true, itemId, crossProject: Boolean(want && loc.projectId !== want.projectId), ...result };
+    return { ok: true, itemId, crossProject: Boolean(want && loc.projectId !== want.projectId), task: opts.task, sendMode: opts.sendMode, edited: opts.edited, ...result };
   }
 
   /** 防重複：同一個 requestId 只執行一次；同一工項送往同一對象進行中時拒絕，剛完成的幾秒內也不重送 */
@@ -467,9 +574,12 @@ export function createChatDispatch(orca, deps) {
     handle('chat.mapping.set', (input) => mappingSet(input));
     handle('chat.mapping.clear', (input) => mappingClear(input));
     handle('chat.prefs.set', (input) => prefsSet(input));
+    handle('chat.preview', (input) => preview(input));
+    handle('chat.settings.get', () => settingsGet());
+    handle('chat.settings.set', (input) => settingsSet(input));
   }
 
-  return { capabilities, resolveTarget, resolveMapping, listExisting, dispatch, mappingList, mappingSet, mappingClear, prefsSet, register };
+  return { capabilities, resolveTarget, resolveMapping, listExisting, dispatch, mappingList, mappingSet, mappingClear, prefsSet, preview, settingsGet, settingsSet, register };
 }
 
 export { CliError };

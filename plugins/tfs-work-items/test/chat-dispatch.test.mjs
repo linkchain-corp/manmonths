@@ -245,10 +245,10 @@ test('開新的聊天：以 --surface chat 在指定工作區建立、內容多�
   const created = st.agents.find((a) => a.orcaSessionId === p.sessionId);
   assert.equal(created.title, `#${item.id} ${item.title}`.slice(0, 60), '新聊天以工項命名');
   const saved = w.store.get(DISPATCH_KEY);
-  assert.deepEqual(saved.prefs, { kind: 'new-chat', chatAgent: 'claude' });
+  assert.deepEqual(saved.prefs, { kind: 'new-chat', chatAgent: 'claude', task: 'chat', sendMode: 'full' }, '預設任務為一般聊天、預設完整內容');
   assert.equal(Object.values(saved.maps)[0].proja.projectId, 'op-a');
   const caps = await w.call('chat.capabilities');
-  assert.deepEqual(caps.prefs, { kind: 'new-chat', chatAgent: 'claude' }, '下次開啟時帶回上次的派送方式');
+  assert.deepEqual(caps.prefs, { kind: 'new-chat', chatAgent: 'claude', task: 'chat', sendMode: 'full' }, '下次開啟時帶回上次的派送方式');
 });
 
 test('開新的聊天：Orca 回報 journaled（實測的正常值）不顯示警告；回報失敗時提示到聊天確認；Orca 改開終端機時說明', async () => {
@@ -278,7 +278,7 @@ test('開新的 Claude／Codex CLI：沿用 Host API agent.launch，只放進輸
   assert.ok(!sent.text.includes('\n'), '終端機內容不含換行');
   assert.match(sent.text, new RegExp(`#${item.id}`));
   assert.equal(readState().launched || 0, 0, '沒有經過 Orca CLI');
-  assert.deepEqual(w.store.get(DISPATCH_KEY).prefs, { kind: 'new-cli', cliAgent: 'codex' });
+  assert.deepEqual(w.store.get(DISPATCH_KEY).prefs, { kind: 'new-cli', cliAgent: 'codex', task: 'chat', sendMode: 'full' });
 });
 
 test('既有聊天：清單含名稱、類型、所屬專案（含終端機 Agent）；傳送使用 agent send；已關閉的聊天不送出', async () => {
@@ -378,7 +378,7 @@ test('逾時：建立聊天的回覆遺失時回報「結果不明」，不自�
     host: { has: () => true, call: async (m) => (m === 'project.list' ? { projects: PROJECTS } : m === 'workspace.list' ? { workspaces: WORKSPACES } : {}) },
     storage: { get: async () => null, set: async () => {} }
   };
-  const d = createChatDispatch(orca, { cli, getTfsUrl: async () => 'https://tfs.example.com/tfs/DefaultCollection', buildBrief: async () => ({ chat: 'c', terminal: 't', title: 'x' }), launchCli: async () => ({}), sendTerminal: async () => {}, findWorkspaceOfTerminal: async () => null });
+  const d = createChatDispatch(orca, { cli, getTfsUrl: async () => 'https://tfs.example.com/tfs/DefaultCollection', loadBrief: async () => ({ cleanDesc: '', projPart: '', ancestorText: '' }), launchCli: async () => ({}), sendTerminal: async () => {}, findWorkspaceOfTerminal: async () => null });
   await assert.rejects(d.dispatch({ requestId: req(), item: { id: 1, projectName: 'P' }, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'unknown_outcome' && /未自動重試/.test(e.message));
   assert.equal(launches, 1);
 });
@@ -399,5 +399,108 @@ test('儲存格式：未知欄位與不合法的值會被忽略', () => {
   const s = sanitizeStore({ prefs: { kind: 'hack', chatAgent: 'Bad Agent', cliAgent: 'gemini', existingScope: 'all' }, maps: { c: { x: { tfsProject: 'X', projectId: '', hostId: 1 }, y: { tfsProject: 'Y', projectId: 'p', hostId: 'local', name: 'n', at: 5 } } } });
   assert.deepEqual(s.prefs, { existingScope: 'all' });
   assert.deepEqual(Object.keys(s.maps.c), ['y']);
-  assert.deepEqual(sanitizeStore('x'), { prefs: {}, maps: {} });
+  assert.deepEqual(sanitizeStore('x'), { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: 'full' } });
+});
+
+// ---------------------------------------------------------------- v1.8.0-alpha.2：任務類型、Prompt 範本、傳送模式
+test('Prompt 設定：六種任務與預設範本；修改、還原預設；變更預設傳送模式時派送區記住的模式一併更新；不合法的輸入被拒絕', async () => {
+  const w = await boot();
+  let st = await w.call('chat.settings.get');
+  assert.deepEqual(st.tasks.map((t) => [t.id, t.isDefault]), [['chat', true], ['feature', true], ['bugfix', true], ['analysis', true], ['review', true], ['testplan', true]]);
+  assert.equal(st.defaultSendMode, 'full');
+  assert.deepEqual(st.variables.map((v) => v.key), ['id', 'title', 'project', 'projectAlias', 'url', 'description', 'type']);
+  const caps = await w.call('chat.capabilities');
+  assert.equal(caps.tasks.length, 6, '派送區從能力資訊取得任務與範本');
+  assert.equal(caps.defaultTask, 'chat');
+
+  st = await w.call('chat.settings.set', { templates: { feature: '開發 {id}：{title}（{projectAlias}）' }, defaultSendMode: 'mcp' });
+  assert.equal(st.tasks.find((t) => t.id === 'feature').template, '開發 {id}：{title}（{projectAlias}）');
+  assert.equal(st.tasks.find((t) => t.id === 'feature').isDefault, false);
+  assert.equal(st.defaultSendMode, 'mcp');
+  assert.equal(st.prefs.sendMode, 'mcp', '預設模式變更時立即生效');
+  // 還原預設：送空白或與預設相同的內容
+  st = await w.call('chat.settings.set', { templates: { feature: '' } });
+  assert.equal(st.tasks.find((t) => t.id === 'feature').isDefault, true);
+  assert.deepEqual(w.store.get(DISPATCH_KEY).settings.templates, {}, '還原後不保存預設內容');
+  await assert.rejects(w.call('chat.settings.set', { templates: { hack: 'x' } }), (e) => e.code === 'invalid_params');
+  await assert.rejects(w.call('chat.settings.set', { defaultSendMode: 'everything' }), (e) => e.code === 'invalid_params');
+  await assert.rejects(w.call('chat.settings.set', { templates: { chat: 'x'.repeat(2001) } }), (e) => e.code === 'invalid_params');
+});
+
+test('預覽：與實際送出內容相同；臨時修改只用於這次、不改範本；變數替換；空白 Prompt 不送出', async () => {
+  const w = await boot();
+  const item = { ...itemOf(w), projectLabel: '甲專案' };
+  const p = await w.call('chat.preview', { item, task: 'feature', sendMode: 'full' });
+  assert.equal(p.task, 'feature');
+  assert.equal(p.edited, false);
+  assert.ok(p.chat.startsWith(`讀取工項 ${item.id} 並處理開發`));
+  const r = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' }, task: 'feature', sendMode: 'full' });
+  assert.equal(readState().prompts[0].prompt, p.chat, '預覽＝實際送出');
+  assert.equal(r.task, 'feature');
+
+  const tmp1 = '臨時：{id} {title} {project} {projectAlias} {type} {url} {nope}';
+  const p2 = await w.call('chat.preview', { item, task: 'feature', sendMode: 'mcp', promptTemplate: tmp1 });
+  assert.equal(p2.edited, true);
+  assert.equal(p2.prompt, `臨時：${item.id} ${item.title} ProjA 甲專案 ${item.type} ${item.webUrl} {nope}`);
+  assert.deepEqual(p2.unknown, ['nope']);
+  const r2 = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: S1 }, task: 'feature', sendMode: 'mcp', promptTemplate: tmp1 });
+  assert.equal(r2.edited, true);
+  assert.equal(readState().sent.at(-1).text, p2.chat);
+  assert.equal((await w.call('chat.settings.get')).tasks.find((t) => t.id === 'feature').isDefault, true, '臨時修改不影響範本');
+
+  const launched = readState().launched;
+  await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'codex', workspaceId: 'op-a::C:/src/a' }, task: 'chat', promptTemplate: '   ' }), (e) => e.code === 'invalid_params');
+  assert.equal(readState().launched, launched, 'Prompt 空白時不建立聊天');
+  await assert.rejects(w.call('chat.preview', { item: { id: 0 } }), (e) => e.code === 'invalid_params');
+});
+
+test('四種派送 × 兩種傳送模式：一般聊天、Claude CLI、Codex CLI、既有聊天、既有終端機；任務與模式記住', async () => {
+  const w = await boot();
+  const item = itemOf(w);
+  await w.call('chat.settings.set', { templates: { review: '審查 {id}「{title}」' } });
+  // 新聊天＋完整內容（多行、附加詳細資訊）
+  await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' }, task: 'review', sendMode: 'full' });
+  const chatFull = readState().prompts.at(-1).prompt;
+  assert.ok(chatFull.startsWith(`審查 ${item.id}「${item.title}」\n`));
+  assert.match(chatFull, /- 連結：http/);
+  // Claude CLI＋MCP 精簡（單行、不附加詳細資訊）
+  await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-cli', agent: 'claude', workspaceId: 'op-a::C:/src/a' }, task: 'bugfix', sendMode: 'mcp' });
+  let sent = w.host.sent.at(-1);
+  assert.ok(!sent.text.includes('\n'));
+  assert.equal(sent.enter, false);
+  assert.match(sent.text, new RegExp(`^讀取工項 ${item.id} 並修正這個 Bug`));
+  assert.match(sent.text, /TFS MCP/);
+  assert.ok(!/狀態：|說明：/.test(sent.text));
+  // Codex CLI＋完整內容
+  await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-cli', agent: 'codex', workspaceId: 'op-b::C:/src/b' }, task: 'testplan', sendMode: 'full' });
+  sent = w.host.sent.at(-1);
+  assert.ok(!sent.text.includes('\n'));
+  assert.match(sent.text, new RegExp(`^讀取工項 ${item.id} 並規劃測試.*；Azure DevOps ${item.type} #${item.id}`));
+  // 既有聊天＋MCP；既有終端機＋完整內容
+  await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: S1 }, task: 'analysis', sendMode: 'mcp' });
+  assert.match(readState().sent.at(-1).text, new RegExp(`^讀取工項 ${item.id} 並進行需求分析`));
+  await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-terminal', terminalId: 'term-a1' }, sendMode: 'full' });
+  sent = w.host.sent.at(-1);
+  assert.equal(sent.terminalId, 'term-a1');
+  assert.match(sent.text, new RegExp(`^請先閱讀並理解工項 #${item.id}`), '沒有指定任務時使用一般聊天');
+  const prefs = w.store.get(DISPATCH_KEY).prefs;
+  assert.deepEqual([prefs.task, prefs.sendMode], ['chat', 'full'], '記住上次的任務與傳送模式');
+  await w.call('chat.prefs.set', { task: 'review', sendMode: 'mcp' });
+  const caps = await w.call('chat.capabilities');
+  assert.deepEqual([caps.prefs.task, caps.prefs.sendMode], ['review', 'mcp']);
+  await w.call('chat.prefs.set', { task: 'hack', sendMode: 'x' });
+  assert.deepEqual([w.store.get(DISPATCH_KEY).prefs.task, w.store.get(DISPATCH_KEY).prefs.sendMode], [undefined, undefined], '不合法的值不保存');
+});
+
+test('MCP 精簡模式不向 TFS 讀取描述與上層路徑；完整內容模式會讀取；未儲存傳送模式時依設定的預設模式', async () => {
+  const w = await boot();
+  const item = itemOf(w);
+  const before = w.tfs.log.length;
+  await w.call('chat.preview', { item, task: 'feature', sendMode: 'mcp' });
+  assert.equal(w.tfs.log.slice(before).filter((l) => /workitems/.test(l.path)).length, 0, 'MCP 精簡：不呼叫 TFS');
+  await w.call('chat.preview', { item, task: 'feature', sendMode: 'full' });
+  assert.ok(w.tfs.log.slice(before).some((l) => /workitems/.test(l.path)), '完整內容：讀取描述');
+  await w.call('chat.settings.set', { defaultSendMode: 'mcp' });
+  const p = await w.call('chat.preview', { item, task: 'chat' });
+  assert.equal(p.sendMode, 'mcp');
 });

@@ -107,7 +107,7 @@ try {
     assert.equal(s.sendDisabled, false);
     assert.match(s.status, /由 Orca 直接送出/);
     const box = await page.eval(`const r = document.querySelector('#chat-dispatch').getBoundingClientRect(); return { h: r.height, vh: innerHeight };`);
-    assert.ok(box.h < 150, `派送區精簡（${box.h}px）`);
+    assert.ok(box.h < 190, `派送區精簡（${box.h}px；alpha.2 多一行任務／傳送模式）`);
     await shot('v180-01-dispatch-new-chat-dark');
   });
 
