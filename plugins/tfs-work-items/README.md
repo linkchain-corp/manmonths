@@ -34,12 +34,20 @@
 
 ## 🚀 使用方式
 
-1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1、1.8.0 沒有新增權限）。
+1. 於 Orca 安裝並啟用 **`linkchain-corp.tfs-work-items`**（需核准權限：`settings:own`、`storage:own`、`secrets:own`、`workspace:read`、`workspace:write`、`agent:read`、`agent:launch`、`terminal:send`、`notifications:show`；1.5.0 新增 `storage:own`，更新後 Orca 會要求重新核准；1.6.0、1.7.0、1.7.1、1.8.0、1.8.1 沒有新增權限）。
 2. 點擊右側邊欄的 **Azure DevOps** 圖示開啟面板。
 3. 在設定畫面填入：
    - **TFS Collection 網址**（例如 `https://tfs.company.com/tfs/DefaultCollection`）
    - **PAT**（需具備 `Work Items (Read & Write)` 權限）
    - 點擊 **「測試連線並載入專案」** 選擇專案並儲存即可開始使用。首次安裝時可在同一次「儲存設定」一併設定專案自訂名稱與 AI 任務 Prompt。
+
+## 1.8.1 版本說明（修正版：快取身分範圍）
+
+處理 PR #33 審查提出的兩個問題，不新增功能、沒有新增權限，由 1.8.0 升級時設定與快取直接沿用。
+
+- **Windows 驗證失敗改用 PAT 時，快取寫進 Windows 帳號的範圍**：Windows 與 PAT 屬於不同 TFS 帳號時，PAT 取得的工項會存進 Windows 帳號的快取。現在依實際使用的認證方式確認身分，確認後才決定快取與附件暫存的範圍；確認不了就不讀寫快取。
+- **#ID 精確搜尋收到「沒有權限」或「找不到」時沒有清除快取**：現在與開啟工項詳情相同，會移除這筆工項在詳情、清單與最近更新中的快取。
+- 安裝 ZIP 為 `tfs-work-items-v1.8.1.zip`。測試與驗證見 CHANGELOG。
 
 ## 1.8.0 版本說明（正式版：傳送至聊天、AI 任務與 Prompt）
 

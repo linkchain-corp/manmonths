@@ -276,6 +276,8 @@ export const DEFAULT_TYPES = [
  * - control（第三階段）：可在測試中途改變的行為
  *     authFail：所有請求回傳 401；offline：直接中斷連線；userId／collectionId：connectionData 回傳的身分與 Collection
  *     typesIncludeStates：workitemtypes 回應內含 states（新版 TFS）
+ *     connectionDataFail(req)：回傳 HTTP 狀態碼時 connectionData 失敗（模擬無法確認身分）
+ *   請求標頭 x-mock-user：connectionData 回傳該帳號（測試以此模擬 Windows 整合驗證的帳號）
  */
 export async function startMockTfs({
   items = makeItems(), onRequest, attachments = new Map(), commentsApi = true, fieldsApi = true, errorPolicyApi = true, stateMeta = {}, delay = null, types = null, projectTypes = {}, descriptions = {},
@@ -392,7 +394,10 @@ export async function startMockTfs({
     }
     if (p === '/_apis/connectionData') {
       const cid = control.collectionId !== undefined ? control.collectionId : collectionId;
-      return json(200, { instanceId: cid || undefined, deploymentId: 'dep-0001', authenticatedUser: { id: control.userId || 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
+      // v1.8.1：x-mock-user 模擬 Windows 整合驗證的帳號（與 PAT 帳號不同）；connectionDataFail(req) 回傳狀態碼模擬確認失敗
+      const failStatus = control.connectionDataFail?.(req);
+      if (failStatus) return json(failStatus, { message: 'mock：connectionData 失敗' });
+      return json(200, { instanceId: cid || undefined, deploymentId: 'dep-0001', authenticatedUser: { id: req.headers['x-mock-user'] || control.userId || 'guid-me', providerDisplayName: ME.displayName, properties: { Account: { $value: meAccountNoDomain ? ME.uniqueName.split('\\')[1] : ME.uniqueName } } } });
     }
     if (/\/_apis\/wit\/wiql$/.test(p) && req.method === 'POST') {
       const { query } = JSON.parse(body);

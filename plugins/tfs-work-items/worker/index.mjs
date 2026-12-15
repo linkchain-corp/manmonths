@@ -14,7 +14,7 @@ import { createOrcaCli } from './orca-cli.mjs';
 import { createChatDispatch } from './chat-dispatch.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
-export const PLUGIN_VERSION = '1.8.0';
+export const PLUGIN_VERSION = '1.8.1';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
@@ -49,7 +49,8 @@ function memSet(k, value, at = Date.now()) {
 }
 
 // 記憶體快取的範圍：認證指紋（同一組認證＝同一個身分；身分確認前後都相同）。磁碟快取另以命名空間隔離
-const scopeOf = (cfg) => `cred:${cfg.credKey || `${cfg.tfsUrl}|${cfg.authMode}`}`;
+// v1.8.1：Windows 模式依實際通道（Windows／PAT）分開，避免 PAT 備援的回應混入 Windows 身分的記憶體快取
+const scopeOf = (cfg) => `cred:${cfg.scopeKey || cfg.credKey || `${cfg.tfsUrl}|${cfg.authMode}`}`;
 
 function once(key, fn) {
   const hit = inflight.get(key);
@@ -96,7 +97,7 @@ async function meta(cfg, kind, key, load, { fresh = FRESH[kind] ?? 600000, swr =
   const run = () => once(`${k}|load`, () => limit(async () => {
     const value = await load();
     const at = Date.now();
-    memSet(k, value, at);
+    memSet(`${scopeOf(cfg)}|${kind}|${key}`, value, at); // 載入期間可能切換認證通道：以載入後的範圍保存
     if (store) nsForWrite(cfg).then((ns) => { if (ns) return store.set(ns, kind, key, value, { savedAt: at }); }).catch(() => {});
     return value;
   }));
@@ -612,43 +613,71 @@ const windowsAuthFailedAt = new Map(); // tfsUrl -> timestamp
 
 // 認證失敗（401／203）時的處理（activate 時設定）：解除目前身分與快取的對應，避免繼續顯示前一身分的資料
 let onAuthFailure = () => {};
+// 實際使用的認證通道（Windows／PAT）與快取範圍綁定的通道不同時的處理（activate 時設定）：
+// 以實際通道重新確認身分，再決定這次請求的快取命名空間與附件暫存範圍（v1.8.1）
+let onChannelSwitch = () => {};
 
-// 依設定的認證方式送出請求；Windows 驗證失敗時，若有 PAT 就自動改用 PAT
+// Windows 測試用：替換 Windows 整合驗證的傳輸（單元測試以 mock 模擬不同帳號）
+let windowsTransport = tfsRequestWindows;
+export function __setWindowsTransportForTests(fn) { windowsTransport = fn || tfsRequestWindows; }
+
+// 這次請求預計使用的認證通道：PAT 模式一律 PAT；Windows 模式在最近失敗的重試間隔內直接走 PAT
+function expectedChannel(config) {
+  if (config.authMode !== 'windows') return 'pat';
+  const failedAt = windowsAuthFailedAt.get(config.tfsUrl) || 0;
+  return Boolean(config.pat) && Date.now() - failedAt < WINDOWS_AUTH_RETRY_MS ? 'pat' : 'windows';
+}
+// 快取範圍目前綁定的通道（尚未綁定時視為設定的主要通道）
+const boundChannel = (config) => config.nsChannel || (config.authMode === 'windows' ? 'windows' : 'pat');
+const channelSwitched = (config) => !config.skipRebind && Boolean(config.authUsed) && config.authUsed !== boundChannel(config);
+
+// 依設定的認證方式送出請求；Windows 驗證失敗時，若有 PAT 就自動改用 PAT。
+// 實際通道與快取範圍的通道不同時，先以實際通道確認身分並切換命名空間，才把結果（或錯誤）交給呼叫端，
+// 呼叫端之後的快取讀寫、撤銷（purge）都會落在實際身分的範圍。
 async function tfsRequest(config, relativePath, options = {}) {
+  let res;
   try {
-    return await tfsRequestRaw(config, relativePath, options);
+    res = await tfsRequestRaw(config, relativePath, options);
   } catch (err) {
     if (isAuthFailure(err)) {
       err.authFailed = true;
       try { await onAuthFailure(config); } catch { /* 不影響原本的錯誤 */ }
+    } else if (channelSwitched(config)) {
+      try { await onChannelSwitch(config); } catch { /* onChannelSwitch 失敗時已清除命名空間 */ }
     }
     throw err;
   }
+  if (channelSwitched(config)) {
+    try { await onChannelSwitch(config); } catch { /* onChannelSwitch 失敗時已清除命名空間 */ }
+  }
+  return res;
 }
 
 async function tfsRequestRaw(config, relativePath, options = {}) {
-  if (config.authMode !== 'windows') {
-    const res = await tfsRequestPat(config, relativePath, options);
+  // forceChannel：只用指定的通道（身分確認用），不做 Windows→PAT 備援
+  if (config.authMode !== 'windows' || config.forceChannel === 'pat') {
     config.authUsed = 'pat';
-    return res;
+    return tfsRequestPat(config, relativePath, options);
+  }
+  if (config.forceChannel === 'windows') {
+    config.authUsed = 'windows';
+    return windowsTransport(config, relativePath, options);
   }
 
-  const failedAt = windowsAuthFailedAt.get(config.tfsUrl) || 0;
-  const skipWindows = Boolean(config.pat) && Date.now() - failedAt < WINDOWS_AUTH_RETRY_MS;
-  if (!skipWindows) {
+  if (expectedChannel(config) === 'windows') {
     try {
-      const res = await tfsRequestWindows(config, relativePath, options);
-      windowsAuthFailedAt.delete(config.tfsUrl);
       config.authUsed = 'windows';
+      const res = await windowsTransport(config, relativePath, options);
+      windowsAuthFailedAt.delete(config.tfsUrl);
       return res;
     } catch (err) {
       if (!(err.fallbackToPat && config.pat)) throw err;
       windowsAuthFailedAt.set(config.tfsUrl, Date.now());
     }
   }
-  const res = await tfsRequestPat(config, relativePath, options);
+  // 先記錄實際通道再送出：PAT 請求失敗（例如 403）時，呼叫端的撤銷也要落在 PAT 身分的範圍
   config.authUsed = 'pat';
-  return res;
+  return tfsRequestPat(config, relativePath, options);
 }
 
 function tfsRequestPat(config, relativePath, { method = 'GET', body = null, contentType = 'application/json', responseType = 'json', maxBytes = 0, onProgress = null } = {}) {
@@ -1010,22 +1039,33 @@ export default function activate(orca) {
     }
     return cfg.credKey;
   }
-  const verified = new Map(); // 認證指紋 -> { ns, idKey, collectionId, userId, at }
+  // 通道指紋：Windows 模式下 Windows 與 PAT 備援可能是不同帳號，身分確認結果與記憶體快取依實際通道分開。
+  // Windows 通道（及 PAT 模式）沿用原本的認證指紋，升級後既有的對應不受影響。
+  const channelKey = (cfg, base, channel) => (cfg.authMode === 'windows' && channel === 'pat' ? `${base}|pat` : base);
+  const channelKeysOf = (cfg, base) => (cfg.authMode === 'windows' ? [base, `${base}|pat`] : [base]);
+  const verified = new Map(); // 通道指紋 -> { ns, idKey, collectionId, userId, channel, at }
   const VERIFY_MS = 30 * 60 * 1000;
+  const fresh = (v) => Boolean(v) && Date.now() - v.at < VERIFY_MS;
 
   // 以 connectionData 確認目前身分（使用者 ID 與 Collection ID）。
+  //   channel：指定通道（'windows'／'pat'）時只用該通道確認，不備援；未指定時依一般規則（Windows 失敗改用 PAT），
+  //            結果記在實際使用的通道底下。
   //   idKey：身分識別（圖片與附件暫存綁定這個值，換帳號或換 Collection 後讀不到前一身分的內容）
   //   ns：持久化快取的命名空間（停用快取時為空）
-  async function verifyIdentity(cfg) {
-    const key = await credKeyOf(cfg);
-    return once(`verify|${key}|${cfg.cacheEnabled ? 1 : 0}`, async () => {
-      const conn = await fetchConnectionData(cfg);
+  async function verifyIdentity(cfg, channel = '') {
+    const base = await credKeyOf(cfg);
+    return once(`verify|${base}|${channel || 'auto'}|${cfg.cacheEnabled ? 1 : 0}`, async () => {
+      // 確認用的請求不觸發通道切換處理（避免遞迴），也不改動呼叫端設定的狀態
+      const probe = { ...cfg, forceChannel: channel || '', skipRebind: true, authUsed: '' };
+      const conn = await fetchConnectionData(probe);
+      const used = probe.authUsed || (cfg.authMode === 'windows' ? 'windows' : 'pat');
+      const key = channelKey(cfg, base, used);
       const userId = String(conn?.authenticatedUser?.id || '').toLowerCase();
       const collectionId = String(conn?.instanceId || '').toLowerCase();
-      if (!userId) return { ns: '', idKey: '', collectionId, userId: '' };
+      if (!userId) return { ns: '', idKey: '', collectionId, userId: '', channel: used, key };
       const idKey = sha256(['id', urlKey(cfg.tfsUrl), collectionId, userId].join('|')).slice(0, 32);
       const ns = cfg.cacheEnabled ? await store.hash(['ns', urlKey(cfg.tfsUrl), collectionId, userId].join('|')) : '';
-      const v = { ns, idKey, collectionId, userId, at: Date.now() };
+      const v = { ns, idKey, collectionId, userId, channel: used, key, at: Date.now() };
       verified.set(key, v);
       if (ns) {
         const prev = await store.getSession(key);
@@ -1048,10 +1088,15 @@ export default function activate(orca) {
   async function resolveNs(cfg, { network = true } = {}) {
     cfg.ns = '';
     cfg.idKey = '';
-    const key = await credKeyOf(cfg); // 記憶體快取也依認證指紋分開（停用磁碟快取時同樣不混用不同身分的資料）
+    cfg.identity = null;
+    const base = await credKeyOf(cfg); // 記憶體快取也依認證指紋分開（停用磁碟快取時同樣不混用不同身分的資料）
+    // 預計使用的通道（Windows 模式在重試間隔內直接走 PAT）；之後實際通道不同時由 onChannelSwitch 重新綁定
+    const expected = expectedChannel(cfg);
+    cfg.nsChannel = expected;
+    cfg.scopeKey = channelKey(cfg, base, expected);
     if (!cfg.tfsUrl || (cfg.authMode !== 'windows' && !cfg.pat)) return '';
-    let v = verified.get(key);
-    if (!v || Date.now() - v.at >= VERIFY_MS || (cfg.cacheEnabled && !v.ns && v.userId)) {
+    let v = verified.get(cfg.scopeKey);
+    if (!fresh(v) || (cfg.cacheEnabled && !v.ns && v.userId)) {
       if (!network) return '';
       try {
         v = await verifyIdentity(cfg);
@@ -1059,11 +1104,36 @@ export default function activate(orca) {
         if (isAuthFailure(e)) throw e;
         return ''; // 無法確認身分：不讀快取（查詢本身仍會照常向 TFS 送出並回報錯誤）
       }
+      // 確認時實際走的通道（例如 Windows 失敗改用 PAT）決定這次的範圍
+      cfg.nsChannel = v.channel || expected;
+      cfg.scopeKey = channelKey(cfg, base, cfg.nsChannel);
     }
     cfg.idKey = v.idKey || '';
     cfg.identity = v;
     return (cfg.ns = cfg.cacheEnabled ? v.ns || '' : '');
   }
+
+  // 實際認證通道與快取範圍的通道不同（Windows 驗證失敗改用 PAT，或重試間隔過後改回 Windows）：
+  // 先清除這次請求的命名空間與暫存範圍，以實際通道重新確認身分，確認成功才綁定該身分的範圍；
+  // 確認失敗時這次請求不讀寫持久快取，也不寫入附件暫存。
+  onChannelSwitch = async (cfg) => {
+    const channel = cfg.authUsed;
+    cfg.ns = '';
+    cfg.idKey = '';
+    cfg.identity = null;
+    cfg.nsChannel = channel;
+    const base = await credKeyOf(cfg);
+    cfg.scopeKey = channelKey(cfg, base, channel);
+    if (!cfg.tfsUrl) return;
+    let v = verified.get(cfg.scopeKey);
+    if (!fresh(v) || (cfg.cacheEnabled && !v.ns && v.userId)) {
+      try { v = await verifyIdentity(cfg, channel); } catch { return; }
+    }
+    if (!v || v.channel !== channel) return;
+    cfg.idKey = v.idKey || '';
+    cfg.identity = v;
+    cfg.ns = cfg.cacheEnabled ? v.ns || '' : '';
+  };
 
   async function ctx({ network = true } = {}) {
     const cfg = await config();
@@ -1077,6 +1147,8 @@ export default function activate(orca) {
     if (!cfg.idKey) {
       const v = await verifyIdentity(cfg);
       cfg.idKey = v.idKey || '';
+      cfg.nsChannel = v.channel || cfg.nsChannel;
+      cfg.scopeKey = channelKey(cfg, await credKeyOf(cfg), cfg.nsChannel);
     }
     if (!cfg.idKey) throw makeError('無法確認目前登入的 TFS 身分，暫不載入圖片與附件。', 'not_permitted');
     return cfg;
@@ -1085,12 +1157,16 @@ export default function activate(orca) {
   // 認證失敗：解除這組認證與快取的對應、釋放圖片與附件暫存，之後必須重新確認身分才會再讀取快取
   onAuthFailure = async (cfg) => {
     if (!cfg?.tfsUrl) return;
-    const key = await credKeyOf(cfg);
-    const v = verified.get(key);
-    verified.delete(key);
-    await store.deleteSession(key);
-    for (const k of [...mem.keys()]) if (k.startsWith(`${scopeOf(cfg)}|`)) mem.delete(k);
-    if (v?.idKey) blobs.clearNs(v.idKey); else blobs.clear();
+    const base = await credKeyOf(cfg);
+    // Windows 模式兩個通道都解除（無法得知失敗的是哪一個帳號的暫存）
+    const keys = channelKeysOf(cfg, base);
+    const idKeys = keys.map((k) => verified.get(k)?.idKey);
+    for (const key of keys) {
+      verified.delete(key);
+      await store.deleteSession(key);
+      for (const k of [...mem.keys()]) if (k.startsWith(`cred:${key}|`)) mem.delete(k);
+    }
+    if (idKeys.every(Boolean)) idKeys.forEach((k) => blobs.clearNs(k)); else blobs.clear();
     blobJobs.clear();
     post('tfs.cacheReset', { reason: 'auth-failed' });
   };
@@ -1170,11 +1246,17 @@ export default function activate(orca) {
   // 清除 PAT（登出）：刪除這個身分的快取，不再顯示前一身分的資料
   handle('tfs.clearPat', async () => {
     const cfg = await config();
-    const key = await credKeyOf(cfg).catch(() => '');
-    // 刪除這組認證對應的快取（不需要先確認身分：刪除不會顯示任何資料）
-    const nsList = new Set([verified.get(key)?.ns, (await store.getSession(key).catch(() => null))?.ns].filter(Boolean));
+    const base = await credKeyOf(cfg).catch(() => '');
+    // 刪除這組認證（Windows 模式含 PAT 備援通道）對應的快取（不需要先確認身分：刪除不會顯示任何資料）
+    const keys = base ? channelKeysOf(cfg, base) : [];
+    const nsList = new Set();
+    for (const key of keys) {
+      nsList.add(verified.get(key)?.ns);
+      nsList.add((await store.getSession(key).catch(() => null))?.ns);
+    }
+    nsList.delete(undefined); nsList.delete('');
     for (const ns of nsList) await store.dropNamespace(ns);
-    if (key) { verified.delete(key); await store.deleteSession(key); }
+    for (const key of keys) { verified.delete(key); await store.deleteSession(key); }
     blobs.clear();
     blobJobs.clear();
     clearMetaCache();
@@ -1496,6 +1578,8 @@ export default function activate(orca) {
       } catch (err) {
         if (isAuthFailure(err) || !/HTTP 40[34]/.test(err.message || '')) throw err;
         notFound = true;
+        // 伺服器已明確表示沒有權限或不存在：與工項詳情相同，先撤銷這筆工項的所有快取再回傳（v1.8.1）
+        await purgeItem(cfg, targetId, isForbidden(err) ? 'forbidden' : 'not-found');
       }
       const found = item ? [normalizeWorkItem(cfg, item, projectMap)] : [];
       const res = { items: found, total: found.length, loaded: found.length, truncated: false, hasMore: false, exactId: targetId, notFound, syncedAt, token, v: LIST_CACHE_VERSION };
@@ -1912,6 +1996,12 @@ export default function activate(orca) {
     return res.buffer;
   }
 
+  // 下載期間可能切換認證通道：暫存一律放在實際身分的範圍，無法確認身分時不暫存
+  function rebindJob(cfg, job) {
+    if (!cfg.idKey) throw makeError('無法確認目前登入的 TFS 身分，暫不載入圖片與附件。', 'not_permitted');
+    job.idKey = cfg.idKey;
+  }
+
   function newJob(cfg, extra = {}) {
     for (const [k, j] of blobJobs) if (Date.now() - j.at > 15 * 60 * 1000) blobJobs.delete(k);
     const id = sha256(`${Date.now()}|${Math.random()}|${blobJobs.size}`).slice(0, 24);
@@ -1944,6 +2034,7 @@ export default function activate(orca) {
       const sniffed = Detail.sniffImage(buf);
       if (purpose === 'image' && !sniffed) throw makeError('這個附件不是可顯示的圖片格式（只支援 PNG、JPEG、GIF、WebP、BMP）。', 'invalid_params');
       const mime = sniffed || Detail.mimeFromName(name);
+      rebindJob(cfg, job);
       job.result = blobs.put(cfg.idKey, cacheKey, buf, { mime, name });
       job.received = buf.length;
       job.total = buf.length;
@@ -2017,6 +2108,8 @@ export default function activate(orca) {
         job.done = i + 1;
       }
       if (!ok.length) { job.state = 'error'; job.error = '所有附件都下載失敗。'; return; }
+      // 下載期間切換了認證通道（不同身分）：不把兩個身分的檔案混在同一個 ZIP
+      if (cfg.idKey !== job.idKey) { job.state = 'error'; job.error = '下載期間 TFS 登入身分已變更，請重新下載。'; job.code = 'not_permitted'; return; }
       const zip = Detail.buildZip(ok);
       job.result = { ...blobs.put(cfg.idKey, `zip:${job.id}`, zip.buffer, { mime: 'application/zip', name: zipName }), names: zip.names };
       job.state = 'done';
