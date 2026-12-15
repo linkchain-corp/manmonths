@@ -7,211 +7,550 @@
   <link rel="stylesheet" href="panel.css">
 </head>
 <body>
+  <!-- 圖示：統一 16×16、線寬 1.4、跟隨文字顏色 -->
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <defs>
+      <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-import" viewBox="0 0 16 16"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-export" viewBox="0 0 16 16"><path d="M8 10V2M4.8 5.2 8 2l3.2 3.2M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-rename" viewBox="0 0 16 16"><path d="M10.8 2.6l2.6 2.6L6 12.6l-3.2.6.6-3.2 7.4-7.4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 4 2.5 7l3 3M3 7h6.5a3.5 3.5 0 0 1 0 7H7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-close" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-back" viewBox="0 0 16 16"><path d="M13 8H3.5M7.5 4 3.5 8l4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-open" viewBox="0 0 16 16"><path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v4H2.5V4h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 16 16"><path d="M5.5 5.5h7.5v8H5.5zM3 10.5V2.5h7.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-check" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-task" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.3 8.2l1.9 1.9 3.6-3.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-bug" viewBox="0 0 16 16"><path d="M5.5 7a2.5 2.5 0 0 1 5 0v3a2.5 2.5 0 0 1-5 0zM8 7.5v4.5M5.5 8.6H2.8M13.2 8.6h-2.7M6 5.1 4.4 3.6M10 5.1l1.6-1.5M5.7 11.4l-1.5 1.4M10.3 11.4l1.5 1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-item" viewBox="0 0 16 16"><path d="M3.5 2.5h9v11h-9zM5.8 5.5h4.4M5.8 8h4.4M5.8 10.5h2.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.6h5.2c.7 0 1.2.5 1.2 1.2v6.4c0 .7-.5 1.2-1.2 1.2H3.2c-.7 0-1.2-.5-1.2-1.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-user" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 13.6c.6-2.6 2.6-4 5-4s4.4 1.4 5 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-iteration" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.6h11M5.5 2v3M10.5 2v3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 5v3.2l2.1 1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-send" viewBox="0 0 16 16"><path d="M2.5 7.8 13.5 2.5l-3 11-3-4.6zM7.5 8.9l6-6.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-plug" viewBox="0 0 16 16"><path d="M6 2v3M10 2v3M4.5 5h7v2.4a3.5 3.5 0 0 1-7 0zM8 10.9V14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-expand-all" viewBox="0 0 16 16"><path d="M4.5 3.5 8 7l3.5-3.5M4.5 9 8 12.5 11.5 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-collapse-all" viewBox="0 0 16 16"><path d="M4.5 7 8 3.5 11.5 7M4.5 12.5 8 9l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-view-compact" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-view-detailed" viewBox="0 0 16 16"><path d="M2.5 3.3h11M2.5 6.1h7M2.5 9.9h11M2.5 12.7h7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.4 14.2 13.2H1.8zM8 6.6v3.1M8 11.3v.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.3v3.9M8 5v.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-success" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.6 8.2l1.7 1.7 3.2-3.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-tree" viewBox="0 0 16 16"><path d="M3.5 2.5h4v3h-4zM8.5 10.5h4v3h-4zM5.5 5.5V12h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2.5 9 4.3 3.5h7.4L13.5 9v3.5h-11zM2.5 9h3.2l.8 1.6h3l.8-1.6h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-star" viewBox="0 0 16 16"><path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-star-fill" viewBox="0 0 16 16"><path d="m8 2 1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z" fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-sort" viewBox="0 0 16 16"><path d="M3 4h10M3 8h7M3 12h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 16 16"><path d="M8 3v10M4 9l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-link" viewBox="0 0 16 16"><path d="M6.5 9.5 9.5 6.5M7 4.5l1-1a2.8 2.8 0 0 1 4 4l-1 1M9 11.5l-1 1a2.8 2.8 0 0 1-4-4l1-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-state" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></symbol>
+      <symbol id="i-filter" viewBox="0 0 16 16"><path d="M2.5 3.5h11L9.3 8.4v4.1l-2.6 1.2V8.4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-flag" viewBox="0 0 16 16"><path d="M3.5 14V2.5M3.5 3h8.2l-1.6 2.7 1.6 2.8H3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-area" viewBox="0 0 16 16"><path d="M2.5 4.5 6 3l4 1.5L13.5 3v8.5L10 13l-4-1.5-3.5 1.5zM6 3v8.5M10 4.5V13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-tag" viewBox="0 0 16 16"><path d="M2.5 2.5h5.2l5.8 5.8-5.2 5.2-5.8-5.8z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="5.4" cy="5.4" r="1" fill="currentColor"/></symbol>
+      <symbol id="i-calendar" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.6h11M5.5 2v3M10.5 2v3M5 9h1.5M7.6 9h1.5M10.2 9h.5M5 11.3h1.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
+      <symbol id="i-epic" viewBox="0 0 16 16"><path d="M2.5 11.5 4 5l2.6 2.6L8 3.5l1.4 4.1L12 5l1.5 6.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.5 13.3h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-feature" viewBox="0 0 16 16"><path d="M5 2.5h6v3.2a3 3 0 0 1-6 0zM5 3.6H2.8v.8A2.2 2.2 0 0 0 5 6.6M11 3.6h2.2v.8A2.2 2.2 0 0 1 11 6.6M8 8.7v2.8M5.5 13.5h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-story" viewBox="0 0 16 16"><path d="M3 3h4.2A1.8 1.8 0 0 1 9 4.8v8.4a1.4 1.4 0 0 0-1.4-1.4H3zM13 3H10.8A1.8 1.8 0 0 0 9 4.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M13 3v8.8h-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-issue" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8v3.8M8 10.9v.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+      <symbol id="i-testcase" viewBox="0 0 16 16"><path d="M6 2.5h4M6.8 2.5v3.8L3.3 12.2a.9.9 0 0 0 .8 1.3h7.8a.9.9 0 0 0 .8-1.3L9.2 6.3V2.5M4.8 9.6h6.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-grip" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="6" cy="4" r="1.1"/><circle cx="10" cy="4" r="1.1"/><circle cx="6" cy="8" r="1.1"/><circle cx="10" cy="8" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="10" cy="12" r="1.1"/></g></symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 16 16"><path d="M10 4 6 8l4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M3 12.5v1h10v-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-attach" viewBox="0 0 16 16"><path d="M10.8 5.2 6.2 9.8a1.2 1.2 0 0 0 1.7 1.7l5-5a2.6 2.6 0 0 0-3.7-3.7l-5 5a4 4 0 0 0 5.7 5.7l4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-image" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.8 11.5 3.4-3.2 2.4 2.2 1.8-1.6 3 2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+      <symbol id="i-file" viewBox="0 0 16 16"><path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-file-text" viewBox="0 0 16 16"><path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3M6 8.5h4M6 10.8h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-pdf" viewBox="0 0 16 16"><path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.6 11.6V8.4h1a1 1 0 0 1 0 2h-1" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-archive" viewBox="0 0 16 16"><path d="M4 2.5h8v11H4zM7.5 2.5v1.5h1V5.5h-1V7h1v1.5h-1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><rect x="6.8" y="9.8" width="2.4" height="2" rx=".5" fill="none" stroke="currentColor" stroke-width="1.1"/></symbol>
+      <symbol id="i-zoom-in" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4 14 14M5 7h4M7 5v4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-zoom-out" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4 14 14M5 7h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-fit" viewBox="0 0 16 16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/></symbol>
+      <symbol id="i-comment" viewBox="0 0 16 16"><path d="M2.5 3.5h11v7.5H7L4 13.5V11H2.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-history" viewBox="0 0 16 16"><path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7M2.6 2.6v2.6h2.6M8 5v3.2l2 1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    </defs>
+  </svg>
+
   <div id="app">
-    <header class="header">
-      <div class="header-title">
-        <span id="status-dot" class="status-dot" title="Azure DevOps 連線狀態"></span>
-        <span>Azure DevOps</span>
+    <header class="toolbar">
+      <div class="brand">
+        <img class="brand-logo" src="../assets/icon.png" alt="" width="18" height="18" onerror="this.remove()">
+        <span class="brand-name">Azure DevOps</span>
       </div>
-      <div class="header-actions">
-        <button id="btn-new" class="btn btn-primary" title="新增 Task 或 Bug 到 Azure DevOps">＋ 新增</button>
-        <button id="btn-refresh" class="btn" title="重新載入工項列表">🔄</button>
-        <button id="btn-settings" class="btn" title="Azure DevOps 連線與 PAT 設定">⚙️</button>
+      <div id="conn-status" class="conn" role="status" aria-live="polite" title="Azure DevOps 連線狀態">
+        <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+        <span id="conn-text" class="conn-text">準備中</span>
+      </div>
+      <div class="toolbar-actions">
+        <button id="btn-new" class="btn btn-primary btn-new" type="button" title="新增 Task 或 Bug" aria-label="新增工項">
+          <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span class="btn-label">新增</span>
+        </button>
+        <button id="btn-refresh" class="btn btn-icon" type="button" title="重新整理工項清單" aria-label="重新整理">
+          <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+        </button>
+        <button id="btn-settings" class="btn btn-icon" type="button" title="連線與偏好設定" aria-label="設定">
+          <svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg>
+        </button>
       </div>
     </header>
 
-    <!-- Filter Bar (List View) -->
-    <section id="filters-bar" class="filters">
-      <div id="project-filter-combo" class="combo">
-        <input id="project-filter" class="filter-select" type="text" autocomplete="off" spellcheck="false"
-               role="combobox" aria-expanded="false" aria-controls="project-filter-list"
-               placeholder="📁 所有專案（依專案分類顯示）" title="依專案分類篩選，可輸入名稱或描述搜尋">
-        <button id="project-filter-clear" class="combo-clear hidden" type="button" title="清除，顯示所有專案">×</button>
-        <div id="project-filter-list" class="combo-list hidden" role="listbox"></div>
+    <!-- 搜尋與篩選（清單頁） -->
+    <section id="filters-bar" class="filters" aria-label="搜尋與篩選">
+      <div class="searchbox">
+        <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="search-input" class="control" type="search" autocomplete="off" spellcheck="false"
+               aria-label="搜尋標題或工項編號" aria-haspopup="listbox" aria-expanded="false" placeholder="搜尋標題，或輸入 #編號（如 #1234）">
+        <button id="search-clear" class="input-clear hidden" type="button" title="清除搜尋" aria-label="清除搜尋">
+          <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
       </div>
-      <input id="search-input" class="search-input" type="text" placeholder="搜尋標題或輸入 #ID（如 #1234）...">
-      <div class="filter-row">
-        <div class="pill-group" id="scope-pills">
-          <button data-scope="mine" class="active">指派給我</button>
-          <button data-scope="all">全部</button>
-        </div>
-        <div class="pill-group" id="type-pills">
-          <button data-type="All" class="active">全部</button>
-          <button data-type="Task">Task</button>
-          <button data-type="Bug">Bug</button>
-        </div>
-        <div id="state-multi" class="multi">
-          <button id="state-filter-btn" class="filter-select multi-btn" type="button"
-                  aria-haspopup="listbox" aria-expanded="false" title="依工作狀態篩選（可複選）">所有狀態</button>
-          <div id="state-filter-pop" class="multi-pop hidden" role="listbox" aria-multiselectable="true"></div>
-        </div>
+      <div id="filter-grid" class="filter-grid">
+        <button id="pk-project" class="control pk-btn f-project" type="button" aria-haspopup="listbox" aria-expanded="false" title="查詢範圍與專案（可複選、可搜尋、可收藏）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="pk-label">所有專案</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-type" class="control pk-btn f-type" type="button" aria-haspopup="listbox" aria-expanded="false" title="工項類型（可複選）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-item"/></svg><span class="pk-label">全部類型</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-state" class="control pk-btn f-state" type="button" aria-haspopup="listbox" aria-expanded="false" title="工項狀態：未結案／已結案／全部，可再複選特定狀態">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-state"/></svg><span class="pk-label">未結案</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-assignee" class="control pk-btn f-assignee" type="button" aria-haspopup="listbox" aria-expanded="false" title="指派對象（可複選、可搜尋人員）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-user"/></svg><span class="pk-label">指派給我</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
       </div>
+      <div class="adv-bar">
+        <button id="btn-adv" class="adv-toggle" type="button" aria-expanded="false" aria-controls="adv-grid" title="建立者、優先權、Iteration、Area、標籤、建立與更新時間">
+          <svg class="ic adv-chev" aria-hidden="true"><use href="#i-chevron-right"/></svg><svg class="ic" aria-hidden="true"><use href="#i-filter"/></svg><span>進階篩選</span><span id="adv-count" class="adv-count hidden" aria-live="polite"></span>
+        </button>
+        <span id="adv-summary" class="adv-summary"></span>
+      </div>
+      <div id="adv-grid" class="filter-grid adv-grid hidden" role="group" aria-label="進階篩選">
+        <button id="pk-creator" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="建立者（可複選、可搜尋人員）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-user"/></svg><span class="pk-label">全部建立者</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-priority" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="優先權（可複選）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-flag"/></svg><span class="pk-label">全部優先權</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-iteration" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Iteration Path（可複選，含子路徑）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-iteration"/></svg><span class="pk-label">全部 Iteration</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-area" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Area Path（可複選，含子路徑）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-area"/></svg><span class="pk-label">全部 Area</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-tags" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="標籤（可複選，符合任一或全部）">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-tag"/></svg><span class="pk-label">全部標籤</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-created" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="建立時間區間">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-calendar"/></svg><span class="pk-label">建立時間不限</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+        <button id="pk-changed" class="control pk-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="最後更新時間區間">
+          <svg class="ic pk-icon" aria-hidden="true"><use href="#i-clock"/></svg><span class="pk-label">更新時間不限</span><svg class="ic pk-chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </button>
+      </div>
+      <div id="exact-note" class="exact-note hidden" role="status"></div>
     </section>
 
-    <main class="content">
-      <div id="banner" class="banner hidden"></div>
+    <!-- 結果列：筆數、清除篩選、展開收合、顯示模式 -->
+    <div id="list-bar" class="listbar">
+      <div class="listbar-count">
+        <strong id="list-count">—</strong>
+        <span id="list-scope" class="muted"></span>
+        <span id="sync-status" class="sync-status hidden" role="status" aria-live="polite"></span>
+      </div>
+      <div class="listbar-tools">
+        <div class="sort-group" role="group" aria-label="排序">
+          <button id="btn-sort" class="btn btn-ghost btn-sm sort-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="排序方式">
+            <svg class="ic" aria-hidden="true"><use href="#i-sort"/></svg><span id="sort-label" class="btn-label">最後更新</span>
+          </button>
+          <button id="btn-sort-dir" class="btn btn-icon btn-sm" type="button" title="降冪（新到舊）" aria-label="切換升冪／降冪">
+            <svg class="ic" aria-hidden="true"><use id="sort-dir-icon" href="#i-arrow-down"/></svg>
+          </button>
+        </div>
+        <button id="btn-clear-filters" class="btn btn-ghost btn-sm hidden" type="button" title="清除搜尋與篩選，恢復預設查詢條件">
+          <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg><span>清除篩選</span>
+        </button>
+        <button id="btn-expand-all" class="btn btn-icon btn-sm" type="button" title="全部展開" aria-label="全部展開">
+          <svg class="ic" aria-hidden="true"><use href="#i-expand-all"/></svg>
+        </button>
+        <button id="btn-collapse-all" class="btn btn-icon btn-sm" type="button" title="全部收合" aria-label="全部收合">
+          <svg class="ic" aria-hidden="true"><use href="#i-collapse-all"/></svg>
+        </button>
+        <div class="seg seg-icons" id="view-mode" role="group" aria-label="顯示模式">
+          <button type="button" data-view="compact" aria-pressed="true" title="精簡：編號、標題、類型與狀態" aria-label="精簡模式">
+            <svg class="ic" aria-hidden="true"><use href="#i-view-compact"/></svg>
+          </button>
+          <button type="button" data-view="detailed" aria-pressed="false" title="詳細：另外顯示指派對象、Iteration 與更新時間" aria-label="詳細模式">
+            <svg class="ic" aria-hidden="true"><use href="#i-view-detailed"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
 
-      <!-- Settings View -->
-      <section id="view-settings" class="panel-box hidden">
-        <div class="panel-box-title">
-          <span>Azure DevOps 連線與 PAT 設定</span>
-          <button id="btn-close-settings" class="btn btn-sm">✕</button>
+    <main id="content" class="content">
+      <div id="banner" class="banner hidden" role="status">
+        <svg class="ic banner-icon" aria-hidden="true"><use href="#i-info"/></svg>
+        <span id="banner-text" class="banner-text"></span>
+        <button id="banner-close" class="banner-close" type="button" title="關閉訊息" aria-label="關閉訊息">
+          <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+
+      <!-- 設定頁 -->
+      <section id="view-settings" class="page hidden" aria-labelledby="settings-title">
+        <div class="page-head">
+          <button id="btn-close-settings" class="btn btn-ghost btn-sm" type="button" title="返回工項清單">
+            <svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>返回</span>
+          </button>
+          <h2 id="settings-title" class="page-title">連線與偏好設定</h2>
         </div>
-        <div class="field">
-          <label>Azure DevOps / TFS Collection 網址</label>
-          <input id="cfg-url" type="url" placeholder="https://tfs.company.com/tfs/DefaultCollection">
-        </div>
-        <div class="field">
-          <label>認證方式</label>
-          <select id="cfg-auth-mode">
-            <option value="pat">PAT（個人存取權杖）</option>
-            <option value="windows">Windows 整合驗證（目前登入的網域帳號）</option>
-          </select>
-          <div id="cfg-auth-hint" class="detail-hint"></div>
-        </div>
-        <div class="field">
-          <label id="cfg-pat-label">PAT (Personal Access Token)</label>
-          <input id="cfg-pat" type="password" placeholder="輸入新的 PAT（留空則保留已儲存的 PAT）">
-          <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);">
-            <span id="cfg-pat-status">尚未儲存 PAT</span>
-            <button id="btn-clear-pat" class="btn btn-sm btn-danger hidden" type="button">清除 PAT</button>
+
+        <div id="conn-section" class="form-section">
+          <h3 class="form-section-title">連線</h3>
+          <div class="field">
+            <label for="cfg-url">Azure DevOps / TFS Collection 網址</label>
+            <input id="cfg-url" class="control" type="url" spellcheck="false" placeholder="https://tfs.company.com/tfs/DefaultCollection">
           </div>
-        </div>
-        <div class="field">
-          <label>TFS REST API 版本</label>
-          <select id="cfg-api-version">
-            <option value="4.1">4.1 (TFS 2018)</option>
-            <option value="5.0" selected>5.0 (TFS 2018 Update 2 / Server 2019)</option>
-            <option value="6.0">6.0 (Azure DevOps Server 2020)</option>
-            <option value="7.0">7.0 (Azure DevOps Server 2022+)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--fg);font-weight:400;">
+          <div class="field">
+            <label for="cfg-auth-mode">認證方式</label>
+            <select id="cfg-auth-mode" class="control">
+              <option value="pat">PAT（個人存取權杖）</option>
+              <option value="windows">Windows 整合驗證（目前登入的網域帳號）</option>
+            </select>
+            <div id="cfg-auth-hint" class="hint"></div>
+          </div>
+          <div class="field">
+            <label id="cfg-pat-label" for="cfg-pat">PAT (Personal Access Token)</label>
+            <input id="cfg-pat" class="control" type="password" autocomplete="off" placeholder="輸入新的 PAT（留空則保留已儲存的 PAT）">
+            <div class="field-row">
+              <span id="cfg-pat-status" class="hint">尚未儲存 PAT</span>
+              <button id="btn-clear-pat" class="btn btn-sm btn-danger hidden" type="button">清除 PAT</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cfg-api-version">TFS REST API 版本</label>
+            <select id="cfg-api-version" class="control">
+              <option value="4.1">4.1 (TFS 2018)</option>
+              <option value="5.0" selected>5.0 (TFS 2018 Update 2 / Server 2019)</option>
+              <option value="6.0">6.0 (Azure DevOps Server 2020)</option>
+              <option value="7.0">7.0 (Azure DevOps Server 2022+)</option>
+            </select>
+          </div>
+          <label class="check">
             <input id="cfg-insecure-tls" type="checkbox">
             <span>允許內網自簽 HTTPS 憑證</span>
           </label>
-        </div>
-        <div class="field">
-          <label for="cfg-max-items">清單最多載入的工項數</label>
-          <input id="cfg-max-items" type="number" min="50" max="5000" step="50" placeholder="1000">
-          <div class="detail-hint">符合條件的工項超過這個數量時，只載入最近更新的這些筆（清單上方仍會顯示真實總數）。調高會讓載入變慢。範圍 50–5000，預設 1000。</div>
-        </div>
-        <div class="form-actions" style="justify-content:flex-start;">
-          <button id="btn-test-conn" class="btn" type="button">🔌 測試連線並載入專案</button>
-        </div>
-        <div class="field">
-          <label>預設專案（選填，留空則顯示所有專案）</label>
-          <div id="project-combo" class="combo">
-            <input id="cfg-project" type="text" autocomplete="off" spellcheck="false"
-                   role="combobox" aria-expanded="false" aria-controls="project-combo-list"
-                   placeholder="輸入專案名稱或描述來搜尋，留空代表全部專案">
-            <button id="cfg-project-clear" class="combo-clear hidden" type="button" title="清除，改為全部專案">×</button>
-            <div id="project-combo-list" class="combo-list hidden" role="listbox"></div>
+          <div class="form-actions start">
+            <button id="btn-test-conn" class="btn" type="button">
+              <svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg><span class="btn-label">測試連線並載入專案</span>
+            </button>
           </div>
         </div>
-        <div class="field">
-          <label>一鍵派工預設 Agent</label>
-          <input id="cfg-agent" type="text" placeholder="claude">
+
+        <div id="alias-section" class="form-section">
+          <h3 class="form-section-title">專案（配色、名稱與順序）</h3>
+          <h4 class="fs-sub">配色</h4>
+          <div class="field">
+            <span class="label" id="pc-mode-label">配色模式</span>
+            <div id="pc-mode" class="seg" role="radiogroup" aria-labelledby="pc-mode-label">
+              <button type="button" role="radio" data-mode="multi" aria-checked="true" title="每個專案使用不同色系（8 色輪循）">多色</button>
+              <button type="button" role="radio" data-mode="tonal" aria-checked="false" title="同一色系，以深淺與背景濃淡區分專案">同色系</button>
+              <button type="button" role="radio" data-mode="uniform" aria-checked="false" title="所有專案使用相同色系與樣式">統一</button>
+            </div>
+          </div>
+          <div class="field">
+            <span class="label" id="pc-hue-label">主要色系</span>
+            <div id="pc-hues" class="pc-hues" role="radiogroup" aria-labelledby="pc-hue-label"></div>
+            <div id="pc-hue-hint" class="hint"></div>
+          </div>
+          <div id="pc-preview" class="pc-preview" aria-label="配色預覽"></div>
+          <div class="pc-tools">
+            <span class="hint">變更後立即套用並保存在這台電腦，不需按「儲存設定」；不影響工項類型、狀態等語意顏色。</span>
+            <button id="btn-pc-reset" class="btn btn-sm btn-ghost" type="button" title="改回多色模式（各專案恢復原本的顏色）">
+              <svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>還原預設配色</span>
+            </button>
+          </div>
+          <h4 id="alias-order-head" class="fs-sub">名稱與順序</h4>
+          <div class="hint">自訂名稱：為以案號命名的專案取好認的名稱，只用於本外掛的顯示與搜尋，不會修改 TFS。顯示順序：拖曳左側把手（或選取把手後按 ↑／↓）調整清單依專案分組時的順序，與工項排序分開保存；搜尋或篩選時只調整看得到的專案，其他專案位置不變；新專案加在最後。</div>
+          <div class="field-row alias-tools">
+            <input id="alias-search" class="control" type="search" autocomplete="off" spellcheck="false" placeholder="搜尋案號、專案名稱或自訂名稱" aria-label="搜尋專案">
+            <div class="seg" id="alias-filter" role="group" aria-label="顯示範圍">
+              <button type="button" data-filter="all" class="active">全部</button>
+              <button type="button" data-filter="set">已命名</button>
+              <button type="button" data-filter="unset">未命名</button>
+            </div>
+          </div>
+          <div class="field-row alias-tools">
+            <span id="alias-summary" class="hint"></span>
+            <span class="alias-io">
+              <button id="btn-order-reset" class="btn btn-sm btn-ghost" type="button" title="清除自訂順序，改回依名稱排序">
+                <svg class="ic" aria-hidden="true"><use href="#i-undo"/></svg><span>預設順序</span>
+              </button>
+              <button id="btn-alias-import" class="btn btn-sm btn-ghost" type="button" title="從 JSON 匯入名稱對照（先預覽，不會直接覆蓋）">
+                <svg class="ic" aria-hidden="true"><use href="#i-import"/></svg><span>匯入</span>
+              </button>
+              <button id="btn-alias-export" class="btn btn-sm btn-ghost" type="button" title="匯出目前 Collection 的名稱對照 JSON，可分享給同事">
+                <svg class="ic" aria-hidden="true"><use href="#i-export"/></svg><span>匯出</span>
+              </button>
+            </span>
+          </div>
+          <div id="alias-io-panel" class="alias-io-panel hidden"></div>
+          <div id="alias-list" class="alias-list" role="list"></div>
+          <div id="alias-actions" class="alias-actions hidden">
+            <span id="alias-dirty" class="hint"></span>
+            <button id="btn-alias-discard" class="btn btn-sm btn-ghost" type="button">捨棄</button>
+            <button id="btn-alias-save" class="btn btn-sm btn-primary" type="button">儲存名稱</button>
+          </div>
         </div>
-        <div class="form-actions">
+
+        <div id="links-section" class="form-section">
+          <h3 class="form-section-title">Orca 專案關聯</h3>
+          <label class="check">
+            <input id="cfg-autolink" type="checkbox" checked>
+            <span>切換 Orca 專案或 Workspace 時，自動帶入關聯的 TFS 專案並重新查詢</span>
+          </label>
+          <div class="hint">只調整「專案」條件，其他搜尋條件保留。未建立關聯的 Orca 專案不會自動切換；手動選擇專案後，直到下一次切換 Orca 專案前都不會被覆蓋。開啟外掛時，目前 Orca 專案有關聯就優先使用，否則恢復上次使用的專案。</div>
+          <div id="links-current" class="links-current"></div>
+          <div class="field-row links-tools">
+            <input id="links-search" class="control" type="search" autocomplete="off" spellcheck="false" placeholder="搜尋 Orca 專案" aria-label="搜尋 Orca 專案">
+            <button id="btn-links-refresh" class="btn btn-sm" type="button" title="重新讀取 Orca 專案並偵測 Git remote">
+              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>重新偵測</span>
+            </button>
+          </div>
+          <div id="links-list" class="links-list"></div>
+        </div>
+
+        <div id="dispatch-section" class="form-section">
+          <h3 class="form-section-title">聊天派送對應</h3>
+          <div class="hint">工項「傳送至聊天」時，依 TFS 專案決定要開在哪個 Orca 專案。未設定的 TFS 專案會依上方「Orca 專案關聯」反查；仍無法判斷（沒有或有多個關聯）時，傳送前會請你手動選擇，不會自動改用目前的工作區。</div>
+          <div id="dispatch-map" class="cd-map"></div>
+        </div>
+
+        <div id="prompt-section" class="form-section">
+          <h3 class="form-section-title">AI 任務與 Prompt</h3>
+          <div class="hint">傳送至聊天時可選擇任務類型（一般聊天、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃），每種任務使用這裡的 Prompt 範本；派送前可展開「Prompt」預覽並臨時修改（不影響範本）。修改後請按下方「儲存設定」。</div>
+          <div id="prompt-settings" class="ps"></div>
+        </div>
+
+        <div id="list-section" class="form-section">
+          <h3 class="form-section-title">清單與 Agent</h3>
+          <div class="field">
+            <label for="cfg-project">預設專案（選填，留空則顯示所有專案）</label>
+            <div id="project-combo" class="combo">
+              <input id="cfg-project" class="control" type="text" autocomplete="off" spellcheck="false"
+                     role="combobox" aria-expanded="false" aria-controls="project-combo-list"
+                     placeholder="輸入專案名稱、描述或自訂名稱搜尋，留空代表全部專案">
+              <button id="cfg-project-clear" class="combo-clear hidden" type="button" title="清除，改為全部專案" aria-label="清除預設專案">
+                <svg class="ic" aria-hidden="true"><use href="#i-close"/></svg>
+              </button>
+              <div id="project-combo-list" class="combo-list hidden" role="listbox"></div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cfg-max-items">清單最多載入的工項數</label>
+            <input id="cfg-max-items" class="control" type="number" min="50" max="5000" step="50" placeholder="1000">
+            <div class="hint">清單最多可載入的工項數（含「載入更多」）。由 TFS 對全部符合的工項篩選與排序後，依目前的排序方式取前面這些筆；清單上方會分別顯示總數、已載入與尚未載入的筆數。範圍 50–5000，預設 1000。</div>
+          </div>
+          <div class="field">
+            <label for="cfg-agent">一鍵派工預設 Agent（舊版介面相容）</label>
+            <input id="cfg-agent" class="control" type="text" spellcheck="false" placeholder="claude">
+            <div class="hint">v1.8 起改用工項詳情底部的「傳送至聊天」選擇 Agent；此設定只供舊版「傳送給 Agent」介面（tfs.launchAgent）使用。</div>
+          </div>
+        </div>
+
+        <div id="perf-section" class="form-section">
+          <h3 class="form-section-title">效能與快取</h3>
+          <label class="check">
+            <input id="cfg-cache-enabled" type="checkbox" checked>
+            <span>啟用本機快取（重新開啟時先顯示上次的資料，再背景更新）</span>
+          </label>
+          <div class="hint">快取只存在這台電腦（使用者資料夾），依 TFS 網址、Collection 與登入身分分開保存，不包含 PAT 或密碼。停用時會刪除已存的快取。</div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="cfg-cache-ttl">快取保留天數</label>
+              <input id="cfg-cache-ttl" class="control" type="number" min="1" max="90" step="1" placeholder="7">
+            </div>
+            <div class="field">
+              <label for="cfg-cache-max">快取容量上限（MB）</label>
+              <input id="cfg-cache-max" class="control" type="number" min="20" max="2000" step="10" placeholder="200">
+            </div>
+          </div>
+          <div class="field-row cache-tools">
+            <span id="cache-usage" class="hint"></span>
+            <button id="btn-clear-cache" class="btn btn-sm" type="button" title="刪除所有快取資料；專案別名、收藏、排序與其他偏好不受影響">清除快取</button>
+          </div>
+          <label class="check">
+            <input id="cfg-bg-refresh" type="checkbox" checked>
+            <span>顯示快取後自動在背景向 TFS 更新</span>
+          </label>
+          <div class="hint">關閉時，有快取就只顯示快取（標示資料時間），按重新整理才向 TFS 取得最新資料。</div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="cfg-auto-refresh">定時背景更新</label>
+              <select id="cfg-auto-refresh" class="control">
+                <option value="0">不定時更新</option>
+                <option value="5">每 5 分鐘</option>
+                <option value="10">每 10 分鐘</option>
+                <option value="30">每 30 分鐘</option>
+                <option value="60">每 60 分鐘</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cfg-page-size">每次載入筆數</label>
+              <input id="cfg-page-size" class="control" type="number" min="50" max="1000" step="50" placeholder="200">
+            </div>
+          </div>
+          <div class="hint">清單先載入這個筆數，捲到最下方可「載入更多」，直到「清單最多載入的工項數」。範圍 50–1000，預設 200。</div>
+        </div>
+
+        <div class="form-actions sticky-actions">
           <button id="btn-save-settings" class="btn btn-primary" type="button">儲存設定</button>
         </div>
       </section>
 
-      <!-- Create Work Item View -->
-      <section id="view-create" class="panel-box hidden">
-        <div class="panel-box-title">
-          <span>新增 Azure DevOps 工項</span>
-          <button id="btn-close-create" class="btn btn-sm">✕</button>
+      <!-- 新增工項 -->
+      <section id="view-create" class="page hidden" aria-labelledby="create-title-head">
+        <div class="page-head">
+          <button id="btn-close-create" class="btn btn-ghost btn-sm" type="button" title="返回工項清單">
+            <svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>返回</span>
+          </button>
+          <h2 id="create-title-head" class="page-title">新增工項</h2>
         </div>
-        <div class="field">
-          <label>所屬專案 *</label>
-          <select id="create-project"></select>
-        </div>
-        <div class="field">
-          <label>工項類型</label>
-          <div class="pill-group" id="create-type-pills">
-            <button type="button" data-type="Task" class="active">Task</button>
-            <button type="button" data-type="Bug">Bug</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>標題 *</label>
-          <input id="create-title" type="text" placeholder="輸入工項標題...">
-        </div>
-        <div class="field">
-          <label id="create-desc-label">說明 (Description)</label>
-          <textarea id="create-desc" placeholder="輸入詳細內容、需求或重現步驟..."></textarea>
-        </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-section">
           <div class="field">
-            <label>優先權 (Priority)</label>
-            <select id="create-priority">
-              <option value="">預設</option>
-              <option value="1">1 - 最高</option>
-              <option value="2" selected>2 - 高</option>
-              <option value="3">3 - 中</option>
-              <option value="4">4 - 低</option>
-            </select>
+            <label for="create-project">所屬專案 *</label>
+            <select id="create-project" class="control"></select>
           </div>
-          <div class="field" style="justify-content:flex-end;">
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--fg);font-weight:400;padding-bottom:6px;">
+          <div class="field">
+            <label>工項類型</label>
+            <div class="seg seg-lg" id="create-type-pills" role="group" aria-label="工項類型">
+              <button type="button" data-type="Task" class="active" aria-pressed="true"><svg class="ic t-task" aria-hidden="true"><use href="#i-task"/></svg>Task</button>
+              <button type="button" data-type="Bug" aria-pressed="false"><svg class="ic t-bug" aria-hidden="true"><use href="#i-bug"/></svg>Bug</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="create-title">標題 *</label>
+            <input id="create-title" class="control" type="text" placeholder="輸入工項標題">
+          </div>
+          <div class="field">
+            <label id="create-desc-label" for="create-desc">說明 (Description)</label>
+            <textarea id="create-desc" class="control" placeholder="輸入詳細內容、需求或重現步驟"></textarea>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="create-priority">優先權 (Priority)</label>
+              <select id="create-priority" class="control">
+                <option value="">預設</option>
+                <option value="1">1 - 最高</option>
+                <option value="2" selected>2 - 高</option>
+                <option value="3">3 - 中</option>
+                <option value="4">4 - 低</option>
+              </select>
+            </div>
+            <label class="check check-bottom">
               <input id="create-assign-me" type="checkbox" checked>
               <span>指派給我</span>
             </label>
           </div>
+          <div class="field">
+            <label for="create-iteration">Iteration Path（選填，留空使用專案預設）</label>
+            <input id="create-iteration" class="control" type="text" placeholder="例如：MyProject\Sprint 1">
+          </div>
         </div>
-        <div class="field">
-          <label>Iteration Path（選填，留空使用專案預設）</label>
-          <input id="create-iteration" type="text" placeholder="例如：MyProject\Sprint 1">
-        </div>
-        <div class="form-actions">
+        <div class="form-actions sticky-actions">
           <button id="btn-cancel-create" class="btn" type="button">取消</button>
           <button id="btn-submit-create" class="btn btn-primary" type="button">建立工項</button>
         </div>
       </section>
 
-      <!-- Detail View -->
-      <section id="view-detail" class="detail-view hidden">
-        <div class="detail-topbar">
-          <span id="detail-header-id" class="detail-id">#0</span>
-          <div class="detail-top-actions">
-            <button id="btn-detail-open" class="btn btn-sm" title="在瀏覽器中開啟 TFS 頁面">↗ 開啟</button>
-            <button id="btn-close-detail" class="btn btn-sm">← 返回</button>
+      <!-- 工項詳情 -->
+      <section id="view-detail" class="detail-view hidden" aria-labelledby="detail-title">
+        <!-- 固定資訊區：不隨頁籤切換 -->
+        <div class="detail-fixed">
+          <div class="detail-topbar">
+            <button id="btn-close-detail" class="btn btn-ghost btn-sm" type="button" title="返回工項清單（保留篩選與捲動位置）">
+              <svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span>返回清單</span>
+            </button>
+            <button id="btn-detail-up" class="btn btn-ghost btn-sm hidden" type="button" title="回到上一筆工項">
+              <svg class="ic" aria-hidden="true"><use href="#i-chevron-left"/></svg><span id="detail-up-label">上一筆</span>
+            </button>
+            <div class="detail-top-actions">
+              <button id="btn-detail-refresh" class="btn btn-icon btn-sm" type="button" title="重新取得這筆工項的最新內容" aria-label="重新整理這筆工項">
+                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+              </button>
+              <button id="btn-detail-copy" class="btn btn-sm" type="button" title="複製編號與標題">
+                <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span class="btn-label">複製</span>
+              </button>
+              <button id="btn-detail-open" class="btn btn-sm" type="button" title="在瀏覽器開啟原始工項">
+                <svg class="ic" aria-hidden="true"><use href="#i-open"/></svg><span class="btn-label">開啟原始工項</span>
+              </button>
+            </div>
           </div>
+
+          <nav id="detail-trail" class="detail-trail hidden" aria-label="瀏覽路徑"></nav>
+
+          <header class="detail-head">
+            <div id="detail-badges" class="detail-meta">
+              <span id="detail-header-id" class="detail-id">#0</span>
+            </div>
+            <h2 id="detail-title" class="detail-title"></h2>
+            <div class="detail-sub">
+              <div id="detail-project" class="detail-project"></div>
+              <div id="detail-assignee" class="detail-assignee"></div>
+            </div>
+          </header>
+
+          <div id="detail-sync" class="detail-sync hidden" role="status"></div>
         </div>
 
-        <div id="detail-badges" class="wi-meta"></div>
-        <h2 id="detail-title" class="detail-title"></h2>
-        <dl id="detail-info" class="detail-info"></dl>
+        <!-- 頁籤（按鈕由 detail-view.js 建立） -->
+        <div id="detail-tabs" class="dtabs"></div>
 
-        <div id="detail-parents-wrap" class="detail-section hidden">
-          <div class="detail-section-label">上層需求</div>
-          <div id="detail-parents" class="detail-parents"></div>
+        <!-- 頁籤內容：獨立垂直捲動 -->
+        <div id="detail-body" class="detail-body">
+          <section id="dpanel-desc" class="dpanel"><div class="dpanel-body"></div></section>
+          <section id="dpanel-comments" class="dpanel" hidden><div class="dpanel-body"></div></section>
+          <section id="dpanel-attachments" class="dpanel" hidden><div class="dpanel-body"></div></section>
+          <section id="dpanel-links" class="dpanel" hidden>
+            <section id="detail-parents-wrap" class="detail-section hidden" aria-label="上層路徑">
+              <h3 class="dblock-title"><svg class="ic" aria-hidden="true"><use href="#i-tree"/></svg><span>上層路徑</span></h3>
+              <div id="detail-parents" class="detail-parents"></div>
+            </section>
+            <div class="dpanel-body"></div>
+          </section>
+          <section id="dpanel-other" class="dpanel" hidden>
+            <dl id="detail-info" class="detail-info"></dl>
+            <div class="dpanel-body"></div>
+          </section>
         </div>
 
-        <div class="detail-section">
-          <div class="detail-section-label">說明 / 重現步驟</div>
-          <div id="detail-desc" class="detail-desc"></div>
-        </div>
-
-        <div class="detail-actions">
-          <div class="detail-section-label">傳送給 Agent</div>
-          <div class="detail-agent-row">
-            <select id="detail-agent-target" class="filter-select"></select>
-            <button id="btn-refresh-agents" class="btn btn-sm" type="button" title="重新偵測目前視窗的 Agent">↻</button>
-          </div>
-          <button id="btn-launch-agent" class="btn btn-primary btn-block" type="button">💬 傳送到聊天視窗</button>
-          <div id="launch-agent-hint" class="detail-hint">內容只會放進輸入框，不會自動送出，由你確認後按 Enter</div>
-        </div>
+        <!-- 傳送至聊天（內容由 chat-dispatch.js 建立）：固定在底部，不隨頁籤切換 -->
+        <section id="chat-dispatch" class="detail-actions" aria-label="傳送至聊天"></section>
       </section>
 
-      <!-- Work Items List -->
-      <section id="view-list"></section>
+      <!-- 工項清單 -->
+      <section id="view-list" class="list" aria-label="工項清單"></section>
+      <div id="live-region" class="sr-only" aria-live="polite"></div>
     </main>
   </div>
 
+  <!-- 共用浮動選單（專案、類型、狀態、指派、排序、搜尋紀錄、關聯設定） -->
+  <div id="pk-pop" class="pk-pop hidden" role="dialog" aria-modal="false"></div>
+
+  <script src="ui-helpers.js"></script>
+  <script src="vendor/purify.min.js"></script>
+  <script src="rich-content.js"></script>
+  <script src="media.js"></script>
+  <script src="image-viewer.js"></script>
+  <script src="detail-view.js"></script>
+  <script src="settings-save.js"></script>
+  <script src="chat-dispatch.js"></script>
   <script src="panel.js"></script>
 </body>
 </html>

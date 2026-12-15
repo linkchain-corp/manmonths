@@ -6,7 +6,10 @@ const helper = fileURLToPath(new URL('./windows-request.ps1', import.meta.url));
 const makeError = (message, code = 'action_failed', fallbackToPat = false) =>
   Object.assign(new Error(message), { code, fallbackToPat });
 
-export async function tfsRequestWindows(config, relativePath, { method = 'GET', body = null, contentType = 'application/json' } = {}, dependencies = {}) {
+export async function tfsRequestWindows(config, relativePath, { method = 'GET', body = null, contentType = 'application/json', responseType = 'json', maxBytes = 0 } = {}, dependencies = {}) {
+  const binary = responseType === 'binary';
+  // base64 會讓輸出變成約 4/3 倍；文字回應維持原本 40 MB 的上限
+  const outputLimit = binary ? Math.ceil((maxBytes || 64 * 1024 * 1024) * 1.4) + 1024 * 1024 : 40 * 1024 * 1024;
   const platform = dependencies.platform ?? process.platform;
   const spawn = dependencies.spawn ?? spawnProcess;
   const readOnly = ['GET', 'HEAD'].includes(method.toUpperCase());
@@ -42,10 +45,10 @@ export async function tfsRequestWindows(config, relativePath, { method = 'GET', 
     timer = setTimeout(() => {
       finish(makeError('連線 TFS 伺服器逾時，請檢查網路或內網 VPN 連線。', 'timeout'));
       child.kill();
-    }, dependencies.timeoutMs ?? 30000);
+    }, dependencies.timeoutMs ?? (binary ? 110000 : 30000));
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > 40 * 1024 * 1024) {
+      if (size > outputLimit) {
         finish(makeError('TFS 回應過大，請縮小查詢範圍。'));
         child.kill();
       } else output.push(chunk);
@@ -65,12 +68,12 @@ export async function tfsRequestWindows(config, relativePath, { method = 'GET', 
         finish(makeError('Windows 原生驗證程式無法執行；請確認 PowerShell 未被系統原則或防毒封鎖。', 'unavailable', response.kind === 'unavailable' || readOnly));
       } else finish(null, response);
     });
-    child.stdin.end(JSON.stringify({ url: url.href, method, body: body === null ? null : JSON.stringify(body), contentType, allowInsecureTls: Boolean(config.allowInsecureTls) }), 'utf8');
+    child.stdin.end(JSON.stringify({ url: url.href, method, body: body === null ? null : JSON.stringify(body), contentType, allowInsecureTls: Boolean(config.allowInsecureTls), ...(binary ? { binary: true, maxBytes: maxBytes || 64 * 1024 * 1024 } : {}) }), 'utf8');
   });
   if (result.kind) {
     if (result.kind === 'timeout') throw makeError('連線 TFS 伺服器逾時，請檢查網路或內網 VPN 連線。', 'timeout');
     if (result.kind === 'tls') throw makeError('SSL 憑證驗證失敗：若為公司內網自簽憑證，請在設定勾選「允許內網自簽 HTTPS 憑證」。');
-    if (result.kind === 'size') throw makeError('TFS 回應過大，請縮小查詢範圍。');
+    if (result.kind === 'size') throw makeError(binary ? '檔案超過可下載的大小上限。' : 'TFS 回應過大，請縮小查詢範圍。', 'too_large');
     throw makeError('無法連線至 TFS，請確認網址、網路或內網 VPN 連線。');
   }
   const status = result.status;
@@ -79,6 +82,13 @@ export async function tfsRequestWindows(config, relativePath, { method = 'GET', 
   if (status === 403) throw makeError('TFS 權限不足 (HTTP 403)：目前登入的帳號沒有此操作的權限。', 'not_permitted');
   if (status === 404) throw makeError('找不到 TFS 資源 (HTTP 404)：請檢查 Collection 網址與專案名稱是否正確。', 'invalid_params');
   if (status >= 300 && status < 400) throw makeError(`TFS 回傳重新導向 (HTTP ${status})：請改用最終的 Collection 網址。`, 'invalid_params');
+  if (binary && status >= 200 && status < 300) {
+    if (typeof result.base64 !== 'string') throw makeError('Windows 原生驗證程式未回傳檔案內容。', 'unavailable', readOnly);
+    const buffer = Buffer.from(result.base64, 'base64');
+    // 收到 HTML 登入頁（例如驗證被導向）時不當作檔案
+    if (/text\/html/i.test(String(result.contentType || ''))) throw makeError('TFS 未回傳檔案內容，可能收到登入頁；請確認驗證設定。', 'not_permitted', readOnly);
+    return { buffer, contentType: String(result.contentType || ''), size: buffer.length };
+  }
   let parsed;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = undefined; }
   if (status >= 200 && status < 300) {

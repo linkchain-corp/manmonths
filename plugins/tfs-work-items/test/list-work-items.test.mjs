@@ -1,3 +1,4 @@
+import './helpers/isolate-cache.mjs';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import activate from '../worker/index.mjs';
@@ -68,11 +69,13 @@ test('單一狀態（舊的 state 參數）仍然可用', async () => {
   assert.ok(res.items.every((i) => i.state === '作用中'));
 });
 
-test('選到已關閉類狀態時，仍然不會顯示已關閉的工項', async () => {
-  const { list } = await boot(makeItems());
+test('v1.5.0：明確勾選已結案狀態時，會查出該狀態的工項（「所有狀態」不再暗中排除）', async () => {
+  const { tfs, list } = await boot(makeItems());
   const res = await list({ scope: 'all', states: ['已關閉'] });
-  assert.equal(res.total, 0);
-  assert.equal(res.items.length, 0);
+  const expected = tfs.items.filter((i) => i.state === '已關閉').length;
+  assert.ok(expected > 0);
+  assert.equal(res.total, expected);
+  assert.ok(res.items.every((i) => i.state === '已關閉'));
 });
 
 test('單引號等特殊字元的狀態名稱不會破壞查詢', async () => {
@@ -117,14 +120,17 @@ test('依專案篩選時，total 與筆數都是該專案的', async () => {
   assert.equal(res.items.length, expected);
 });
 
-test('#ID 直接查詢：只回傳那一筆，total 為 1；找不到時為 0 筆', async () => {
+test('#ID 直接查詢：只回傳那一筆，total 為 1；找不到時回傳 0 筆並標示 notFound', async () => {
   const items = makeItems();
   const { list } = await boot(items);
   const hit = await list({ search: `#${items[5].id}` });
   assert.equal(hit.total, 1);
   assert.deepEqual(hit.items.map((i) => i.id), [items[5].id]);
   assert.equal(hit.truncated, false);
-  await assert.rejects(list({ search: '#99999999' }), /TF401232|404/);
+  assert.equal(hit.exactId, items[5].id);
+  const miss = await list({ search: '#99999999' });
+  assert.equal(miss.total, 0);
+  assert.equal(miss.notFound, true);
 });
 
 // ---- 「清單最多載入的工項數」設定 ----

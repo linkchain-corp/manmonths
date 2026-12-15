@@ -16,10 +16,12 @@ public class TfsNativeResponse {
     public string text;
     public string kind;
     public string message;
+    public string base64;
+    public string contentType;
 }
 
 public static class TfsNativeRequest {
-    public static TfsNativeResponse Send(string url, string method, string body, bool hasBody, string contentType, bool allowInsecureTls) {
+    public static TfsNativeResponse Send(string url, string method, string body, bool hasBody, string contentType, bool allowInsecureTls, bool binary, long maxBytes) {
         HttpWebResponse response = null;
         try {
             var uri = new Uri(url);
@@ -31,7 +33,7 @@ public static class TfsNativeRequest {
             request.Timeout = 25000;
             request.ReadWriteTimeout = 25000;
             request.Method = method;
-            request.Accept = "application/json";
+            request.Accept = binary ? "*/*" : "application/json";
             request.UserAgent = "Orca-TFS-WorkItems";
             // The opt-in exception applies only to this request, not system/user TLS settings.
             if (allowInsecureTls && uri.Scheme == "https")
@@ -52,11 +54,15 @@ public static class TfsNativeRequest {
                 byte[] buffer = new byte[16384];
                 int count;
                 while ((count = stream.Read(buffer, 0, buffer.Length)) > 0) {
-                    if (bytes.Length + count > 32 * 1024 * 1024)
-                        return new TfsNativeResponse { kind = "size", message = "TFS response exceeds 32 MiB" };
+                    if (bytes.Length + count > maxBytes)
+                        return new TfsNativeResponse { kind = "size", message = "TFS response exceeds the size limit" };
                     bytes.Write(buffer, 0, count);
                 }
                 bytes.Position = 0;
+                int code = (int)response.StatusCode;
+                // Binary (attachments, images): only successful bodies are returned; error bodies stay text.
+                if (binary && code >= 200 && code < 300)
+                    return new TfsNativeResponse { status = code, base64 = Convert.ToBase64String(bytes.ToArray()), contentType = response.ContentType };
                 using (var reader = new StreamReader(bytes, Encoding.UTF8, true))
                     return new TfsNativeResponse { status = (int)response.StatusCode, text = reader.ReadToEnd() };
             }
@@ -73,7 +79,10 @@ public static class TfsNativeRequest {
 }
 '@
     $body = if ($null -eq $inputRequest.body) { $null } else { [string]$inputRequest.body }
-    $result = [TfsNativeRequest]::Send([string]$inputRequest.url, [string]$inputRequest.method, $body, ($null -ne $inputRequest.body), [string]$inputRequest.contentType, [bool]$inputRequest.allowInsecureTls)
+    $binary = [bool]$inputRequest.binary
+    $maxBytes = [long](32 * 1024 * 1024)
+    if ($binary -and $inputRequest.maxBytes) { $maxBytes = [long][Math]::Min([long]$inputRequest.maxBytes, [long](64 * 1024 * 1024)) }
+    $result = [TfsNativeRequest]::Send([string]$inputRequest.url, [string]$inputRequest.method, $body, ($null -ne $inputRequest.body), [string]$inputRequest.contentType, [bool]$inputRequest.allowInsecureTls, $binary, $maxBytes)
     [Console]::Out.Write(($result | ConvertTo-Json -Compress -Depth 4))
 } catch {
     [Console]::Out.Write((@{ kind = 'unavailable'; message = $_.Exception.Message } | ConvertTo-Json -Compress))
