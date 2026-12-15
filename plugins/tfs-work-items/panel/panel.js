@@ -45,6 +45,15 @@
   let currentView = 'list';
   let currentGroupKeys = [];
 
+  // v1.9.0 專案頁籤：只切換目前查詢結果的顯示範圍，不改變查詢條件、不呼叫 TFS
+  let activeTab = '';           // 目前頁籤：'' 為「全部」，否則為專案名稱
+  let preSearchTab = '';        // 開始搜尋前的頁籤（清除搜尋後恢復）
+  let tabSearch = '';           // 目前頁籤選擇所依據的搜尋文字
+  let tabCollKey = '';          // 目前 Collection（頁籤選擇依 Collection 分開保存）
+  let currentTabs = [];         // 依目前已取得的工項產生的專案頁籤 [{ key, name, label, count }]
+  const tabScroll = new Map();  // 檢視鍵（版面＋頁籤）-> 捲動位置；只在同一份查詢結果內有效
+  let listScrollView = '';      // 離開清單時的檢視鍵
+
   // 個人偏好：顯示模式、專案收合狀態、配色（第一階段），收藏、最近使用、查詢條件、自動關聯（第二階段）
   let prefs = UI.normalizePrefs(null);
   let prefsTimer = null;
@@ -79,6 +88,13 @@
   const btnExpandAll = $('btn-expand-all');
   const btnCollapseAll = $('btn-collapse-all');
   const viewModeSeg = $('view-mode');
+  const listLayoutSeg = $('list-layout');
+  const projectTabsBar = $('project-tabs');
+  const ptFixed = projectTabsBar.querySelector('.pt-fixed');
+  const ptTrack = projectTabsBar.querySelector('.pt-track');
+  const ptPrev = projectTabsBar.querySelector('.pt-prev');
+  const ptNext = projectTabsBar.querySelector('.pt-next');
+  const ptMore = $('pt-more');
 
   // Filters
   let settingsCombo = null; // 設定頁預設專案（可搜尋）
@@ -281,13 +297,17 @@
 
   function showView(name) {
     Picker.close();
-    if (currentView === 'list' && name !== 'list') listScrollTop = content.scrollTop;
+    if (currentView === 'list' && name !== 'list') {
+      listScrollTop = content.scrollTop;
+      listScrollView = viewKey();
+    }
     if (currentView === 'detail' && name !== 'detail') leaveDetail(); // 釋放詳情的圖片與預覽
     currentView = name;
     const isList = name === 'list';
     viewList.classList.toggle('hidden', !isList);
     filtersBar.classList.toggle('hidden', !isList);
     listBar.classList.toggle('hidden', !isList);
+    projectTabsBar.classList.toggle('hidden', !isList || !isTabsLayout());
     content.classList.toggle('is-list', isList);
     content.classList.toggle('is-detail', name === 'detail'); // 詳情：固定資訊區＋頁籤，內容區自己捲動
     viewSettings.classList.toggle('hidden', name !== 'settings');
@@ -300,7 +320,8 @@
   function returnToList() {
     showView('list');
     applyStateFilter();
-    const top = listScrollTop;
+    // 離開期間背景更新使目前專案消失（回到「全部」）時，不套用另一個頁籤的捲動位置
+    const top = viewKey() === listScrollView ? listScrollTop : (tabScroll.get(viewKey()) || 0);
     content.scrollTop = top;
     requestAnimationFrame(() => { content.scrollTop = top; });
   }
@@ -924,6 +945,7 @@
     const cfg = await callWorker('tfs.getConfig');
     cfgUrl.value = cfg.tfsUrl || '';
     currentTfsUrl = cfg.tfsUrl || '';
+    onCollectionMaybeChanged();
     cfgAuthMode.value = cfg.authMode === 'windows' ? 'windows' : 'pat';
     updateAuthModeUI();
     if (settingsCombo) settingsCombo.setValue(cfg.project || '');
@@ -2226,6 +2248,7 @@
             prefs.groupBy = g;
             savePrefs();
             renderedCount.clear();
+            tabScroll.clear();
             content.scrollTop = 0;
             renderList();
           }
@@ -2466,7 +2489,10 @@
     let list = list0;
     rememberPeople(list);
     if (ensureItem && !exactInfo && !list.some((i) => i.id === ensureItem.id)) list = [ensureItem, ...list];
-    if (key !== lastKey) renderedCount.clear(); // 換了查詢：重新計算每組已繪製的筆數
+    if (key !== lastKey) {
+      renderedCount.clear(); // 換了查詢：重新計算每組已繪製的筆數
+      tabScroll.clear();     // 舊條件的捲動位置不適用於新結果
+    }
     allItems = list;
     listState = 'ready';
     lastKey = key;
@@ -2482,6 +2508,7 @@
     syncedAt = 0;
     fromCache = false;
     renderedCount.clear();
+    tabScroll.clear();
   }
 
   /**
@@ -2507,6 +2534,7 @@
     const key = UI.queryKey(plan.req);
     // 同樣條件的查詢正在進行或剛完成時不重複送出（手動重新整理會強制查詢）
     if (!force && (key === inflightKey || (!inflightKey && key === lastKey && listState === 'ready' && (syncState === 'ok' || syncState === 'cached')))) return;
+    noteSearchForTabs(plan.req.search);
     if (!preserveBanner && !background) hideBanner();
     const seq = ++listSeq;
     previewSeq++; // 進行中的預覽作廢
@@ -2833,6 +2861,7 @@
       btnCollapseAll.disabled = currentGroupKeys.every((k) => collapsed.has(k));
     }
     setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
+    setSegValue(listLayoutSeg, 'data-layout', prefs.listLayout);
     viewList.dataset.sync = syncState;
     renderSyncStatus();
   }
@@ -2958,7 +2987,9 @@
   let itemById = new Map();
   let rowHeight = { compact: 0, detailed: 0 };
   const FLAT_KEY = '\u0000all';
+  const TAB_KEY_PREFIX = '\u0000tab:'; // 專案頁籤各自的已繪製筆數（與分組清單分開）
   let flatSpacer = null;
+  const tabSpacers = new Map();
 
   const spacerObserver = typeof IntersectionObserver === 'function'
     ? new IntersectionObserver((entries) => {
@@ -3131,6 +3162,12 @@
 
   // 依目前狀態繪製清單；資料或設定改變時重複呼叫，只更新有差異的節點
   function renderList() {
+    updateProjectTabs();
+    renderListBody();
+    renderProjectTabs();
+  }
+
+  function renderListBody() {
     currentGroupKeys = [];
     itemById = new Map(allItems.map((i) => [i.id, i]));
 
@@ -3190,7 +3227,16 @@
     const budget = { left: INITIAL_BUDGET };
     const blocks = [];
 
-    if (isGrouped()) {
+    if (isTabsLayout() && activeTab) {
+      // 專案頁籤：只顯示這個專案的工項（不重複顯示專案標題），組內維持伺服器的排序結果
+      const list = items.filter((i) => (i.projectName || 'unknown') === activeTab);
+      const key = TAB_KEY_PREFIX + activeTab;
+      blocks.push(...groupNodes(key, list, detailed, budget, () => {
+        let sp = tabSpacers.get(key);
+        if (!sp) { sp = makeSpacer(key); tabSpacers.set(key, sp); }
+        return sp;
+      }));
+    } else if (isGrouped()) {
       // 依專案分組；組內維持伺服器的排序結果。專案順序使用自訂順序（與工項排序分開）
       const groups = new Map();
       for (const item of items) {
@@ -3247,6 +3293,330 @@
       for (const id of cardCache.keys()) if (!itemById.has(id)) cardCache.delete(id);
     }
     updateListBar();
+  }
+
+  // ---- v1.9.0：專案頁籤 ----
+  // 頁籤依「目前已取得、符合搜尋與篩選條件」的工項產生；只切換顯示範圍，不改變查詢、不呼叫 TFS。
+  const isTabsLayout = () => prefs.listLayout === 'tabs';
+  // 檢視鍵：各版面、各頁籤分別記憶捲動位置
+  const viewKey = () => `${prefs.listLayout}\u0000${isTabsLayout() ? activeTab : ''}`;
+  const tabNodes = new Map(); // 頁籤 key -> { btn, sig }
+  let tabStripSig = '';
+  let tabShownKey = null;     // 上次已捲動到可視範圍的頁籤
+
+  function tabLabelOf(key, item) {
+    return findProjectByName(key) ? projectLabelOf(key) : ((item && item.projectLabel) || key);
+  }
+
+  // 換了 Collection：改用該 Collection 記住的頁籤，舊的捲動位置不適用
+  function onCollectionMaybeChanged() {
+    const ck = UI.collectionKey(currentTfsUrl);
+    if (ck === tabCollKey) return;
+    tabCollKey = ck;
+    activeTab = (ck && prefs.projectTabs[ck]) || '';
+    preSearchTab = activeTab;
+    tabSearch = '';
+    tabScroll.clear();
+    tabShownKey = null;
+  }
+
+  // 設定目前頁籤；搜尋中的選擇只是暫時的，不保存（重新開啟時沒有搜尋條件）
+  function setActiveTab(tab) {
+    if (tab === activeTab) return false;
+    activeTab = tab;
+    if (!tabSearch && tabCollKey) {
+      prefs.projectTabs = UI.rememberProjectTab(prefs.projectTabs, tabCollKey, tab);
+      savePrefs();
+    }
+    return true;
+  }
+
+  // 每次送出查詢前：換了關鍵字或編號搜尋就回到「全部」；清除搜尋後恢復搜尋前的頁籤
+  function noteSearchForTabs(search) {
+    const s = String(search || '').trim();
+    if (s === tabSearch) return;
+    if (!tabSearch) preSearchTab = activeTab;
+    tabSearch = s;
+    activeTab = s ? '' : preSearchTab;
+  }
+
+  // 依目前結果更新頁籤清單；目前專案已沒有符合的工項時回到「全部」（載入中不判斷）
+  function updateProjectTabs() {
+    if (listState !== 'ready' || !isTabsLayout()) {
+      currentTabs = [];
+      return;
+    }
+    const keys0 = [...new Set(items.map((i) => i.projectName || 'unknown'))];
+    ensureProjectColors([...projects.map((p) => p.name), ...keys0]); // 與分組清單相同的專案配色
+    currentTabs = UI.buildProjectTabs(items, fullProjectOrder(keys0), tabLabelOf);
+    const next = UI.resolveActiveTab(activeTab, currentTabs, { ready: true });
+    if (next !== activeTab) {
+      const gone = activeTab;
+      setActiveTab(next);
+      if (gone && currentView === 'list') liveRegion.textContent = `專案「${projectLabelOf(gone)}」已沒有符合條件的工項，已切換到全部`;
+    }
+  }
+
+  function tabCountText(count, partial) {
+    return `${count}${partial ? '+' : ''}`;
+  }
+
+  function tabNode(key) {
+    let n = tabNodes.get(key);
+    if (n) return n;
+    const btn = el('button', 'ptab');
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.dataset.key = key;
+    btn.addEventListener('click', () => switchTab(key));
+    btn.addEventListener('keydown', onTabKey);
+    n = { btn, sig: '' };
+    tabNodes.set(key, n);
+    return n;
+  }
+
+  function paintTab(n, t, { partial, selected, loading }) {
+    const isAll = t.key === '';
+    const color = isAll ? '' : projectColorClass(t.key);
+    const sig = [t.label, t.name, t.count, partial, loading, color, selected].join('\u0001');
+    if (n.sig === sig) return n.btn;
+    n.sig = sig;
+    const b = n.btn;
+    b.className = `ptab${isAll ? ' is-all' : ` ${color}`}${selected ? ' is-active' : ''}`;
+    b.setAttribute('aria-selected', String(selected));
+    b.tabIndex = selected ? 0 : -1;
+    b.setAttribute('aria-controls', 'view-list');
+    b.textContent = '';
+    if (!isAll) b.appendChild(el('span', 'pt-dot'));
+    b.appendChild(el('span', 'pt-label', t.label));
+    const countText = loading ? '…' : tabCountText(t.count, partial);
+    b.appendChild(el('span', 'pt-count', countText));
+    const nText = loading ? '載入中' : partial ? `已載入 ${t.count} 筆（清單尚未完整載入，實際可能更多）` : `${t.count} 筆`;
+    if (isAll) {
+      b.title = loading ? '全部專案（載入中）'
+        : partial ? `全部專案\n已載入 ${t.count}／${listMeta.queryLimitReached ? `${listMeta.total}+` : listMeta.total} 筆符合條件（清單尚未完整載入）`
+          : `全部專案\n${t.count} 筆`;
+    } else {
+      b.title = `${t.label}\n原始專案名稱：${t.name || '（未分類）'}\n${nText}`;
+    }
+    b.setAttribute('aria-label', `${t.label}，${loading ? '載入中' : partial ? `已載入 ${t.count} 筆` : `${t.count} 筆`}`);
+    return b;
+  }
+
+  function renderProjectTabs() {
+    const show = isTabsLayout() && currentView === 'list' && listState !== 'blocked' && listState !== 'error' && listState !== 'idle';
+    projectTabsBar.classList.toggle('hidden', !show);
+    if (!show) { tabStripSig = ''; return; }
+    const loading = listState !== 'ready';
+    const partial = !loading && listMeta.truncated && !exactInfo;
+    const allNode = tabNode('');
+    if (ptFixed.firstChild !== allNode.btn) reconcile(ptFixed, [allNode.btn]);
+    paintTab(allNode, { key: '', label: '全部', name: '', count: items.length }, { partial, selected: activeTab === '' || loading, loading });
+    const nodes = currentTabs.map((t) => paintTab(tabNode(t.key), t, { partial, selected: activeTab === t.key && !loading, loading: false }));
+    reconcile(ptTrack, nodes);
+    // 不再出現的頁籤釋放節點（大量專案切換條件時不累積）
+    if (tabNodes.size > currentTabs.length + 1 + 50) {
+      const keep = new Set(['', ...currentTabs.map((t) => t.key)]);
+      for (const k of tabNodes.keys()) if (!keep.has(k)) tabNodes.delete(k);
+    }
+    const sig = currentTabs.map((t) => `${t.key}\u0001${t.label}\u0001${t.count}`).join('\u0002') + `\u0003${partial}`;
+    if (sig !== tabStripSig) {
+      tabStripSig = sig;
+      updateTabOverflow();
+    }
+    // 選中的頁籤捲動到可視範圍（重新開啟時頁籤要等結果出現才存在）
+    if (tabShownKey !== activeTab && !loading && scrollTabIntoView(activeTab, false)) tabShownKey = activeTab;
+    viewList.dataset.tab = activeTab;
+  }
+
+  // 頁籤超出可視範圍：顯示左右捲動與溢出選單
+  function updateTabOverflow() {
+    if (projectTabsBar.classList.contains('hidden')) return;
+    // 不切換 class 來量測（避免中斷進行中的平滑捲動）：顯示按鈕時，頁籤列少了按鈕的寬度
+    const has = projectTabsBar.classList.contains('is-overflow');
+    const navW = has ? ptPrev.offsetWidth + ptNext.offsetWidth + ptMore.offsetWidth : 0;
+    const over = ptTrack.scrollWidth > ptTrack.clientWidth + navW + 1;
+    if (over !== has) projectTabsBar.classList.toggle('is-overflow', over);
+    updateTabNav();
+  }
+
+  function updateTabNav() {
+    const max = ptTrack.scrollWidth - ptTrack.clientWidth;
+    ptPrev.disabled = ptTrack.scrollLeft <= 1;
+    ptNext.disabled = ptTrack.scrollLeft >= max - 1;
+    projectTabsBar.classList.toggle('at-start', ptPrev.disabled);
+    projectTabsBar.classList.toggle('at-end', ptNext.disabled);
+  }
+
+  const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+  // 把選中的頁籤捲動到可視範圍（只捲動頁籤列，不影響清單）
+  function scrollTabIntoView(key, smooth = true) {
+    const n = tabNodes.get(key);
+    if (!n || !ptTrack.contains(n.btn)) {
+      if (key !== '') return false;
+      if (ptTrack.scrollLeft) ptTrack.scrollTo({ left: 0, behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
+      return true;
+    }
+    const b = n.btn;
+    const pad = 26; // 大於兩側淡出的寬度
+    const left = b.offsetLeft;
+    const right = left + b.offsetWidth;
+    let to = null;
+    if (left - pad < ptTrack.scrollLeft) to = Math.max(0, left - pad);
+    else if (right + pad > ptTrack.scrollLeft + ptTrack.clientWidth) to = right + pad - ptTrack.clientWidth;
+    // 距離遠（例如從溢出選單選到最後面的專案）直接跳過去；鄰近的頁籤才平滑捲動
+    const near = to !== null && Math.abs(to - ptTrack.scrollLeft) <= ptTrack.clientWidth * 1.5;
+    if (to !== null) ptTrack.scrollTo({ left: to, behavior: smooth && near && !reducedMotion() ? 'smooth' : 'auto' });
+    return true;
+  }
+
+  // 切換頁籤：記住目前頁籤的捲動位置，恢復目標頁籤上次的位置；只重繪，不查詢
+  function switchTab(key, { focus = false } = {}) {
+    if (!isTabsLayout() || listState !== 'ready') return;
+    if (key !== '' && !currentTabs.some((t) => t.key === key)) return;
+    if (key !== activeTab) {
+      tabScroll.set(viewKey(), content.scrollTop);
+      setActiveTab(key);
+      tabShownKey = key; // 下面以平滑捲動把頁籤帶到可視範圍
+      renderList();
+      const top = tabScroll.get(viewKey()) || 0;
+      content.scrollTop = top;
+      const t = currentTabs.find((x) => x.key === key);
+      liveRegion.textContent = key ? `${t ? t.label : key}，${t ? t.count : 0} 筆` : `全部專案，${items.length} 筆`;
+    }
+    scrollTabIntoView(key, true);
+    if (focus) tabNodes.get(key)?.btn.focus({ preventScroll: true });
+  }
+
+  // 頁籤鍵盤操作：←／→ 切換、Home／End 到第一個／最後一個
+  function onTabKey(e) {
+    const keys = ['', ...currentTabs.map((t) => t.key)];
+    const i = keys.indexOf(e.currentTarget.dataset.key);
+    let j = -1;
+    if (e.key === 'ArrowRight') j = Math.min(keys.length - 1, i + 1);
+    else if (e.key === 'ArrowLeft') j = Math.max(0, i - 1);
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = keys.length - 1;
+    if (j < 0) return;
+    e.preventDefault();
+    switchTab(keys[j], { focus: true });
+  }
+
+  // 溢出選單：列出全部頁籤，可搜尋專案名稱及別名
+  function openTabMenu() {
+    if (listState !== 'ready') return;
+    const partial = listMeta.truncated && !exactInfo;
+    const all = { key: '', label: '全部', name: '', count: items.length };
+    Picker.open({
+      anchor: ptMore,
+      title: '專案頁籤',
+      multi: false,
+      searchable: true,
+      alignRight: true,
+      minWidth: 240,
+      placeholder: '搜尋專案名稱或別名',
+      emptyText: '沒有符合的專案',
+      footer: partial ? '數字為已載入的筆數，清單尚未完整載入' : '',
+      sections: (q) => [{
+        items: [all, ...currentTabs].filter((t) => UI.matchProjectTab(t, q)).map((t) => ({
+          kind: 'radio',
+          value: t.key,
+          label: t.label,
+          sub: `${t.key && t.name && t.name !== t.label ? `${t.name} · ` : ''}${tabCountText(t.count, partial)} 筆`,
+          color: t.key ? projectColorClass(t.key) : '',
+          title: t.key ? `${t.label}\n原始專案名稱：${t.name || '（未分類）'}` : '全部專案',
+          checked: t.key === activeTab
+        }))
+      }],
+      onPick: (it) => {
+        switchTab(it.value);
+        return 'close';
+      }
+    });
+  }
+
+  // 切換版面（分組清單／專案頁籤）：保留搜尋、篩選與排序，各版面分別記憶捲動位置
+  function setListLayout(layout) {
+    if (!UI.LIST_LAYOUTS.includes(layout) || layout === prefs.listLayout) return;
+    if (currentView === 'list') tabScroll.set(viewKey(), content.scrollTop);
+    Picker.close();
+    prefs.listLayout = layout;
+    savePrefs();
+    tabShownKey = null;
+    tabStripSig = '';
+    renderList();
+    content.scrollTop = tabScroll.get(viewKey()) || 0;
+    liveRegion.textContent = layout === 'tabs' ? '已切換為專案頁籤' : '已切換為分組清單';
+  }
+
+  // 以滑鼠按住頁籤列左右拖曳來捲動；移動超過門檻才算拖曳，放開後不觸發頁籤點擊
+  const TAB_PAN_THRESHOLD = 5;
+  function setupTabPan() {
+    let pan = null;
+    let suppressClick = false;
+    const end = (e) => {
+      if (!pan) return;
+      const moved = pan.moved;
+      if (pan.captured && ptTrack.hasPointerCapture?.(pan.id)) ptTrack.releasePointerCapture(pan.id);
+      pan = null;
+      ptTrack.classList.remove('is-panning');
+      if (moved && e && e.type === 'pointerup') {
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+      }
+    };
+    ptTrack.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      if (ptTrack.scrollWidth <= ptTrack.clientWidth + 1) return;
+      pan = { id: e.pointerId, x: e.clientX, left: ptTrack.scrollLeft, moved: false, captured: false };
+    });
+    ptTrack.addEventListener('pointermove', (e) => {
+      if (!pan || e.pointerId !== pan.id) return;
+      if (!(e.buttons & 1)) { end(e); return; }
+      const dx = e.clientX - pan.x;
+      if (!pan.moved) {
+        if (Math.abs(dx) < TAB_PAN_THRESHOLD) return;
+        pan.moved = true;
+        ptTrack.classList.add('is-panning');
+        try { ptTrack.setPointerCapture(pan.id); pan.captured = true; } catch { /* 指標已離開 */ }
+      }
+      e.preventDefault();
+      ptTrack.scrollLeft = pan.left - dx;
+    });
+    ptTrack.addEventListener('pointerup', end);
+    ptTrack.addEventListener('pointercancel', end);
+    ptTrack.addEventListener('lostpointercapture', () => { if (pan && pan.captured) end(null); });
+    // 拖曳後放開不切換頁籤
+    ptTrack.addEventListener('click', (e) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    // 避免拖曳時瀏覽器啟動原生拖放或選取文字
+    ptTrack.addEventListener('dragstart', (e) => e.preventDefault());
+  }
+
+  function setupProjectTabs() {
+    ptMore.addEventListener('click', openTabMenu);
+    ptPrev.addEventListener('click', () => ptTrack.scrollBy({ left: -Math.max(80, ptTrack.clientWidth * 0.7), behavior: reducedMotion() ? 'auto' : 'smooth' }));
+    ptNext.addEventListener('click', () => ptTrack.scrollBy({ left: Math.max(80, ptTrack.clientWidth * 0.7), behavior: reducedMotion() ? 'auto' : 'smooth' }));
+    ptTrack.addEventListener('scroll', updateTabNav, { passive: true });
+    // 滑鼠滾輪在頁籤列上改為水平捲動
+    ptTrack.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      if (ptTrack.scrollWidth <= ptTrack.clientWidth) return;
+      e.preventDefault();
+      ptTrack.scrollLeft += e.deltaY;
+    }, { passive: false });
+    setupTabPan();
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => updateTabOverflow()).observe(projectTabsBar);
+    else window.addEventListener('resize', updateTabOverflow);
+    listLayoutSeg.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-layout]');
+      if (btn) setListLayout(btn.dataset.layout);
+    });
   }
 
   // ---- 專案自訂順序：拖曳（明確的拖曳把手）、鍵盤 Alt+↑／↓、設定頁的排序管理 ----
@@ -5053,11 +5423,13 @@
     }
 
     setupEvents();
+    setupProjectTabs();
     subscribeHostEvents();
     await loadPrefs();
     applyProjectColorPrefs();
     setupSettingsSections();
     setSegValue(viewModeSeg, 'data-view', prefs.viewMode);
+    setSegValue(listLayoutSeg, 'data-layout', prefs.listLayout);
     showView('list');
     updateListBar();
 

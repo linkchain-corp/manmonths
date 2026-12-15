@@ -14,7 +14,7 @@ import { createOrcaCli } from './orca-cli.mjs';
 import { createChatDispatch } from './chat-dispatch.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
-export const PLUGIN_VERSION = '1.8.1';
+export const PLUGIN_VERSION = '1.9.0';
 const SECRET_PAT_KEY = 'tfs_pat';
 const PREFS_KEY = 'panelPrefs.v2';
 
