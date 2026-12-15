@@ -359,15 +359,15 @@
         "ref": "main",
         "path": "plugins/tfs-work-items"
       },
-      "description": "Azure DevOps / 地端 TFS 工項互動面板，支援使用 PAT 查詢、新增（Task / Bug）、更新狀態、留言與一鍵派工給 Orca Agent。",
+      "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天；可選 AI 任務類型、自訂 Prompt 與 MCP 精簡／完整內容傳送模式）。",
       "categories": [
         "tools"
       ],
       "releases": [
         {
-          "version": "1.3.1",
-          "commit": "8857f603801317182c02f572f4e67eaf9938701f",
-          "contentHash": "fa1ee7983d3ec681bb26709afb1928925cec9fceff82878ef25cb00066cfb9a4",
+          "version": "1.8.1",
+          "commit": "01c6f6c60a9f612867c069207c93139ef575ea3f",
+          "contentHash": "0992fe0ec6a29d37097eaefb45082493243cd7746eb56455c48ccea3a8b10161",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.259",
           "name": "Azure DevOps",
@@ -379,10 +379,15 @@
             {
               "kind": "panels",
               "name": "Azure DevOps"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
             }
           ],
           "capabilities": [
             "settings:own",
+            "storage:own",
             "secrets:own",
             "workspace:read",
             "workspace:write",
