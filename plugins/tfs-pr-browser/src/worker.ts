@@ -25,7 +25,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.8.5'
+export const VERSION = '0.8.6'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']

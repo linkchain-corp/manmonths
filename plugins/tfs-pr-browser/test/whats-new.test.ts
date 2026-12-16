@@ -25,7 +25,7 @@ test('updates: legacy preferences show only this release; downgrade is silent; n
 })
 test('updates: skipped releases are bounded, newest first and exclude previous or future versions',()=>{
   const result=upgradeFrom({updates:{lastUsedVersion:'0.4.0'}},'0.8.5')
-  assert.equal(result.notice!.count,releases.filter(r=>compareVersions(r.version,'0.4.0')>0).length)
+  assert.equal(result.notice!.count,releases.filter(r=>compareVersions(r.version,'0.4.0')>0&&compareVersions(r.version,'0.8.5')<=0).length)
   assert.equal(result.notice!.summary.startsWith('更新內容一目了然、背景同步與桌面通知、新 PR 不再漏看'),true)
   assert.equal(result.notice!.summary.length<100,true)
   assert.equal(upgradeFrom({updates:{lastUsedVersion:'0.8.3'}},'0.8.4').notice?.count,1)

@@ -188,8 +188,11 @@ async function loadLinks(force=false){
     if(!data.supported)return
     const [ps,rs]=await Promise.all([bridge.request('meta.projects',{}),bridge.request('meta.repos',{})]);if(seq!==linksSequence)return
     for(const row of linkRows){
-      const box=node('div',undefined,'linkrow'),header=node('strong',row.name+' · '+(row.state==='linked'?'已關聯（'+(row.link.source==='manual'?'手動':'自動')+'）':row.state==='invalid'?'關聯失效':'未關聯'))
-      header.title=row.hostId||'未提供主機';box.append(header);box.classList.add('state-'+row.state)
+      // v0.8.6: name plus separate state / source tags (text, not colour alone) on one compact line.
+      const box=node('div',undefined,'linkrow'),header=node('div',undefined,'linkhead'),name=node('strong',row.name,'linkname')
+      name.title=row.hostId||'未提供主機';header.append(name,node('span',row.state==='linked'?'已關聯':row.state==='invalid'?'關聯失效':'未關聯','linkstate'))
+      if(row.state!=='unlinked'&&row.link)header.append(node('span',row.link.source==='manual'?'手動關聯':'自動關聯','linksource '+(row.link.source==='manual'?'manual':'auto')))
+      box.append(header);box.classList.add('state-'+row.state)
       if(row.reason)box.append(node('p',row.reason,'hint'))
       const controls=node('div',undefined,'row'),project=node('select'),repo=node('select')
       project.setAttribute('aria-label',row.name+' 的 TFS 專案');repo.setAttribute('aria-label',row.name+' 的 TFS 存放庫')
@@ -200,7 +203,7 @@ async function loadLinks(force=false){
       const change=async(unlink)=>{save.disabled=true;remove.disabled=true;try{await bridge.request('links.set',{projectId:row.id,hostId:row.hostId,tfsProjectId:project.value,repoId:unlink?'':repo.value});await loadLinks()}catch(e){$('linksStatus').textContent='關聯更新失敗：'+e.message}finally{save.disabled=false;remove.disabled=false}}
       save.onclick=()=>{if(!repo.value){$('linksStatus').textContent='請先選擇專案及存放庫。';return}change(false)};remove.onclick=()=>change(true)
       const p=ps.projects?.find(p=>p.id===row.link?.tfsProjectId),r=rs.repos?.find(r=>r.id===row.link?.repoId)
-      box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary'))
+      box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary ix i-repo'+(row.link?'':' none')))
       const actions=node('div',undefined,'linkactions'),edit=btn(row.state==='unlinked'?'建立關聯':'修改','small'),cancel=btn('取消','small')
       controls.hidden=true;controls.append(project,repo,save,cancel);searchableSelect(project,{clearable:false});searchableSelect(repo,{clearable:false})
       edit.onclick=()=>{controls.hidden=false;edit.hidden=true;project.focus()}
@@ -234,6 +237,8 @@ function guideTo(action){
   if(action==='links'){openDrawer('linksPanel');return}
   if(action==='soul'){openDrawer('soulPanel');return}
   if(action==='bot'){openDrawer('botPanel');$('botCard').open=true;$('bot').focus();return}
+  if(action==='releases'){openDrawer('whatsNewPanel');return}
+  if(action==='autosync'){openDrawer('settingsPanel');$('autoSyncSection').open=true;$('autoSyncSection').querySelector('summary').focus();return}
   openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'connUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
@@ -2012,7 +2017,8 @@ $('context').onchange=()=>{
   if(projectsReady&&projects.length>1&&chosen.length===projects.length&&chosen.every(id=>projects.some(p=>p.id===id)))chosen=[]
   setProjects(chosen)
 }
-$('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowerCase();for(const row of $('linksRows').children)row.hidden=!row.textContent.toLocaleLowerCase().includes(q)}
+// v0.8.6: the two-tone stripes follow the visible rows, so filtering never puts two rows of one tone together.
+$('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowerCase();let shown=0;for(const row of $('linksRows').children){row.hidden=!row.textContent.toLocaleLowerCase().includes(q);if(!row.hidden)row.classList.toggle('alt',shown++%2===1)}}
 
 // ---- Drag to reorder (v0.5.3) -------------------------------------------------------------------------------------
 // A drag starts only from a header's grip and only after the pointer moves a few pixels, so clicking a header (or the
