@@ -188,8 +188,11 @@ async function loadLinks(force=false){
     if(!data.supported)return
     const [ps,rs]=await Promise.all([bridge.request('meta.projects',{}),bridge.request('meta.repos',{})]);if(seq!==linksSequence)return
     for(const row of linkRows){
-      const box=node('div',undefined,'linkrow'),header=node('strong',row.name+' · '+(row.state==='linked'?'已關聯（'+(row.link.source==='manual'?'手動':'自動')+'）':row.state==='invalid'?'關聯失效':'未關聯'))
-      header.title=row.hostId||'未提供主機';box.append(header);box.classList.add('state-'+row.state)
+      // v0.8.6: name plus separate state / source tags (text, not colour alone) on one compact line.
+      const box=node('div',undefined,'linkrow'),header=node('div',undefined,'linkhead'),name=node('strong',row.name,'linkname')
+      name.title=row.hostId||'未提供主機';header.append(name,node('span',row.state==='linked'?'已關聯':row.state==='invalid'?'關聯失效':'未關聯','linkstate'))
+      if(row.state!=='unlinked'&&row.link)header.append(node('span',row.link.source==='manual'?'手動關聯':'自動關聯','linksource '+(row.link.source==='manual'?'manual':'auto')))
+      box.append(header);box.classList.add('state-'+row.state)
       if(row.reason)box.append(node('p',row.reason,'hint'))
       const controls=node('div',undefined,'row'),project=node('select'),repo=node('select')
       project.setAttribute('aria-label',row.name+' 的 TFS 專案');repo.setAttribute('aria-label',row.name+' 的 TFS 存放庫')
@@ -200,7 +203,7 @@ async function loadLinks(force=false){
       const change=async(unlink)=>{save.disabled=true;remove.disabled=true;try{await bridge.request('links.set',{projectId:row.id,hostId:row.hostId,tfsProjectId:project.value,repoId:unlink?'':repo.value});await loadLinks()}catch(e){$('linksStatus').textContent='關聯更新失敗：'+e.message}finally{save.disabled=false;remove.disabled=false}}
       save.onclick=()=>{if(!repo.value){$('linksStatus').textContent='請先選擇專案及存放庫。';return}change(false)};remove.onclick=()=>change(true)
       const p=ps.projects?.find(p=>p.id===row.link?.tfsProjectId),r=rs.repos?.find(r=>r.id===row.link?.repoId)
-      box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary'))
+      box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary ix i-repo'+(row.link?'':' none')))
       const actions=node('div',undefined,'linkactions'),edit=btn(row.state==='unlinked'?'建立關聯':'修改','small'),cancel=btn('取消','small')
       controls.hidden=true;controls.append(project,repo,save,cancel);searchableSelect(project,{clearable:false});searchableSelect(repo,{clearable:false})
       edit.onclick=()=>{controls.hidden=false;edit.hidden=true;project.focus()}
@@ -234,6 +237,8 @@ function guideTo(action){
   if(action==='links'){openDrawer('linksPanel');return}
   if(action==='soul'){openDrawer('soulPanel');return}
   if(action==='bot'){openDrawer('botPanel');$('botCard').open=true;$('bot').focus();return}
+  if(action==='releases'){openDrawer('whatsNewPanel');return}
+  if(action==='autosync'){openDrawer('settingsPanel');$('autoSyncSection').open=true;$('autoSyncSection').querySelector('summary').focus();return}
   openDrawer('settingsPanel');$(action==='performance'?'performanceSection':'connectionSection').open=true;$(action==='performance'?'cacheMode':'connUrl').focus()
 }
 for(const button of document.querySelectorAll('[data-guide]'))button.onclick=()=>guideTo(button.dataset.guide)
@@ -298,6 +303,7 @@ $('connectionForm').onsubmit=async e=>{e.preventDefault();const b=$('saveConnect
 // Wizard steps ------------------------------------------------------------------------------------------------
 let wzStep=1,wzBusy=false,wzChecked=null,savedBase=''
 function openWizard(step=1){
+  if(updateFlow==='shown')closeUpdate(true)
   if(managementPage)closeManagement()
   fillConnection('intro',savedBase)
   $('onboarding').hidden=false;showStep(connectionConfigured?step:1);renderIntro();$('introTitle').focus()
@@ -1944,19 +1950,19 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='Escape'&&!typing&&!$('detail').hidden&&$('groupMenu').hidden)closeDetail()
 })
 // Management pages keep the PR DOM and query state mounted.
-const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn',soulPanel:'settingsBtn'}
+const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn',soulPanel:'settingsBtn',whatsNewPanel:'settingsBtn'}
 let managementPage='',returnFocus=null,returnScroll=0
-const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','skillAsk','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel'].includes(el.id))
+const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','updateBanner','onboarding','skillAsk','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel','whatsNewPanel'].includes(el.id))
 for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
 function showManagement(id){
-  if(!connectionConfigured){openWizard(1);return}
+  if(!connectionConfigured&&id!=='whatsNewPanel'){openWizard(1);return}
   activeWorkspace?.close()
   if(!managementPage){returnFocus=document.activeElement;returnScroll=window.scrollY}
   managementPage=id;$('onboarding').hidden=true;$('management').hidden=false
   for(const el of mainNodes){el.classList.add('page-hidden')}
   for(const key of Object.keys(DRAWERS)){$(key).hidden=key!==id;$(key).open=key===id;$(DRAWERS[key]).setAttribute('aria-expanded',String(key===id))}
   $('settingsBtn').setAttribute('aria-expanded',String(id!=='helpPanel'))
-  $('pageTitle').textContent=id==='helpPanel'?'使用說明':'設定';$('pageTitle').setAttribute('aria-label',{settingsPanel:'設定：一般設定',botPanel:'設定：審核 Bot',linksPanel:'設定：專案關聯',soulPanel:'設定：Soul 範本',helpPanel:'使用說明'}[id])
+  $('pageTitle').textContent=id==='helpPanel'?'使用說明':'設定';$('pageTitle').setAttribute('aria-label',{settingsPanel:'設定：一般設定',botPanel:'設定：審核 Bot',linksPanel:'設定：專案關聯',soulPanel:'設定：Soul 範本',helpPanel:'使用說明',whatsNewPanel:'設定：更新紀錄'}[id])
   $('settingsNav').hidden=id==='helpPanel'
   for(const b of $('settingsNav').querySelectorAll('button'))b.setAttribute('aria-current',String(b.dataset.settings===id))
   $('pageTitle').focus();window.scrollTo(0,0)
@@ -1973,9 +1979,10 @@ function closeManagement(){
 }
 $('pageBack').onclick=closeManagement
 for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showManagement(b.dataset.settings)
-for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
+for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel'&&id!=='whatsNewPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
 document.addEventListener('keydown',e=>{
+  if(!$('updateBanner').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();$('dismissUpdate').click()}else if(e.key==='Tab')trapFocus(e,$('updateBanner'));return}
   if(!$('newRead').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!newRead?.busy)closeNewRead()}else if(e.key==='Tab')trapFocus(e,$('newRead'));return}
   if(!$('skillAsk').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!skillAsk?.busy)$('skillAskCancel').click()}else if(e.key==='Tab')trapFocus(e,$('skillAsk'));return}
   if(!$('onboarding').hidden){
@@ -2011,7 +2018,8 @@ $('context').onchange=()=>{
   if(projectsReady&&projects.length>1&&chosen.length===projects.length&&chosen.every(id=>projects.some(p=>p.id===id)))chosen=[]
   setProjects(chosen)
 }
-$('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowerCase();for(const row of $('linksRows').children)row.hidden=!row.textContent.toLocaleLowerCase().includes(q)}
+// v0.8.6: the two-tone stripes follow the visible rows, so filtering never puts two rows of one tone together.
+$('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowerCase();let shown=0;for(const row of $('linksRows').children){row.hidden=!row.textContent.toLocaleLowerCase().includes(q);if(!row.hidden)row.classList.toggle('alt',shown++%2===1)}}
 
 // ---- Drag to reorder (v0.5.3) -------------------------------------------------------------------------------------
 // A drag starts only from a header's grip and only after the pointer moves a few pixels, so clicking a header (or the
@@ -2579,6 +2587,9 @@ bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b);paintHis
 // Another location is in use now: everything portable is read again from it.
 bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await reloadPortable()})
 async function reloadPortable(){
+  // Another data center: its own update state decides; an unacknowledged notice here returns on the next start.
+  closeUpdate();updateFlow=''
+  await loadWhatsNew()
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   await loadRepoColors();repoColorRevision++
   try{introDismissed=setupComplete(await store.get(SETUP_KEY),await store.get(INTRO_KEY))||introDismissed}catch{}
@@ -3671,6 +3682,106 @@ function renderRouting(){
 }
 $('routingFilter').oninput=()=>renderRouting()
 $('routingReload').onclick=()=>{loadRouting();loadInventory(true)}
+// ---- v0.8.7 update notice ---------------------------------------------------------------------------------------
+// The worker records the baseline or the pending range on updates.open and never consumes it there. The notice waits
+// while the first-run setup (or another dialog) is open, is claimed once per worker session (updates.present) and is
+// stored as acknowledged only when the user closes it (我知道了, ×, Esc or 查看完整更新紀錄). So the setup wins, a fresh
+// install sees only the setup, reloading the panel does not repeat it, and closing Orca unacknowledged shows it again.
+// updateFlow: '' none · 'pending' known, not claimed · 'claimed' claimed, waiting or hidden by the setup · 'shown' · 'done'
+let updateData=null,updateFocus=null,updateFlow='',updateLoading=null
+const blockingDialog=()=>!$('onboarding').hidden||!$('skillAsk').hidden||!$('newRead').hidden
+function versionCard(release){
+  const li=node('li',undefined,'updrel');li.dataset.version=release.version
+  const head=node('div',undefined,'updrelhead');head.append(node('strong','v'+release.version+' · '+release.title),node('span',release.date||'發布日期未記載','release-date'))
+  const list=node('ul');for(const text of release.highlights)list.append(node('li',text))
+  li.append(head,list)
+  for(const text of release.notices)li.append(node('p','注意：'+text,'release-notice'))
+  return li
+}
+function renderUpdate(notice){
+  const known=!!notice.previous
+  $('updateTitle').textContent='已更新至 v'+notice.version
+  $('updateFrom').textContent=known?'v'+notice.previous:'較早版本'
+  $('updateTo').textContent='v'+notice.version
+  $('updateCount').textContent='本次包含 '+notice.count+' 個版本'
+  $('updateSummary').replaceChildren(...(notice.releases||[]).map(versionCard))
+  $('updateBody').scrollTop=0;$('updateError').textContent=''
+}
+async function showUpdate(){
+  if(!updateData?.notice||updateFlow==='shown'||updateFlow==='done'||blockingDialog())return
+  if(updateFlow==='pending'){
+    updateFlow='claiming'
+    let claim={show:true}
+    try{claim=await bridge.request('updates.present')}catch{/* Unknown: showing beats losing an unacknowledged notice. */}
+    if(!claim?.show){updateFlow='done';return}
+    updateFlow='claimed'
+    if(blockingDialog())return
+  }
+  if(updateFlow!=='claimed')return
+  updateFlow='shown'
+  updateFocus=document.activeElement
+  $('updateBanner').hidden=false;$('updateBanner').showModal();fitUpdate();$('updateBody').scrollTop=0;$('updateTitle').focus()
+}
+/** The list is only as tall as the largest single release (at least UPDATE_MIN_BODY px); the rest scrolls inside. */
+const UPDATE_MIN_BODY=320
+function fitUpdate(){
+  const body=$('updateBody'),cards=[...$('updateSummary').children],style=getComputedStyle(body)
+  const pad=(parseFloat(style.paddingTop)||0)+(parseFloat(style.paddingBottom)||0)
+  const tallest=Math.max(0,...cards.map(c=>c.offsetHeight))
+  body.style.setProperty('--upd-fit',Math.ceil(Math.max(UPDATE_MIN_BODY,tallest+pad))+'px')
+}
+addEventListener('resize',()=>{if(updateFlow==='shown')fitUpdate()})
+/** Hides the dialog. `held`: the setup takes over; the notice comes back when it closes (still unacknowledged). */
+function closeUpdate(held=false){
+  const modal=$('updateBanner');if(modal.hidden)return
+  modal.close();modal.hidden=true
+  if(updateFlow==='shown')updateFlow=held?'claimed':'done'
+  if(!held&&updateFocus&&document.contains(updateFocus))updateFocus.focus()
+  updateFocus=null
+}
+$('updateBanner').addEventListener('cancel',e=>{e.preventDefault();$('dismissUpdate').click()})
+// Whenever the setup closes, by any path, a held notice gets its turn.
+new MutationObserver(()=>{if($('onboarding').hidden&&(updateFlow==='pending'||updateFlow==='claimed'))showUpdate()}).observe($('onboarding'),{attributes:true,attributeFilter:['hidden']})
+function loadWhatsNew(){
+  // One load at a time: a data center switch during start-up must not draw (or claim) the notice twice.
+  if(!updateLoading)updateLoading=readWhatsNew().finally(()=>{updateLoading=null})
+  return updateLoading
+}
+async function readWhatsNew(){
+  try{
+    try{updateData=await bridge.request('updates.open')}catch{updateData=await bridge.request('updates.list')}
+    if(!updateData?.releases)return
+    $('installedVersion').textContent='目前安裝版本：v'+updateData.version
+    const rows=updateData.releases.map((release,index)=>{
+      const item=node('details',undefined,'release-entry');item.dataset.version=release.version;item.open=index===0
+      const heading=node('summary');heading.append(node('strong','v'+release.version+' · '+release.title),node('span',release.date||'發布日期未記載','release-date'))
+      if(release.version===updateData.version)heading.append(node('span','目前安裝','release-current'))
+      item.append(heading)
+      const list=node('ul');for(const text of release.highlights)list.append(node('li',text));item.append(list)
+      for(const text of release.notices)item.append(node('p','注意：'+text,'release-notice'))
+      return item
+    })
+    $('releaseList').replaceChildren(...rows)
+    $('fullChangelog').href=updateData.changelogUrl
+    if(updateData.notice&&updateFlow!=='shown'&&updateFlow!=='claimed'){renderUpdate(updateData.notice);updateFlow='pending';await showUpdate()}
+  }catch{/* Data center unavailable: do not save defaults or interfere with the PR list. */}
+}
+/** Stores the acknowledgement; false (and the dialog stays) when it could not be saved. */
+async function acknowledgeUpdate(button){
+  button.disabled=true
+  try{await bridge.request('updates.dismiss');$('updateError').textContent='';closeUpdate();return true}
+  catch{$('updateError').textContent='尚未儲存已讀狀態，請重試。';return false}finally{button.disabled=false}
+}
+$('fullChangelog').onclick=e=>{e.preventDefault();openUrl($('fullChangelog').href,'完整變更紀錄')}
+$('viewUpdate').onclick=async()=>{
+  if(!await acknowledgeUpdate($('viewUpdate')))return
+  showManagement('whatsNewPanel')
+  const shown=new Set((updateData?.notice?.releases||[]).map(r=>r.version))
+  for(const el of $('releaseList').children)el.open=shown.size?shown.has(el.dataset.version):el.dataset.version===updateData?.version
+  const current=[...$('releaseList').children].find(el=>el.dataset.version===updateData?.version);if(current)current.scrollIntoView({block:'nearest'})
+}
+$('ackUpdate').onclick=()=>acknowledgeUpdate($('ackUpdate'))
+$('dismissUpdate').onclick=()=>acknowledgeUpdate($('dismissUpdate'))
 async function start(){
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   applyDetailLayout()
@@ -3691,6 +3802,7 @@ async function start(){
   try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
   $('queryRange').value=prefs.range
   renderIntro();renderPrefsSummary();if(!$('onboarding').hidden)$('introTitle').focus()
+  await loadWhatsNew()
   loadBots();if(connectionConfigured)loadRouting()
   schedule(true)
   if(connectionConfigured&&(prefs.projects.length||prefs.repos.length))loadRepos()

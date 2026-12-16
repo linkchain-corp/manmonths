@@ -1288,3 +1288,167 @@ table.prs td.c-title .newmark{margin-left:6px;vertical-align:1px}
 #botChip .chipk{white-space:nowrap}
 #botSummary{flex:none;max-width:14em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #botRelaySummary{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* v0.8.5: release notes use the panel's theme tokens and natural wrapping. */
+#updateBanner{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(600px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto;padding:20px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:0 12px 50px color-mix(in srgb,black 33%,transparent);overflow-wrap:anywhere}
+#updateBanner::backdrop{background:color-mix(in srgb,black 53%,transparent)}
+#updateBanner .introhead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+#updateBanner .introeyebrow{font-size:11px;color:var(--sub)}
+#updateBanner h2{font-size:21px;line-height:1.35;margin:5px 0 0}
+#updateSummary{line-height:1.8;margin:16px 0;padding-left:22px}
+#updateSummary>li+li{margin-top:4px}
+#updateError{color:var(--bad);margin-bottom:0}
+.whats-new{min-width:0;padding:12px;overflow-wrap:anywhere}.release-entry{margin:10px 0;border-bottom:1px solid var(--line);padding:10px 0}
+.release-entry>summary{cursor:pointer;line-height:1.7}.release-date{display:inline-block;white-space:nowrap;margin-inline:8px;color:var(--muted);font-size:12px}.release-current{display:inline-block;color:var(--proj);font-size:12px;font-weight:600}
+.release-entry ul{padding-left:22px;line-height:1.8}.release-notice{border-left:3px solid var(--warn);padding:8px 10px;background:var(--card);line-height:1.7}.whats-new a{color:var(--proj);text-decoration:underline}
+
+/* ---- v0.8.6 visual consistency ---------------------------------------------------------------------------------
+   One shared section theme: low-saturation blue-grey (A) and grey-green (B) alternate A, B, A, B. Both hues are mixed
+   from the tone palette above (no new fixed colours) and tuned per theme; a section keeps its tone open or closed.
+   Semantic colours (ok / warn / bad / busy, PR and review states) stay on their own tokens. The PR list is unchanged. */
+:root{--sec-a-hue:color-mix(in srgb,var(--t-slate) 60%,var(--t-blue));--sec-b-hue:color-mix(in srgb,var(--t-slate) 60%,var(--t-green));
+  --sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 8%,var(--card));--sec-b-bg:color-mix(in srgb,var(--sec-b-hue) 8%,var(--card));
+  --sec-a-hover:color-mix(in srgb,var(--sec-a-hue) 13%,var(--card));--sec-b-hover:color-mix(in srgb,var(--sec-b-hue) 13%,var(--card));
+  --sec-a-line:color-mix(in srgb,var(--sec-a-hue) 30%,var(--line));--sec-b-line:color-mix(in srgb,var(--sec-b-hue) 30%,var(--line));
+  --sec-a-rail:color-mix(in srgb,var(--sec-a-hue) 70%,transparent);--sec-b-rail:color-mix(in srgb,var(--sec-b-hue) 70%,transparent);
+  --sec-a-icon:color-mix(in srgb,var(--sec-a-hue) 85%,var(--fg));--sec-b-icon:color-mix(in srgb,var(--sec-b-hue) 85%,var(--fg));
+  --sec-a-icon-bg:color-mix(in srgb,var(--sec-a-hue) 18%,transparent);--sec-b-icon-bg:color-mix(in srgb,var(--sec-b-hue) 18%,transparent);
+  --sec-radius:10px;--sec-row-radius:8px;--sec-gap:8px}
+html.light{--sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 6%,var(--card));--sec-b-bg:color-mix(in srgb,var(--sec-b-hue) 6%,var(--card));
+  --sec-a-hover:color-mix(in srgb,var(--sec-a-hue) 10%,var(--card));--sec-b-hover:color-mix(in srgb,var(--sec-b-hue) 10%,var(--card));
+  --sec-a-line:color-mix(in srgb,var(--sec-a-hue) 26%,var(--line));--sec-b-line:color-mix(in srgb,var(--sec-b-hue) 26%,var(--line));
+  --sec-a-rail:color-mix(in srgb,var(--sec-a-hue) 58%,transparent);--sec-b-rail:color-mix(in srgb,var(--sec-b-hue) 58%,transparent);
+  --sec-a-icon:color-mix(in srgb,var(--sec-a-hue) 80%,var(--fg));--sec-b-icon:color-mix(in srgb,var(--sec-b-hue) 80%,var(--fg));
+  --sec-a-icon-bg:color-mix(in srgb,var(--sec-a-hue) 13%,transparent);--sec-b-icon-bg:color-mix(in srgb,var(--sec-b-hue) 13%,transparent)}
+/* Which tone a section takes: by position among its siblings (cards, help topics, releases) or, for filtered lists, by
+   the .alt class the panel sets on every second visible row. */
+.sec-a,.drawerbody>details.settingsection.card:nth-of-type(odd),#releaseList>.release-entry:nth-child(odd),#updateSummary>.updrel:nth-child(odd),.linkrow{--sec-bg:var(--sec-a-bg);--sec-hover:var(--sec-a-hover);--sec-line:var(--sec-a-line);--sec-rail:var(--sec-a-rail);--sec-icon:var(--sec-a-icon);--sec-icon-bg:var(--sec-a-icon-bg)}
+.sec-b,.drawerbody>details.settingsection.card:nth-of-type(even),#releaseList>.release-entry:nth-child(even),#updateSummary>.updrel:nth-child(even),.linkrow.alt{--sec-bg:var(--sec-b-bg);--sec-hover:var(--sec-b-hover);--sec-line:var(--sec-b-line);--sec-rail:var(--sec-b-rail);--sec-icon:var(--sec-b-icon);--sec-icon-bg:var(--sec-b-icon-bg)}
+.i-search{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cpath d='M10.5 10.5 14 14'/%3E%3C/svg%3E")}
+.i-sort{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.8 2.5v11M2.6 11.3l2.2 2.2 2.2-2.2M11.2 13.5v-11M9 4.7l2.2-2.2 2.2 2.2'/%3E%3C/svg%3E")}
+.i-spark{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.8 9.4 6.6 14.2 8 9.4 9.4 8 14.2 6.6 9.4 1.8 8 6.6 6.6z'/%3E%3C/svg%3E")}
+.i-bell{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.4V7.3a4 4 0 0 1 8 0v4.1l1.2 1.3H2.8zM6.6 13.9a1.5 1.5 0 0 0 2.8 0'/%3E%3C/svg%3E")}
+/* Collapsible sections (一般設定, 審核 Bot, 使用說明): icon | title and description | state | chevron. The whole card,
+   header and body, carries its tone; the left rail and the icon tile use the same hue. */
+.drawerbody>details.settingsection.card{--tone:var(--sec-icon);margin:0 0 var(--sec-gap);border:1px solid var(--sec-line);border-radius:var(--sec-radius);background:var(--sec-bg)}
+.drawerbody>details.settingsection.card::before{width:3px;background:var(--sec-rail);opacity:1}
+.drawerbody>details.settingsection.card>summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-areas:"icon text state chev";align-items:center;gap:4px 10px;min-height:48px;padding:9px 12px 9px 15px;font-size:12.5px}
+.drawerbody>details.settingsection.card>summary>.cardicon{grid-area:icon;width:28px;height:28px;border-radius:8px;color:var(--sec-icon);background:var(--sec-icon-bg)}
+.drawerbody>details.settingsection.card>summary>.cardtext{grid-area:text}
+.drawerbody>details.settingsection.card>summary>.cardstate{grid-area:state;justify-self:end;max-width:16em}
+.drawerbody>details.settingsection.card>summary::after{grid-area:chev;justify-self:center;border-color:var(--sec-icon)}
+.drawerbody>details.settingsection.card>summary:hover{background:var(--sec-hover)}
+.drawerbody>details.settingsection.card[open]>summary{border-bottom:1px solid var(--sec-line)}
+.drawerbody>details.settingsection.card>.cardbody{padding:11px 14px 13px 15px}
+/* Narrow side panel: the state tag moves under the title instead of squeezing it; descriptions take two lines. */
+@media (max-width:480px){
+  .drawerbody>details.settingsection.card>summary{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"icon text chev";gap:4px 8px;padding:8px 10px 8px 13px}
+  .drawerbody>details.settingsection.card>summary:has(>.cardstate){grid-template-areas:"icon text chev" "icon state chev"}
+  .drawerbody>details.settingsection.card>summary>.cardstate{justify-self:start;max-width:100%}
+  .drawerbody>details.settingsection.card>summary .cardtext small{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .drawerbody>details.settingsection.card>.cardbody{padding:10px 10px 12px 13px}}
+/* 使用說明: the same section cards; inside, short headings, lists, example tables and code chips instead of long text. */
+#helpPanel .helpintro{margin:0 0 10px;color:var(--sub);line-height:1.6}
+.helpsec>summary{font-weight:400}
+.helpsec>.cardbody{line-height:1.65}
+.helpsec>.cardbody>h4{display:flex;align-items:center;gap:6px;margin:14px 0 4px;font-size:12.5px;font-weight:650;color:var(--fg)}
+.helpsec>.cardbody>h4::before{content:'';flex:none;width:3px;height:12px;border-radius:2px;background:var(--sec-rail)}
+.helpsec>.cardbody>h4:first-child{margin-top:0}
+.helpsec>.cardbody>p{margin:4px 0 8px}
+.helpsec>.cardbody>:is(ul,ol){margin:4px 0 8px;padding-left:1.4em}
+.helpsec>.cardbody li{margin:3px 0}.helpsec>.cardbody li::marker{color:var(--sec-icon)}
+.helpsec code,.helpsec kbd{font-family:var(--orca-font-mono,monospace);font-size:11.5px;padding:0 5px;border-radius:4px;border:1px solid var(--line-soft);background:color-mix(in srgb,var(--fg) 7%,transparent);color:var(--fg);overflow-wrap:anywhere}
+.helpsec .helpex{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 12px;margin:4px 0 8px;padding:8px 10px;border:1px solid var(--sec-line);border-radius:var(--sec-row-radius);background:var(--card)}
+.helpsec .helpex dt{margin:0;font-weight:600}.helpsec .helpex dd{margin:0;color:var(--sub);min-width:0}
+.helpsec .helpfaq{margin:0 0 8px}
+.helpsec .helpfaq dt{margin:10px 0 2px;font-weight:650}.helpsec .helpfaq dt:first-child{margin-top:0}
+.helpsec .helpfaq dd{margin:0;padding-left:10px;border-left:2px solid var(--sec-line);color:var(--sub)}
+.helpsec .helpnote{margin:8px 0;padding:6px 10px;border-left:3px solid var(--sec-rail);border-radius:0 6px 6px 0;background:var(--card)}
+.helpsec>.cardbody>.btn{margin-top:4px}
+@media (max-width:420px){.helpsec .helpex{grid-template-columns:minmax(0,1fr);gap:1px}.helpsec .helpex dd{margin-bottom:5px}}
+/* 專案關聯: one compact row per Orca project (hundreds stay scannable), soft alternating tones, rounded corners; name,
+   state and source tags on the first line, the TFS project / repository on the second, actions on the right. */
+#linksRows{display:flex;flex-direction:column;gap:4px}
+.linkrow{position:relative;margin:0;padding:7px 10px 7px 14px!important;border:1px solid var(--sec-line);border-radius:var(--sec-row-radius);background:var(--sec-bg);grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;align-items:center}
+.linkrow::before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:0 3px 3px 0;background:var(--sec-rail)}
+.linkrow:hover{background:var(--sec-hover)}
+.linkrow>.linkhead{grid-column:1;display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;min-width:0}
+.linkname{min-width:0;font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.linkstate,.linksource{flex:none;font-size:10.5px;line-height:16px;padding:0 6px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.linkrow.state-linked .linkstate{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent);background:color-mix(in srgb,var(--ok) 10%,transparent)}
+.linkrow.state-invalid .linkstate{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 10%,transparent)}
+.linkrow.state-unlinked .linkstate{color:var(--muted);border-style:dashed}
+.linksource.auto{color:var(--sec-icon);border-color:color-mix(in srgb,var(--sec-icon) 40%,transparent)}
+.linksource.manual{color:var(--sub);background:var(--card)}
+.linkrow>.linksummary{grid-column:1;display:flex;align-items:center;justify-content:flex-start;gap:5px;margin:0;min-width:0;font-size:11.5px;color:var(--sub)}
+.linkrow>.linksummary::before{width:12px;height:12px;color:var(--sec-icon)}
+.linkrow>.linksummary.none{color:var(--muted)}.linkrow>.linksummary.none::before{opacity:.55}
+.linkrow>.hint{grid-column:1;margin:0}
+.linkrow>.linkactions{grid-column:2;grid-row:1/span 2;align-self:center;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.linkrow>.row{margin:6px 0 2px}
+.linkmore>summary{display:inline-flex;align-items:center;min-height:24px;padding:1px 8px;border:1px solid var(--field);border-radius:var(--radius);background:var(--card);color:var(--fg);font-size:12px}
+.linkmore>summary::-webkit-details-marker{display:none}
+.linkmore>summary:hover{background:var(--hover)}
+@media (max-width:420px){.linkrow{grid-template-columns:minmax(0,1fr)}.linkrow>.linkactions{grid-column:1;grid-row:auto;justify-content:flex-start}}
+/* 更新紀錄: version sections in the same alternating tones; the installed-version tag and the notices keep their look. */
+.whats-new{padding:0}
+#installedVersion{margin:0 0 10px;color:var(--sub)}
+#releaseList{display:flex;flex-direction:column;gap:var(--sec-gap)}
+.release-entry{position:relative;margin:0;padding:0;border:1px solid var(--sec-line);border-radius:var(--sec-radius);background:var(--sec-bg);overflow:hidden}
+.release-entry::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sec-rail)}
+.release-entry>summary{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:9px 34px 9px 15px;list-style:none;line-height:1.5}
+.release-entry>summary::-webkit-details-marker{display:none}
+.release-entry>summary::after{content:'';position:absolute;right:15px;top:50%;width:7px;height:7px;margin-top:-6px;border:solid var(--sec-icon);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s}
+.release-entry[open]>summary::after{margin-top:-2px;transform:rotate(-135deg)}
+.release-entry>summary:hover{background:var(--sec-hover)}
+.release-entry[open]>summary{border-bottom:1px solid var(--sec-line)}
+.release-entry>summary>strong{min-width:0;font-size:13px;font-weight:650}
+.release-entry .release-date{margin:0}
+.release-entry>ul{margin:8px 14px 8px 15px;padding-left:1.4em;line-height:1.7}
+.release-entry>ul li::marker{color:var(--sec-icon)}
+.release-entry>.release-notice{margin:0 14px 10px 15px;border-radius:0 6px 6px 0}
+.whats-new>p:last-child{margin:12px 0 0}
+/* Soul 範本: content and actions unchanged; frame, radius, spacing and accent follow the shared section tone (A). */
+.soulgrid{gap:12px}
+.soulitem{--tone:var(--sec-a-icon);border-radius:var(--sec-row-radius);padding:8px 10px 8px 12px}
+.soulitem:hover{background:var(--sec-a-hover)}
+.soulitem[aria-checked=true]{border-color:var(--sec-a-line);background:var(--sec-a-bg);box-shadow:inset 3px 0 0 var(--sec-a-rail)}
+.soulview{--tone:var(--sec-a-icon);border-color:var(--sec-a-line);border-radius:var(--sec-radius)}
+.soulview::before{background:var(--sec-a-rail);opacity:1}
+.soulhead{padding:10px 14px 10px 15px;background:var(--sec-a-bg);border-bottom-color:var(--sec-a-line)}
+.soulmd{padding:12px 14px 14px 15px}
+@media(prefers-reduced-motion:reduce){.release-entry>summary::after{transition:none}}
+@media (forced-colors:active){.drawerbody>details.settingsection.card,.release-entry,.linkrow{border-color:CanvasText}.linkstate,.linksource{border-color:CanvasText}}
+
+/* ---- v0.8.7 update notice: from → to, one card per release, only the list scrolls --------------------------------
+   The title row and the actions stay put; the release cards reuse the v0.8.6 two-tone section tokens. */
+#updateBanner[open]{display:flex;flex-direction:column;overflow:hidden;padding:0}
+#updateBanner .updhead{flex:none;padding:18px 20px 12px;border-bottom:1px solid var(--line)}
+#updateBanner .updhead>div{min-width:0}
+.updrange{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;font-size:13px;color:var(--sub)}
+.updver{font-weight:650;color:var(--fg);font-variant-numeric:tabular-nums}.updver.now{color:var(--proj)}
+.updarrow{color:var(--muted)}
+.updcount{padding:1px 8px;border:1px solid var(--line);border-radius:999px;font-size:12px;white-space:nowrap}
+.vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.updbody{flex:1 1 auto;min-height:0;max-height:var(--upd-fit,340px);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:12px 20px}
+.updbody:focus-visible{outline:2px solid var(--proj);outline-offset:-2px}
+#updateSummary.updlist{list-style:none;margin:0;padding:0;display:grid;gap:8px;line-height:1.6}
+#updateSummary>li+li{margin-top:0}
+.updrel{position:relative;margin:0;padding:9px 14px 10px 15px;border:1px solid var(--sec-line);border-radius:var(--sec-radius,8px);background:var(--sec-bg);overflow:hidden}
+.updrel::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sec-rail)}
+.updrelhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+.updrelhead>strong{min-width:0;font-size:13px;font-weight:650}
+.updrelhead .release-date{margin:0}
+.updrel>ul{margin:4px 0 0;padding-left:1.3em}
+.updrel>ul li::marker{color:var(--sec-icon)}
+.updrel>.release-notice{margin:6px 0 0;border-radius:0 6px 6px 0}
+#updateBanner .updfoot{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin:0;padding:12px 20px;border-top:1px solid var(--line)}
+#updateBanner #updateError{flex:none;margin:0;padding:0 20px}
+#updateBanner #updateError:not(:empty){padding-bottom:12px}
+@media (max-width:420px){
+  #updateBanner{width:calc(100% - 12px);max-height:calc(100dvh - 12px)}
+  #updateBanner .updhead,.updbody,#updateBanner .updfoot{padding-left:12px;padding-right:12px}
+  #updateBanner h2{font-size:18px}
+  #updateBanner .updfoot>.btn{flex:1 1 auto}
+}
+@media (forced-colors:active){.updrel{border-color:CanvasText}}

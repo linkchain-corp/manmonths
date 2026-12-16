@@ -611,7 +611,7 @@ test('Skill answers reach Orca as strict JSON: the manager may leave undefined f
     assert.equal(r.results[0].ok, true)
     assert.ok(undefinedAt(r), 'the raw manager answer has undefined fields (what Orca refused)')
     assert.equal(undefinedAt(JSON.parse(JSON.stringify(r))), null)
-    const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8')
+    const worker = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
     for (const name of ['skills.list', 'skills.apply', 'skills.diff', 'skills.export']) {
       const at = worker.indexOf("orca.panels.handle('" + name + "'"), end = worker.indexOf('})\n', at)
       const body = worker.slice(at, end)

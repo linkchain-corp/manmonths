@@ -1,3 +1,4 @@
+import { createWhatsNew } from './whats-new'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { writeClipboard, writeSettingsExport, writeSoulTemplate, writeSkillSnippet } from './clipboard'
 import { registerBotDispatch } from './bot-dispatch'
@@ -24,7 +25,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.8.4'
+export const VERSION = '0.8.7'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -443,8 +444,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('autoSync.testNotify', async () => notifier.test())
   // ---- v0.6.0 data center: the panel's own settings, status, checks and switching ----------------------------
   const panelKey = (input: any) => { const key = String(input?.key ?? ''); if (!PANEL_KEYS.includes(key)) throw Object.assign(new Error('不支援的設定項目'), { code: 'invalid_params' }); return key }
+  const whatsNew = createWhatsNew(store, VERSION)
+  orca.panels.handle('updates.list', async () => whatsNew.list())
+  orca.panels.handle('updates.open', async () => whatsNew.open())
+  orca.panels.handle('updates.present', async () => whatsNew.present())
+  orca.panels.handle('updates.dismiss', async () => whatsNew.dismiss())
   orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
-  orca.panels.handle('store.set', async (input: any) => { const key = panelKey(input); await store.set(key, input?.value ?? null); return { ok: true } })
+  orca.panels.handle('store.set', async (input: any) => { const key = panelKey(input); if (key === PREFS) await whatsNew.savePrefs(input?.value); else await store.set(key, input?.value ?? null); return { ok: true } })
   /** Why the data center may not switch now (''): every writer of the review history must be stopped. */
   const switchBlocker = (drain: boolean) => {
     const r = dispatcher.relayStatus()

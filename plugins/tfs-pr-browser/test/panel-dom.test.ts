@@ -1,3 +1,4 @@
+import {createWhatsNew} from '../src/whats-new'
 import {assert,test} from 'orca/testing'
 import {JSDOM} from 'jsdom'
 import {readFile} from 'node:fs/promises'
@@ -13,12 +14,15 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
+type Opts={updatesUnavailable?:boolean;updates?:(store:any)=>any;storage?:Map<string,any>;legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
   const dom=new JSDOM(html,{url:'https://preview.invalid/',runScripts:'outside-only'})
   const win=dom.window as any;win.HTMLElement.prototype.scrollIntoView=()=>{};win.scrollTo=()=>{}
+  // jsdom does not implement the browser's modal top layer.
+  win.HTMLDialogElement.prototype.showModal=function(){this.open=true}
+  win.HTMLDialogElement.prototype.close=function(){this.open=false}
   let at=0,next=0
   const tasks=new Map<number,{at:number;fn:()=>void}>()
   const timers={set:(fn:()=>void,ms:number)=>{tasks.set(++next,{at:at+ms,fn});return next},clear:(id:number)=>{tasks.delete(id)}}
@@ -26,7 +30,13 @@ async function setup(opts:Opts={}){
   win.testHelpers={...helpers,createQueryClock:(run:any)=>helpers.createQueryClock(run,timers)}
   const row=(id:number,extra:any={})=>({key:'c|'+G(1)+'|'+G(11)+'|'+id,id,projectId:G(1),project:'DEMO-001',projectName:'範例一',repoId:G(11),repo:'web',title:'PR 標題 '+id,creator:{id:G(101),name:'王小明',account:'EXAMPLE\\ming'},status:'active',draft:false,created:'2026-11-01T00:00:00Z',closed:'',source:'refs/heads/f'+id,target:'refs/heads/main',web:'https://tfs.example.com/tfs/DefaultCollection/'+G(1)+'/_git/'+G(11)+'/pullrequest/'+id,sourceCommit:'a'.repeat(40),reviewers:1,approvals:0,rejections:0,waitingMe:false,updated:'',stale:false,...extra})
   const state:any={rows:[row(1),row(2,{repoId:G(12),repo:'api',key:'c|'+G(1)+'|'+G(12)+'|2'}),row(3,{status:'active',draft:true})],viewState:'complete',stats:{all:3,review:1,mine:2,reviewComplete:true,mineComplete:true,state:'complete'},cached:0,error:''}
-  const calls:{name:string;input:any}[]=[],storage=new Map<string,any>()
+  const calls:{name:string;input:any}[]=[],storage=opts.storage??new Map<string,any>()
+  // v0.8.7: the worker's update service over the same data center keys (prefs, setup.v1, onboarding.v1.dismissed);
+  // `opts.updates` shares one service between panels, i.e. a panel reload inside one Orca session.
+  // The setup flags are left out here (as before v0.8.7), so the many tests with introDismissed are not "legacy upgrades";
+  // whats-new.test.ts covers detecting a version-less upgrade from them.
+  const updateStore={get:async(key:string)=>key!=='prefs'?null:storage.has(key)?JSON.parse(JSON.stringify(storage.get(key))):null,set:async(key:string,value:any)=>{if(state.updateWriteFails)throw new Error('locked');storage.set(key,JSON.parse(JSON.stringify(value)))}}
+  const updates=opts.updates?opts.updates(updateStore):createWhatsNew(updateStore,'0.8.7')
   // v0.5.3: the real worker layout store over a test storage (aliases and custom order, per collection).
   const LBASE='https://tfs.example.com/tfs/DefaultCollection',layoutData=new Map<string,any>()
   const layoutStore=new LayoutStore({get:async(k:string)=>layoutData.has(k)?JSON.parse(JSON.stringify(layoutData.get(k))):null,set:async(k:string,v:any)=>{layoutData.set(k,JSON.parse(JSON.stringify(v)))}})
@@ -71,6 +81,10 @@ async function setup(opts:Opts={}){
     on:(name:string,fn:any)=>{listeners.set(name,fn)},
     request:async(name:string,input:any)=>{
       calls.push({name,input})
+      if(name==='updates.open'){if(opts.updatesUnavailable)throw new Error('unavailable');return updates.open()}
+      if(name==='updates.list')return updates.list()
+      if(name==='updates.present')return updates.present()
+      if(name==='updates.dismiss')return updates.dismiss()
       if(name==='links.list')return {supported:true,rows:opts.links||[]}
       if(name==='layout.get'){await layoutStore.load();return layoutStore.dto(LBASE)}
       if(name==='layout.alias')return layoutStore.setAlias(LBASE,input.projectId,input.alias)
@@ -81,7 +95,7 @@ async function setup(opts:Opts={}){
       if(name==='links.set'){const row=opts.links?.find(r=>r.id===input.projectId);if(row){row.state=input.repoId?'linked':'unlinked';row.link=input.repoId?{tfsProjectId:input.tfsProjectId,repoId:input.repoId,source:'manual'}:null}return {ok:true}}
       // v0.6.0: the panel's own settings go through the worker (data center); the same test map stands in for it.
       if(name==='store.get')return {value:storage.has(input.key)?storage.get(input.key):null}
-      if(name==='store.set'){if(input.key==='onboarding.v1.dismissed'&&opts.introWriteFails)throw new Error('無法儲存');if(input.value===null)storage.delete(input.key);else storage.set(input.key,JSON.parse(JSON.stringify(input.value)));return {ok:true}}
+      if(name==='store.set'){if(input.key==='onboarding.v1.dismissed'&&opts.introWriteFails)throw new Error('無法儲存');if(input.key==='prefs')await updates.savePrefs(input.value);else if(input.value===null)storage.delete(input.key);else storage.set(input.key,JSON.parse(JSON.stringify(input.value)));return {ok:true}}
       if(name==='dataCenter.status')return state.dataCenter??{state:'ready',root:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',isDefault:true,defaultRoot:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',readOnly:false,error:null,notice:'',busy:null,storageId:'11111111-2222-4333-8444-555555555555',schemaVersion:1,layout:'standard',stats:{settingsFiles:6,historyRecords:128,bytes:null,measuredAt:null},blocker:''}
       if(name==='dataCenter.inspect'&&state.inspectHook)return state.inspectHook(input)
       if(name==='dataCenter.apply'&&state.applyHook)return state.applyHook(input)
@@ -2430,14 +2444,14 @@ const SOUL_LIST=[
  {id:'testing',name:'測試品質審核',recommended:false,summary:'只看測試。',focus:['覆蓋'],file:'testing.md',markdown:'# 測試品質審核\n\n專注測試。\n'}]
 const openSettings=async(t:any,page:string)=>{t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="'+page+'"]').click();await t.tick(0)}
 
-test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本四頁，卡片可展開且有狀態',async()=>{
+test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本與更新紀錄五頁，卡片可展開且有狀態',async()=>{
  const t=await setup({introDismissed:true})
  try{
   await t.complete()
   t.by('settingsBtn').click();await t.tick(0)
   const tabs=[...t.win.document.querySelectorAll('#settingsNav [data-settings]')] as any[]
-  assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel'])
-  assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本'])
+  assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel','whatsNewPanel'])
+  assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本','更新紀錄'])
   const cards=[...t.by('settingsPanel').querySelectorAll('details.card')] as any[]
   assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','自動同步與通知','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
   for(const c of cards)assert.ok(c.querySelector('summary small')?.textContent,'each card has a short description')
@@ -3419,4 +3433,283 @@ test('v0.8.4 自動同步與通知：預設開啟／5 分鐘；切換間隔、�
   const t2=await setup({storedPrefs:t.storage.get('prefs')})
   try{await t2.complete();assert.equal(t2.by('autoSyncEnabled').checked,false);assert.equal(t2.by('notifyEnabled').checked,false);assert.equal(t2.by('notifyScope').value,'review');assert.equal(t2.by('autoSyncInterval').value,'custom');assert.equal((t2.by('autoSyncSec') as any).value,'30')}finally{t2.close()}
  }finally{t.close()}
+})
+
+
+// ---- v0.8.7 update notice: setup first, every release of the range, acknowledged only when closed -----------------
+const noticeVersions=(t:any)=>[...t.by('updateSummary').children].map((li:any)=>li.dataset.version)
+const finishSetup=async(t:any)=>{typeConn(t,'https://tfs.example.com/tfs/DefaultCollection');t.by('wzNext').click();await t.tick(0);t.by('wzNext').click();await t.tick(0);t.by('wzLater').click();await t.tick(0);await t.tick(0)}
+test('v0.8.7 單版本升級：更新前 → 目前版本、版本數、各版本卡片；查看完整更新紀錄即視為已讀',async()=>{
+ const t=await setup({storedPrefs:{viewMode:'table',updates:{lastUsedVersion:'0.8.6',lastNotifiedVersion:'0.8.6'}}})
+ try{
+  await t.complete()
+  const modal=t.by('updateBanner')
+  assert.equal(modal.tagName,'DIALOG');assert.equal(modal.hidden,false);assert.equal(modal.open,true);assert.equal(modal.parentElement.id,'app')
+  assert.equal(t.by('updateTitle').textContent,'已更新至 v0.8.7')
+  assert.equal(t.by('updateFrom').textContent,'v0.8.6');assert.equal(t.by('updateTo').textContent,'v0.8.7')
+  assert.equal(t.by('updateCount').textContent,'本次包含 1 個版本')
+  assert.deepEqual(noticeVersions(t),['0.8.7'])
+  const card=t.by('updateSummary').children[0]
+  assert.ok(card.classList.contains('updrel'));assert.ok(card.querySelector('.updrelhead strong').textContent.startsWith('v0.8.7 · '))
+  assert.equal(card.querySelectorAll('ul>li').length,5);assert.ok(card.querySelector('.release-notice').textContent.startsWith('注意：'))
+  assert.equal(t.by('ackUpdate').textContent,'我知道了');assert.equal(t.by('viewUpdate').textContent,'查看完整更新紀錄')
+  assert.equal(t.win.document.activeElement,t.by('updateTitle'))
+  assert.equal(t.storage.get('prefs').updates.pendingFrom,'0.8.6','shown, not yet acknowledged')
+  t.by('viewUpdate').click();await t.tick(0)
+  assert.equal(modal.hidden,true);assert.equal(modal.open,false)
+  assert.equal(t.storage.get('prefs').updates.acknowledgedVersion,'0.8.7');assert.equal(t.storage.get('prefs').updates.pendingFrom,undefined)
+  assert.equal(t.storage.get('prefs').viewMode,'table')
+  assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false);assert.equal(t.by('whatsNewPanel').tagName,'SECTION')
+  assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
+  assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.7')
+  const entries=[...t.by('releaseList').children] as any[]
+  assert.equal(entries.length,35);assert.equal(entries[0].open,true);assert.equal(entries.slice(1).every(e=>!e.open),true,'the versions of this update are open')
+  assert.equal(entries[0].querySelector('.release-current').textContent,'目前安裝')
+  entries[1].open=true;assert.equal(entries[0].open,true)
+  assert.ok(entries[3].querySelector('.release-notice').textContent.includes('重新核准'))
+  assert.ok(entries.at(-1).textContent.includes('發布日期未記載'))
+  t.by('fullChangelog').click();await t.tick(0)
+  assert.equal(t.callsOf('shell.openExternal').at(-1)?.input.url,'https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md')
+  const next=await setup({storedPrefs:t.storage.get('prefs')})
+  try{await next.complete();assert.equal(next.by('updateBanner').hidden,true,'acknowledged: same version restart is silent')}finally{next.close()}
+ }finally{t.close()}
+})
+test('v0.8.7 跨多版本：由新到舊列出期間每一版、注意事項保留；「我知道了」失敗可重試',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.8.0',lastNotifiedVersion:'0.8.0'}}})
+ try{
+  await t.complete()
+  assert.deepEqual(noticeVersions(t),['0.8.7','0.8.6','0.8.5','0.8.4','0.8.3','0.8.2','0.8.1'])
+  assert.equal(t.by('updateFrom').textContent,'v0.8.0');assert.equal(t.by('updateCount').textContent,'本次包含 7 個版本')
+  const card=(v:string)=>[...t.by('updateSummary').children].find((li:any)=>li.dataset.version===v) as any
+  assert.ok(card('0.8.4').querySelector('.release-notice').textContent.includes('重新核准'))
+  assert.ok(card('0.8.3').querySelector('.release-notice'));assert.equal(card('0.8.2').querySelector('.release-notice'),null)
+  t.by('saveConnection').focus()
+  t.state.updateWriteFails=true;t.by('ackUpdate').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,false);assert.ok(t.by('updateError').textContent.includes('請重試'))
+  assert.equal(t.storage.get('prefs').updates.pendingFrom,'0.8.0')
+  t.state.updateWriteFails=false;t.by('ackUpdate').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,true);assert.equal(t.by('updateError').textContent,'')
+  assert.equal(t.storage.get('prefs').updates.acknowledgedVersion,'0.8.7')
+ }finally{t.close()}
+})
+test('v0.8.7 全新安裝：只顯示首次設定，建立版本基準；之後重新開啟不誤判為升級',async()=>{
+ const storage=new Map<string,any>()
+ const t=await setup({...FRESH,storage})
+ try{
+  await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.by('updateBanner').hidden,true)
+  assert.deepEqual(storage.get('prefs').updates,{lastUsedVersion:'0.8.7',acknowledgedVersion:'0.8.7'})
+  await finishSetup(t)
+  assert.equal(t.by('onboarding').hidden,true);assert.equal(storage.get('setup.v1')?.completed,true)
+  assert.equal(t.by('updateBanner').hidden,true);assert.equal(t.callsOf('updates.present').length,0)
+ }finally{t.close()}
+ const again=await setup({storage})
+ try{await again.complete();assert.equal(again.by('updateBanner').hidden,true);assert.equal(again.by('onboarding').hidden,true)}finally{again.close()}
+})
+test('v0.8.7 舊版升級需重新設定：更新提示等首次設定結束才出現；手動重跑首次設定不再觸發',async()=>{
+ const t=await setup({...FRESH,storedPrefs:{viewMode:'table',updates:{lastUsedVersion:'0.8.5',lastNotifiedVersion:'0.8.5'}}})
+ try{
+  await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.by('updateBanner').hidden,true,'never two dialogs')
+  assert.equal(t.callsOf('updates.present').length,0,'not claimed while the setup is open')
+  assert.equal(t.storage.get('prefs').updates.pendingFrom,'0.8.5','recorded, not consumed')
+  await finishSetup(t)
+  assert.equal(t.by('onboarding').hidden,true)
+  assert.equal(t.by('updateBanner').hidden,false);assert.deepEqual(noticeVersions(t),['0.8.7','0.8.6'])
+  t.by('ackUpdate').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,true)
+  t.by('settingsBtn').click();await t.tick(0);t.by('replayIntro').click();await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false)
+  t.by('dismissIntro').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,true);assert.equal(t.by('updateBanner').hidden,true,'acknowledged notices do not return')
+  assert.equal(t.callsOf('updates.present').length,1)
+ }finally{t.close()}
+})
+test('v0.8.7 首次設定優先：更新提示顯示中開啟首次設定會先讓位，設定結束後再回來（仍未確認）',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.8.6'}}})
+ try{
+  await t.complete();assert.equal(t.by('updateBanner').open,true)
+  t.win.eval("openWizard(1)");await t.tick(0)
+  assert.equal(t.by('onboarding').hidden,false);assert.equal(t.by('updateBanner').hidden,true);assert.equal(t.by('updateBanner').open,false)
+  assert.equal(t.storage.get('prefs').updates.pendingFrom,'0.8.6','hidden by the setup is not acknowledged')
+  t.by('dismissIntro').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,false);assert.equal(t.by('updateBanner').open,true)
+  assert.equal(t.callsOf('updates.present').length,1,'claimed once')
+ }finally{t.close()}
+})
+test('v0.8.7 未確認即關閉：同一次 Orca 重新載入面板不重複，下次啟動 Orca 再顯示；確認後不再出現',async()=>{
+ const storage=new Map<string,any>([['prefs',{updates:{lastUsedVersion:'0.8.6'}}]])
+ let session:any=null
+ const sameSession=(store:any)=>session??=createWhatsNew(store,'0.8.7')
+ const t1=await setup({storage,updates:sameSession})
+ try{await t1.complete();assert.equal(t1.by('updateBanner').hidden,false)}finally{t1.close()}
+ const t2=await setup({storage,updates:sameSession})
+ try{await t2.complete();assert.equal(t2.by('updateBanner').hidden,true,'panel reload / workspace switch in the same session')}finally{t2.close()}
+ const t3=await setup({storage})
+ try{
+  await t3.complete();assert.equal(t3.by('updateBanner').hidden,false,'Orca restarted: still unacknowledged')
+  assert.deepEqual(noticeVersions(t3),['0.8.7'])
+  t3.by('dismissUpdate').click();await t3.tick(0);assert.equal(t3.by('updateBanner').hidden,true)
+ }finally{t3.close()}
+ const t4=await setup({storage})
+ try{await t4.complete();assert.equal(t4.by('updateBanner').hidden,true)}finally{t4.close()}
+})
+test('v0.8.7 相同版本、降級與資料來自較新版本：不顯示',async()=>{
+ for(const storedPrefs of [{updates:{lastUsedVersion:'0.8.7',acknowledgedVersion:'0.8.7'}},{updates:{lastUsedVersion:'0.9.0'}},{updates:{lastUsedVersion:'0.8.7',dismissedVersion:'0.8.7'}}]){
+  const t=await setup({storedPrefs});try{await t.complete();assert.equal(t.by('updateBanner').hidden,true,JSON.stringify(storedPrefs))}finally{t.close()}
+ }
+})
+test('v0.8.7 舊版缺少版本紀錄：不猜測原版本，只列目前版本（限制寫在該版注意事項）',async()=>{
+ const t=await setup({storedPrefs:{viewMode:'table'},introDismissed:true})
+ try{
+  await t.complete()
+  assert.equal(t.by('updateBanner').hidden,false)
+  assert.equal(t.by('updateFrom').textContent,'較早版本');assert.equal(t.by('updateCount').textContent,'本次包含 1 個版本')
+  assert.equal(t.by('updateBody').querySelector('.updlimit'),null,'no separate explanation above the list')
+  assert.ok(t.by('updateSummary').children[0].querySelector('.release-notice').textContent.includes('無法得知原本版本'))
+  assert.deepEqual(noticeVersions(t),['0.8.7'])
+ }finally{t.close()}
+})
+test('v0.8.7 偏好無法讀寫時仍可查看內附更新紀錄，不消耗也不建立升級紀錄',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.8.4'}},updatesUnavailable:true})
+ try{
+  await t.complete();assert.equal(t.by('updateBanner').hidden,true)
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
+  assert.equal(t.by('releaseList').children.length,35)
+  assert.deepEqual(t.storage.get('prefs').updates,{lastUsedVersion:'0.8.4'})
+ }finally{t.close()}
+})
+test('v0.8.7 update dialog: Escape acknowledges, Tab stays inside, focus returns',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.8.4'}}})
+ try{
+  await t.complete()
+  const modal=t.by('updateBanner')
+  assert.equal(modal.open,true)
+  for(const el of modal.querySelectorAll('button,[tabindex]'))Object.defineProperty(el,'offsetParent',{get:()=>modal})
+  t.by('ackUpdate').focus()
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}))
+  assert.equal(t.win.document.activeElement,t.by('dismissUpdate'))
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+  await t.tick(0)
+  assert.equal(modal.hidden,true);assert.equal(modal.open,false)
+  assert.equal(t.storage.get('prefs').updates.acknowledgedVersion,'0.8.7');assert.equal(t.storage.get('prefs').updates.dismissedVersion,'0.8.7')
+ }finally{t.close()}
+})
+test('v0.8.7 更新提示版面：標題與按鈕固定、只有內容捲動；版本卡片沿用雙色交替；窄側欄與高對比',async()=>{
+ const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8'),html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
+ const rule=(sel:string)=>{const i=css.indexOf(sel+'{');assert.ok(i>=0,sel);return css.slice(i,css.indexOf('}',i))}
+ assert.match(rule('#updateBanner[open]'),/display:flex;flex-direction:column;overflow:hidden/)
+ assert.match(rule('.updbody'),/flex:1 1 auto;min-height:0;max-height:var\(--upd-fit,340px\);overflow-y:auto;overflow-x:hidden/)
+ assert.match(rule('#updateBanner .updhead'),/flex:none/);assert.match(rule('#updateBanner .updfoot'),/flex:none/)
+ assert.match(css,/\.sec-a,[^{]*#updateSummary>\.updrel:nth-child\(odd\)/);assert.match(css,/\.sec-b,[^{]*#updateSummary>\.updrel:nth-child\(even\)/)
+ assert.match(rule('.updrel'),/background:var\(--sec-bg\)/)
+ assert.match(css,/@media \(max-width:420px\)\{\n  #updateBanner\{width:calc\(100% - 12px\)/)
+ assert.match(css,/@media \(forced-colors:active\)\{\.updrel\{border-color:CanvasText\}\}/)
+ assert.ok(!/#[0-9a-f]{3,6}\b/i.test(css.slice(css.indexOf('v0.8.7 update notice'))),'theme tokens only, no fixed colours')
+ // Body, header and actions are siblings: the title and the buttons never scroll away with a long list.
+ const dom=new JSDOM(html),d=dom.window.document
+ assert.deepEqual([...d.getElementById('updateBanner')!.children].map(el=>el.id||el.className),['introhead updhead','updateBody','skillaskacts updfoot','updateError'])
+ assert.equal(d.getElementById('updateSummary')!.parentElement!.id,'updateBody')
+})
+test('v0.8.7 大量更新內容：自 v0.2.0 升級列出全部 34 個版本於可捲動區域',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.2.0'}}})
+ try{
+  await t.complete()
+  assert.equal(t.by('updateSummary').children.length,34);assert.equal(t.by('updateCount').textContent,'本次包含 34 個版本')
+  assert.equal(noticeVersions(t)[0],'0.8.7');assert.equal(noticeVersions(t).at(-1),'0.3.0')
+  assert.equal(t.by('updateBody').getAttribute('role'),'region');assert.equal(t.by('updateBody').tabIndex,0)
+  assert.equal(t.by('updateBody').style.getPropertyValue('--upd-fit'),'320px','sized to one release (at least 320px), the rest scrolls')
+ }finally{t.close()}
+})
+
+test('v0.8.7 逐版升級：v0.8.0～v0.8.6 升到 v0.8.7 各自列出正確版本；v0.8.7 重新啟動不顯示',async()=>{
+ const all=['0.8.7','0.8.6','0.8.5','0.8.4','0.8.3','0.8.2','0.8.1']
+ const report:any[]=[]
+ for(const from of ['0.8.0','0.8.1','0.8.2','0.8.3','0.8.4','0.8.5','0.8.6','0.8.7']){
+  const storage=new Map<string,any>([['prefs',{viewMode:'table',updates:{lastUsedVersion:from,lastNotifiedVersion:from}}]])
+  const t=await setup({storage})
+  try{
+   await t.complete()
+   const expected=all.slice(0,all.indexOf(from)<0?all.length:all.indexOf(from))
+   const shown=!t.by('updateBanner').hidden
+   report.push({from,shown,range:shown?t.by('updateFrom').textContent+' → '+t.by('updateTo').textContent:'',count:shown?t.by('updateCount').textContent:'',versions:shown?noticeVersions(t).join(','):''})
+   if(!expected.length){assert.equal(shown,false,from);continue}
+   assert.equal(shown,true,from);assert.equal(t.by('updateBanner').open,true)
+   assert.equal(t.by('updateTitle').textContent,'已更新至 v0.8.7')
+   assert.equal(t.by('updateFrom').textContent,'v'+from);assert.equal(t.by('updateTo').textContent,'v0.8.7')
+   assert.equal(t.by('updateCount').textContent,'本次包含 '+expected.length+' 個版本')
+   assert.deepEqual(noticeVersions(t),expected,from)
+   for(const li of t.by('updateSummary').children as any){assert.ok(li.querySelector('ul>li'),from+' '+li.dataset.version+' has highlights')}
+   assert.equal(t.by('onboarding').hidden,true,'never together with the setup')
+   t.by('ackUpdate').click();await t.tick(0)
+   assert.equal(t.by('updateBanner').hidden,true);assert.equal(storage.get('prefs').updates.acknowledgedVersion,'0.8.7')
+  }finally{t.close()}
+  const again=await setup({storage})
+  try{await again.complete();assert.equal(again.by('updateBanner').hidden,true,from+' acknowledged, restart is silent')}finally{again.close()}
+ }
+ console.log(JSON.stringify(report))
+})
+
+// ---- v0.8.6 visual consistency ----------------------------------------------------------------------------------
+test('v0.8.6 使用說明：區塊型收合、預設只展開基本操作、可同時展開，涵蓋近期功能並保留範例與首次設定',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete();t.by('helpBtn').click();await t.tick(0)
+  const secs=[...t.by('helpPanel').querySelectorAll('.drawerbody>details')] as any[]
+  assert.ok(secs.length>=10)
+  for(const s of secs){
+   assert.ok(s.classList.contains('settingsection')&&s.classList.contains('card')&&s.classList.contains('helpsec'),s.id)
+   const sum=s.querySelector(':scope>summary')
+   assert.ok(sum.querySelector('.cardicon .ic'),'icon: '+s.id);assert.ok(sum.querySelector('.cardtext strong').textContent.trim());assert.ok(sum.querySelector('.cardtext small').textContent.trim(),'description: '+s.id)
+   assert.ok(s.querySelector(':scope>.cardbody'),'body: '+s.id)
+  }
+  assert.deepEqual(secs.filter(s=>s.open).map(s=>s.querySelector('.cardtext strong').textContent),['基本操作與搜尋語法'])
+  const titles=secs.map(s=>s.querySelector('.cardtext strong').textContent)
+  for(const want of ['排序、分組與群組順序','NEW 標記與已讀','背景自動同步與 Windows 通知','更新紀錄與版本提示','Bot 設定與送審流程','常見問題與復原操作'])assert.ok(titles.includes(want),want)
+  const text=t.by('helpPanel').textContent
+  for(const want of ['群組排序','只看新 PR','全部標為已讀','開啟 PR 詳情即標為已讀','刷新間隔','僅待我審核的新 PR','目前安裝','勿打擾'])assert.ok(text.includes(want),want)
+  t.by('helpSort').open=true;t.by('helpNew').open=true
+  assert.equal(t.by('helpBasics').open,true,'several topics open at once');assert.equal(t.by('helpNew').open,true)
+  assert.ok(t.by('helpPanel').querySelector('[data-search-example="#12345"]')&&t.by('replayIntro'))
+  t.by('helpPanel').querySelector('[data-guide="autosync"]').click();await t.tick(0)
+  assert.equal(t.by('settingsPanel').open,true);assert.equal(t.by('autoSyncSection').open,true)
+  t.by('helpBtn').click();await t.tick(0)
+  t.by('helpPanel').querySelector('[data-guide="releases"]').click();await t.tick(0)
+  assert.equal(t.by('whatsNewPanel').hidden,false)
+ }finally{t.close()}
+})
+
+test('v0.8.6 專案關聯：精簡列、文字狀態與來源標記，雙色依顯示中的列交替',async()=>{
+ const t=await setup({introDismissed:true,links:[
+  {id:'orca-1',name:'範例工作',hostId:'local',state:'linked',link:{tfsProjectId:G(1),repoId:G(11),source:'manual'},workspaces:[]},
+  {id:'orca-2',name:'自動工作',hostId:'local',state:'linked',link:{tfsProjectId:G(1),repoId:G(12),source:'auto'},workspaces:[]},
+  {id:'orca-3',name:'空白工作',hostId:'local',state:'unlinked',workspaces:[]},
+  {id:'orca-4',name:'失效工作',hostId:'local',state:'invalid',link:{tfsProjectId:G(2),repoId:G(21),source:'manual'},workspaces:[]}]})
+ try{
+  await t.complete();await openSettings(t,'linksPanel')
+  const rows=[...t.by('linksRows').children] as any[]
+  assert.equal(rows.length,4)
+  const tags=rows.map(r=>[r.querySelector('.linkname').textContent,r.querySelector('.linkstate').textContent,r.querySelector('.linksource')?.textContent??''])
+  assert.deepEqual(tags,[['範例工作','已關聯','手動關聯'],['自動工作','已關聯','自動關聯'],['空白工作','未關聯',''],['失效工作','關聯失效','手動關聯']])
+  assert.equal(rows[2].querySelector('.linksummary').textContent,'尚未關聯 TFS 存放庫');assert.ok(rows[2].querySelector('.linksummary').classList.contains('none'))
+  assert.deepEqual(rows.map(r=>r.classList.contains('alt')),[false,true,false,true])
+  t.by('linksSearch').value='手動';t.by('linksSearch').dispatchEvent(new t.win.Event('input'))
+  assert.deepEqual(rows.map(r=>r.hidden),[false,true,true,false],'the source tag is searchable')
+  assert.deepEqual(rows.filter(r=>!r.hidden).map(r=>r.classList.contains('alt')),[false,true])
+  t.by('linksSearch').value='失效';t.by('linksSearch').dispatchEvent(new t.win.Event('input'))
+  assert.deepEqual(rows.filter(r=>!r.hidden).map(r=>r.classList.contains('alt')),[false],'stripes restart from the first visible row')
+ }finally{t.close()}
+})
+
+test('v0.8.6 styles: shared section tokens for both themes, mixed from the tone palette; semantic colours and the PR list untouched',async()=>{
+ const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8'),block=css.slice(css.indexOf('/* ---- v0.8.6'))
+ assert.ok(block.length>2000)
+ assert.ok(!/#[0-9a-f]{3,8}\b|rgb\(|hsl\(/i.test(block.replace(/url\("data:[^"]*"\)/g,'')),'no fixed colours: tokens come from the palette')
+ const root=block.match(/:root\{([^}]*)\}/)![1],light=block.match(/html\.light\{([^}]*)\}/)![1]
+ for(const k of ['bg','hover','line','rail','icon','icon-bg'])for(const s of ['a','b']){
+  assert.match(root,new RegExp('--sec-'+s+'-'+k+':'),'dark '+s+' '+k);assert.match(light,new RegExp('--sec-'+s+'-'+k+':'),'light '+s+' '+k)
+ }
+ assert.match(root,/--sec-a-hue:color-mix\(in srgb,var\(--t-slate\)[^;]*var\(--t-blue\)\)/);assert.match(root,/--sec-b-hue:color-mix\(in srgb,var\(--t-slate\)[^;]*var\(--t-green\)\)/)
+ assert.ok(!/overflow-x:\s*(auto|scroll)/.test(block),'no horizontal scrolling')
+ assert.ok(!/#rows|\.group\b|\.pr\b|--s-active|--ok:|--warn:|--bad:/.test(block),'the PR list and semantic colour tokens are not redefined')
 })
