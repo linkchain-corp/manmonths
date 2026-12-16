@@ -16,6 +16,42 @@
   let debounceTimer = null;
   let isFullscreen = false;
   let renderSeq = 0;
+  const localImages = window.LocalImages.createStore();
+  const readingPositions = { doc: null, marp: null };
+  let renderedMode = null;
+  let readingIntent = 0;
+
+  function updateImageStatus(stats) {
+    const bar = document.getElementById('local-images-bar');
+    const status = document.getElementById('local-images-status');
+    const missing = document.getElementById('local-images-missing');
+    const paths = document.getElementById('local-images-paths');
+    bar.hidden = stats.total === 0 && !localImages.folder;
+    document.getElementById('btn-clear-images').hidden = !localImages.folder;
+    status.textContent = !localImages.folder
+      ? `本文件有 ${stats.total} 個本機圖片參照。請選擇 Markdown 所在資料夾以載入。`
+      : `${localImages.folder}：已載入 ${stats.loaded} / ${stats.total} 個本機圖片參照。${localImages.baseWarning}`;
+    paths.replaceChildren();
+    missing.hidden = stats.missing.length === 0;
+    const seen = new Set();
+    for (const item of stats.missing) {
+      const label = `${item.source}：${item.reason}`;
+      if (seen.has(label)) continue;
+      seen.add(label);
+      const li = document.createElement('li'); li.textContent = label; paths.appendChild(li);
+    }
+  }
+
+  async function prepareHTML(html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    // Marp's generated emoji images otherwise point at a CDN unavailable in isolated frames.
+    for (const image of template.content.querySelectorAll('img.emoji')) {
+      image.replaceWith(document.createTextNode(image.getAttribute('alt') || ''));
+    }
+    const images = await window.LocalImages.apply(template.content, localImages);
+    return { fragment: template.content, images };
+  }
 
   // --- Engines ---
   let marpInstance = null;
@@ -157,20 +193,38 @@
   async function render() {
     const seq = ++renderSeq;
     const effectiveMode = getEffectiveMode();
+    const viewport = document.getElementById('viewport');
+    const target = effectiveMode === 'marp' ? marpContainer : docContainer;
+    if (renderedMode) {
+      const previous = renderedMode === 'marp' ? marpContainer : docContainer;
+      readingPositions[renderedMode] = window.ReadingPosition.capture(viewport, previous, renderedMode, currentSlide);
+    }
+    let position = readingPositions[effectiveMode];
+    let restoreIntent = readingIntent;
+    const beforeReplace = () => {
+      // If the reader moved while images were decoding, retain their latest position.
+      if (renderedMode === effectiveMode && restoreIntent !== readingIntent) {
+        position = window.ReadingPosition.capture(viewport, target, effectiveMode, currentSlide);
+        readingPositions[effectiveMode] = position;
+      }
+      restoreIntent = readingIntent;
+      renderedMode = effectiveMode;
+    };
 
     if (effectiveMode === 'marp' && marpInstance) {
       // 1. Render as Marp Presentation
-      slideControls.style.display = 'inline-flex';
-      docContainer.style.display = 'none';
-      marpContainer.style.display = 'flex';
-
       try {
         const { html, css } = marpInstance.render(rawMarkdown);
+        const prepared = await prepareHTML(html);
         if (seq !== renderSeq) return;
+        beforeReplace();
+        slideControls.style.display = 'inline-flex';
+        docContainer.style.display = 'none';
+        marpContainer.style.display = 'flex';
         if (marpStyle) {
           marpStyle.textContent = css;
         }
-        marpContainer.innerHTML = html;
+        marpContainer.replaceChildren(prepared.fragment);
 
         // Apply slide mode
         marpContainer.className = slideMode === 'single' ? 'mode-single' : 'mode-continuous';
@@ -178,6 +232,7 @@
         // Count slides
         const slides = marpContainer.querySelectorAll('.marpit > svg');
         totalSlides = Math.max(1, slides.length);
+        currentSlide = window.ReadingPosition.slideNumber(marpContainer, position, currentSlide);
         if (currentSlide > totalSlides) currentSlide = totalSlides;
         if (currentSlide < 1) currentSlide = 1;
 
@@ -194,6 +249,8 @@
 
         updateSlideUI();
         await renderMermaidBlocks(marpContainer, seq);
+        if (seq !== renderSeq) return;
+        if (seq === renderSeq) updateImageStatus(prepared.images);
       } catch (e) {
         if (seq !== renderSeq) return;
         console.error('Marp render error:', e);
@@ -205,14 +262,18 @@
       }
     } else {
       // 2. Render as Standard Document
-      slideControls.style.display = 'none';
-      marpContainer.style.display = 'none';
-      docContainer.style.display = 'block';
-
       if (mdInstance) {
         try {
-          docContainer.innerHTML = mdInstance.render(rawMarkdown);
+          const prepared = await prepareHTML(mdInstance.render(rawMarkdown));
+          if (seq !== renderSeq) return;
+          beforeReplace();
+          slideControls.style.display = 'none';
+          marpContainer.style.display = 'none';
+          docContainer.style.display = 'block';
+          docContainer.replaceChildren(prepared.fragment);
           await renderMermaidBlocks(docContainer, seq);
+          if (seq !== renderSeq) return;
+          if (seq === renderSeq) updateImageStatus(prepared.images);
         } catch (e) {
           if (seq !== renderSeq) return;
           console.error('Markdown-it render error:', e);
@@ -227,6 +288,9 @@
 
     if (seq === renderSeq) {
       applyZoom();
+      // Layout settles after image decoding/Mermaid; never override a later reader action.
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (seq === renderSeq && restoreIntent === readingIntent) window.ReadingPosition.restore(viewport, target, effectiveMode, position);
     }
   }
 
@@ -313,6 +377,24 @@
 
   // --- UI Event Handlers ---
   function setupUI() {
+    const readingViewport = document.getElementById('viewport');
+    for (const event of ['wheel', 'touchmove', 'pointerdown']) readingViewport.addEventListener(event, () => readingIntent++, { passive: true });
+    document.addEventListener('keydown', event => {
+      if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) readingIntent++;
+    });
+    const picker = document.getElementById('local-images-input');
+    document.getElementById('btn-load-images').addEventListener('click', () => picker.click());
+    picker.addEventListener('change', async () => {
+      if (!picker.files.length) return;
+      try {
+        await localImages.select(picker.files, rawMarkdown);
+        await render();
+      } catch (err) {
+        document.getElementById('local-images-status').textContent = `圖片資料夾讀取失敗：${err.message}`;
+      } finally { picker.value = ''; }
+    });
+    document.getElementById('btn-clear-images').addEventListener('click', () => { localImages.clear(); render(); });
+    window.addEventListener('pagehide', () => localImages.clear());
     // Mode toggles
     modeAutoBtn.addEventListener('click', () => {
       viewMode = 'auto';

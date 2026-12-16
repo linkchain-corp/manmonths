@@ -55,6 +55,16 @@
       </div>
     </header>
 
+    <aside id="local-images-bar" class="local-images-bar" hidden aria-live="polite">
+      <div class="local-images-actions">
+        <span id="local-images-status"></span>
+        <button id="btn-load-images" class="tool-btn" type="button">載入圖片資料夾</button>
+        <button id="btn-clear-images" class="tool-btn" type="button" hidden>清除</button>
+        <input id="local-images-input" type="file" webkitdirectory multiple hidden aria-label="選擇 Markdown 與圖片所在資料夾">
+      </div>
+      <details id="local-images-missing" hidden><summary>查看未載入的圖片</summary><ul id="local-images-paths"></ul></details>
+    </aside>
+
     <!-- Main Viewport -->
     <main class="viewport" id="viewport">
       <!-- Marp Slides Output -->
@@ -68,6 +78,8 @@
   <!-- Offline Bundled Scripts -->
   <script src="vendor/marp-core.bundle.js"></script>
   <script src="vendor/mermaid.min.js"></script>
+  <script src="local-images.js"></script>
+  <script src="reading-position.js"></script>
   <script src="editor.js"></script>
 </body>
 </html>
