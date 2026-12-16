@@ -1783,8 +1783,9 @@
               value: `s:${s.name}`,
               name: s.name,
               label: s.name,
-              sub: [s.closed && s.open ? '依專案／類型而定' : s.closed ? '已結案' : '', s.types && s.types.length ? (s.types.length <= 3 ? s.types.join('、') : `${s.types.length} 種類型`) : ''].filter(Boolean).join(' · '),
-              title: s.closed && s.open ? `「${s.name}」在部分專案或類型是已結案、在其他是未結案；查詢時依各專案的實際分類判斷` : '',
+              // 列出適用的工項類型名稱（太多時列前 3 種＋總數），完整清單放在 Tooltip
+              sub: [s.closed && s.open ? '依專案／類型而定' : s.closed ? '已結案' : '', s.types && s.types.length ? (s.types.length <= 3 ? s.types.join('、') : `${s.types.slice(0, 3).join('、')} 等 ${s.types.length} 種類型`) : ''].filter(Boolean).join(' · '),
+              title: [s.closed && s.open ? `「${s.name}」在部分專案或類型是已結案、在其他是未結案；查詢時依各專案的實際分類判斷` : '', s.types && s.types.length > 3 ? `適用的工項類型（${s.types.length} 種）：\n${s.types.join('、')}` : ''].filter(Boolean).join('\n\n'),
               checked: query.states.includes(s.name)
             })),
             note: '查詢後會列出可選的狀態'
