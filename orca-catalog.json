@@ -85,9 +85,9 @@
       ],
       "releases": [
         {
-          "version": "1.0.2",
-          "commit": "8614e0d614ffc957c6635e81a69f341ed517e8e7",
-          "contentHash": "6b358334a32ca62598f36d08e68f565c88de99ac9163b1be6d283ca0164277b8",
+          "version": "1.0.3",
+          "commit": "8159c38c0d10021fdff000642a22f37e179a67d4",
+          "contentHash": "1357e5c9b0c6d62457a5c3645ef004b9c69e87fd22436acaa342212b70364a70",
           "execution": "sandboxed-ui",
           "minimumOrca": "1.4.248",
           "name": "Markdown Marp & Mermaid 預覽",
@@ -258,9 +258,9 @@
       ],
       "releases": [
         {
-          "version": "0.8.1",
-          "commit": "b0927b5c1946eee93ee9a25903418c09fab1b78d",
-          "contentHash": "76fbc447ed2ac5f1f42d8e5346a85b4f59d8d41bd4c6f9c96fbb2feebd74c2df",
+          "version": "0.8.4",
+          "commit": "9562417544c0392f3e1c01dd2ef06068124e3c65",
+          "contentHash": "fc5ea2c39f0ade027122b91b5ab77372ca1d42f3e0698e22f1a48c919c9975a9",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.274",
           "name": "TFS PR 清單",
@@ -286,7 +286,8 @@
             "storage:own",
             "settings:own",
             "workspace:read",
-            "workspace:write"
+            "workspace:write",
+            "notifications:show"
           ],
           "images": {
             "icon": {
@@ -359,15 +360,15 @@
         "ref": "main",
         "path": "plugins/tfs-work-items"
       },
-      "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天；可選 AI 任務類型、自訂 Prompt 與 MCP 精簡／完整內容傳送模式）。",
+      "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），可用分組清單或專案頁籤瀏覽多專案工項，並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天；可選 AI 任務類型、自訂 Prompt 與 MCP 精簡／完整內容傳送模式）。",
       "categories": [
         "tools"
       ],
       "releases": [
         {
-          "version": "1.8.1",
-          "commit": "01c6f6c60a9f612867c069207c93139ef575ea3f",
-          "contentHash": "0992fe0ec6a29d37097eaefb45082493243cd7746eb56455c48ccea3a8b10161",
+          "version": "1.9.0",
+          "commit": "bf244c84cc5b950c5e01a67ec4b78f18c26838c0",
+          "contentHash": "ca134edb59f25250a240197d89f2190a2eb684816728351d423770594871ee07",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.259",
           "name": "Azure DevOps",
