@@ -12,6 +12,7 @@ import { createDispatcher } from '../src/dispatch'
 import { relayScript } from '../src/relay'
 import { LayoutStore } from '../src/layout'
 import { setBase } from '../src/core'
+import { removeTemp } from './temp-dir'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const G = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
@@ -29,7 +30,7 @@ function world(seed: { storage?: Record<string, any>; settings?: Record<string, 
   const make = () => new DataCenter({ env, version: '0.6.0', post: (e, p) => { events.push([e, p]); hooks.post?.(e, p) },
     storage: { get: async k => storage.has(k) ? JSON.parse(JSON.stringify(storage.get(k))) : null, set: async (k, v) => { storage.set(k, JSON.parse(JSON.stringify(v))) } },
     settings: { get: async k => settings.get(k) } })
-  return { tmp, env, storage, settings, events, hooks, make, app: join(tmp, 'Local', 'Orca-TFSPR'), close: () => rmSync(tmp, { recursive: true, force: true }) }
+  return { tmp, env, storage, settings, events, hooks, make, app: join(tmp, 'Local', 'Orca-TFSPR'), close: () => removeTemp(tmp) }
 }
 const ingest = (dir: string, n: number, extra: any = {}) => createReviewHistory(dir).ingest({ requestId: RID(n), prId: n, prKey: 'c|' + G(1) + '|' + G(11) + '|' + n, prUrl: PR(n), botId: BOT, botName: 'PR 審核', sha: 'a'.repeat(40), targetSha: 'b'.repeat(40), state: 'accepted', messageId: 'msg_' + n, at: '2026-12-01T00:0' + (n % 10) + ':00Z', ...extra })
 const LEGACY = {

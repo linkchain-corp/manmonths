@@ -51,18 +51,20 @@ async function setup(opts:Opts={}){
     }
     const o=input.page||{},size=o.pageSize||25,collapsed=new Set(o.collapsed||[]),mode=o.groupMode||'tree'
     const items:any[]=[],keys:string[]=[],projects=new Map<string,any[]>()
-    for(const r of state.rows){if(!projects.has(r.projectId))projects.set(r.projectId,[]);projects.get(r.projectId)!.push(r)}
-    const head=(key:string,level:string,r:any,count:number,extra:any={})=>({type:'group',group:{key,level,label:level==='repo'?r.repo:r.project,sub:level==='repo'?'':r.projectName,project:r.project,projectId:r.projectId,repoId:level==='repo'?r.repoId:'',count,shown:count,repos:0,collapsed:collapsed.has(key),continued:false,combined:false,...extra}})
-    if(mode==='none')for(const r of state.rows.slice(0,size))items.push({type:'row',row:r,group:'all',depth:0})
+    // v0.8.3: NEW as the worker reports it (row.isNew), the local "only new" filter and the group counts.
+    const all=state.rows,newTotal=all.filter((r:any)=>r.isNew).length,shownRows=o.onlyNew?all.filter((r:any)=>r.isNew):all,fresh=(list:any[])=>list.filter((r:any)=>r.isNew).length
+    for(const r of shownRows){if(!projects.has(r.projectId))projects.set(r.projectId,[]);projects.get(r.projectId)!.push(r)}
+    const head=(key:string,level:string,r:any,count:number,extra:any={})=>({type:'group',group:{key,level,label:level==='repo'?r.repo:r.project,sub:level==='repo'?'':r.projectName,project:r.project,projectId:r.projectId,repoId:level==='repo'?r.repoId:'',count,shown:count,repos:0,collapsed:collapsed.has(key),continued:false,combined:false,fresh:0,...extra}})
+    if(mode==='none')for(const r of shownRows.slice(0,size))items.push({type:'row',row:r,group:'all',depth:0})
     else for(const [pid,rows]of projects){
       const pk='p:'+pid;keys.push(pk)
       const repos=new Map<string,any[]>();for(const r of rows){if(!repos.has(r.repoId))repos.set(r.repoId,[]);repos.get(r.repoId)!.push(r)}
-      items.push(head(pk,'project',rows[0],rows.length,{repos:mode==='tree'?repos.size:0}))
+      items.push(head(pk,'project',rows[0],rows.length,{repos:mode==='tree'?repos.size:0,fresh:fresh(rows)}))
       if(collapsed.has(pk))continue
       if(mode==='project'){for(const r of rows)items.push({type:'row',row:r,group:pk,depth:1});continue}
-      for(const [rid,list]of repos){const rk='r:'+pid+'/'+rid;keys.push(rk);items.push(head(rk,'repo',list[0],list.length));if(!collapsed.has(rk))for(const r of list)items.push({type:'row',row:r,group:rk,depth:2})}
+      for(const [rid,list]of repos){const rk='r:'+pid+'/'+rid;keys.push(rk);items.push(head(rk,'repo',list[0],list.length,{fresh:fresh(list)}));if(!collapsed.has(rk))for(const r of list)items.push({type:'row',row:r,group:rk,depth:2})}
     }
-    return {pageCount:Math.min(size,state.rows.length),total:state.rows.length,groups:projects.size,projects:projects.size,repos:new Set(state.rows.map((r:any)=>r.repoId)).size,groupKeys:keys,page:0,pages:1,pageSize:size,items,activityMissing:state.activityMissing??0,groupMode:mode}
+    return {newTotal,onlyNew:!!o.onlyNew,pageCount:Math.min(size,shownRows.length),total:shownRows.length,groups:projects.size,projects:projects.size,repos:new Set(state.rows.map((r:any)=>r.repoId)).size,groupKeys:keys,page:0,pages:1,pageSize:size,items,activityMissing:state.activityMissing??0,groupMode:mode}
   }
   const summary=(requestId:string)=>({requestId,query:state.lastQuery,state:state.viewState,error:state.error,errors:state.viewState==='partial'?[{project:'DEMO-002',message:'HTTP 500'}]:[],syncedAt:'2026-12-01T01:02:03Z',lastSync:'2026-12-01T01:02:03Z',me:{name:'王小明',warning:'',known:true},stats:state.stats})
   win.orca={plugin:{
@@ -115,6 +117,9 @@ async function setup(opts:Opts={}){
       if(name==='settings.export')return {text:'{"format":"orca-tfs-pr-settings"}',copied:false,reason:''}
       if(name==='settings.importPreview')return state.importPreview||{ok:false,error:'測試用'}
       if(name==='settings.import')return state.importResult
+      // v0.8.4 auto sync status and the test notification (the worker's answers, per test).
+      if(name==='autoSync.status')return state.autoStatus??{enabled:true,intervalSec:300,interval:'5 分鐘',state:'waiting',running:false,lastRunAt:'2026-12-01T01:00:00Z',lastSuccessAt:'2026-12-01T01:00:00Z',nextAt:'2026-12-01T01:05:00Z',failures:0,lastResult:{ok:true,state:'complete'},stats:{runs:1,ok:1,failed:0,overlaps:0,resumes:0},notify:{stats:{notifications:2,sent:3,failed:0,skipped:1,tests:0},last:{at:'2026-12-01T00:55:00Z',count:2,delivered:true},lastError:null},notifyUnavailable:''}
+      if(name==='autoSync.testNotify'){if(state.testNotifyFails)throw new Error('Orca 拒絕');return {ok:true,delivered:true,message:'已送出測試通知。'}}
       if(name==='clipboard.write'||name==='clipboard.writeSoulTemplate')return clipboard
       if(name==='dispatch.send')return sendReplies.shift()
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
@@ -132,6 +137,8 @@ async function setup(opts:Opts={}){
       if(name==='pr.extra'){if(extraHook)return await extraHook(input);return extras[input.part]??{part:input.part,state:'complete',error:'',data:{changes:{files:3,kinds:{add:1,edit:2},iterations:2},commits:{count:4},workItems:{total:0,items:[]},threads:{total:2,open:1,resolved:1,other:0,system:3,deleted:0},policies:{items:[]}}[input.part as string]}}
       if(name==='reviewHistory.detail')return historyReply??{prUrl:'',total:0,completed:0,running:0,incomplete:0,offset:0,limit:10,items:[],trends:[]}
       if(name==='reviewHistory.openChat')return {opened:true}
+      if(name==='newPrs.status')return {list:state.rows.filter((r:any)=>r.isNew).length,all:state.rows.filter((r:any)=>r.isNew).length+(state.otherNew||0),state:'ready'}
+      if(name==='newPrs.markRead'){if(state.markFails)throw new Error(state.markFails);let n=0;for(const r of state.rows)if(r.isNew){r.isNew=false;n++}if(input.scope==='all'){n+=state.otherNew||0;state.otherNew=0}return {scope:input.scope,marked:n}}
       if(name==='pr.detail'&&detailHook)return await detailHook(input)
       if(name==='pr.detail')return detail??{row:state.rows.find((r:any)=>r.key===input.key),description:'<img src=x onerror="window.pwned=1">說明',reviewers:[{name:'陳美玲',vote:10,required:true,group:false}],mergeStatus:'succeeded',targetCommit:''}
       if(name==='diagnostics.get')return {version:'0.3.1',profile:{pageSize:500,concurrency:3,retainRange:true},base:'https://tfs.example.com',lastSync:'',api:{calls:3,failures:0,inFlight:0,avgMs:10,p50Ms:9,p95Ms:20,maxMs:30},cache:{entries:3,bytes:2048,maxEntries:500,maxBytes:3145728,swrHitRate:50,swrHits:1,swrMisses:1,auxHitRate:80,projects:1,repos:1,activity:0},mode:'balanced',lists:{open:1,rowsHeld:3,readsInFlight:0},memory:{heapUsedMiB:20,rssMiB:80},relay:{running:false},relayCleanup:null,errors:[]}
@@ -1969,6 +1976,98 @@ test('DOM v0.5.3 drag: repositories move only inside their project; Escape cance
  }finally{t.close()}
 })
 
+// ---- v0.8.2 group sort, drag lock, 待我審核 and the first-run Bot note ------------------------------------------------
+const setGroupSort=async(t:any,v:string)=>{t.by('groupSort').value=v;t.by('groupSort').dispatchEvent(new t.win.Event('change'));await t.tick(0)}
+const LOCK_TIP='自動排序中，請切換回自訂排序後再調整順序。'
+test('DOM v0.8.2 group sort: apart from the PR sort; an automatic sort locks the drag, keeps the custom order, and 自訂排序 brings it back at once',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  t.state.realPaging=true;t.state.rows=twoProjects(t);fakeLayout(t)
+  await t.complete()
+  assert.deepEqual([...t.by('groupSort').options].map((o:any)=>o.textContent),['自訂排序','最後活動（新→舊）','最後活動（舊→新）','名稱（A→Z）','名稱（Z→A）'])
+  assert.equal(t.by('groupSort').value,'custom');assert.equal(t.by('groupSortField').hidden,false);assert.equal(t.by('groupSortHint').hidden,true)
+  assert.equal(t.callsOf('view.query').at(-1)!.input.page.groupSort,'custom')
+  // A custom order first: DEMO-002 above DEMO-001.
+  const head=t.by('rows').querySelector('.group.lv-project');head.focus()
+  head.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'ArrowDown',altKey:true,bubbles:true}));await t.tick(0);await t.tick(0)
+  assert.deepEqual(projectHeads(t),['DEMO-002','DEMO-001'])
+  const custom=JSON.stringify(t.layoutStore.get(t.LBASE)),moves=t.callsOf('layout.move').length
+  // Name A→Z: the group order changes, the PR sort does not.
+  await setGroupSort(t,'name-asc')
+  const sent=t.callsOf('view.page').at(-1)!.input.page;assert.deepEqual([sent.groupSort,sent.sort,sent.desc],['name-asc','created',true])
+  assert.deepEqual(projectHeads(t),['DEMO-001','DEMO-002'])
+  assert.equal(t.by('rows').querySelectorAll('.grip').length,0,'no drag grip while sorted automatically')
+  const locks=[...t.by('rows').querySelectorAll('.group.locked>.glock')] as any[]
+  assert.equal(locks.length,5,'a grey lock on every project and repository header');assert.ok(locks.every(l=>l.title===LOCK_TIP&&l.classList.contains('i-lock')))
+  assert.equal(t.by('groupSortHint').hidden,false);assert.match(t.by('groupSortHint').textContent,/自動排序中，已暫停拖曳，原自訂順序將保留。/)
+  assert.equal(t.by('groupSortCustom').textContent,'切換回自訂排序')
+  // Neither the keyboard nor a pointer on the lock reorders anything; the saved custom order stays as it was.
+  const h1=t.by('rows').querySelector('.group.lv-project');h1.focus()
+  h1.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'ArrowDown',altKey:true,bubbles:true}));await t.tick(0);await t.tick(0)
+  pointer(t,locks[0],'pointerdown',105);pointer(t,locks[0],'pointermove',300);pointer(t,locks[0],'pointerup',300);await t.tick(0)
+  assert.equal(t.callsOf('layout.move').length,moves);assert.equal(JSON.stringify(t.layoutStore.get(t.LBASE)),custom)
+  assert.deepEqual(projectHeads(t),['DEMO-001','DEMO-002'])
+  await setGroupSort(t,'name-desc');assert.deepEqual(projectHeads(t),['DEMO-002','DEMO-001'])
+  await new Promise(r=>setTimeout(r,350))
+  assert.equal(t.storage.get('prefs').groupSort,'name-desc');assert.equal(t.storage.get('prefs').sort,'created-desc')
+  // The quick action: custom order and drag at once, no dialog.
+  await setGroupSort(t,'name-asc')
+  t.by('groupSortCustom').click();await t.tick(0)
+  assert.equal(t.by('groupSort').value,'custom');assert.equal(t.by('groupSortHint').hidden,true)
+  assert.deepEqual(projectHeads(t),['DEMO-002','DEMO-001'],'the custom order is back as it was')
+  assert.equal(t.by('rows').querySelectorAll('.glock').length,0);assert.equal(t.by('rows').querySelectorAll('.group.lv-project>.grip').length,2)
+  assert.equal(t.win.document.querySelector('[role=dialog]:not([hidden]),[role=alertdialog]:not([hidden])'),null)
+  await new Promise(r=>setTimeout(r,350));assert.equal(t.storage.get('prefs').groupSort,'custom')
+  // Project-only grouping: projects only; the mixed list hides the group sort.
+  await setGroupSort(t,'name-asc')
+  t.by('groupMenu').querySelector('[data-group=project]').click();await t.tick(0)
+  assert.deepEqual(projectHeads(t),['DEMO-001','DEMO-002']);assert.equal(t.by('groupSortField').hidden,false)
+  t.by('groupMenu').querySelector('[data-group=none]').click();await t.tick(0)
+  assert.equal(t.by('groupSortField').hidden,true,'no group sort without groups');assert.equal(t.by('groupSortHint').hidden,true)
+  assert.equal(t.by('rows').querySelectorAll('.glock,.grip').length,0)
+  t.by('groupMenu').querySelector('[data-group=tree]').click();await t.tick(0)
+  assert.equal(t.by('groupSort').value,'name-asc','the choice is kept across grouping modes');assert.equal(t.by('groupSortHint').hidden,false)
+ }finally{t.close()}
+})
+test('DOM v0.8.2 group sort survives a restart; last activity reads activity without changing the PR sort',async()=>{
+ const t=await setup({introDismissed:true,storedPrefs:{groupSort:'activity-desc',sort:'title-asc',groupMode:'project'}})
+ try{
+  t.state.realPaging=true;t.state.rows=twoProjects(t)
+  await t.complete();await t.tick(0)
+  assert.equal(t.by('groupSort').value,'activity-desc');assert.equal(t.by('groupSortSearch').value,'最後活動（新→舊）')
+  assert.equal(t.by('sort').value,'title-asc')
+  const sent=t.callsOf('view.query').at(-1)!.input.page;assert.deepEqual([sent.groupSort,sent.sort,sent.groupMode],['activity-desc','title','project'])
+  assert.ok(t.callsOf('view.activity').some((c:any)=>c.input.plan),'group activity sort asks for activity readings')
+  assert.equal(t.by('groupSortHint').hidden,false)
+ }finally{t.close()}
+})
+test('DOM v0.8.2 待我審核 is an icon with coloured text, not a button-like chip, in every view',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  t.state.rows[0].waitingMe=true
+  await t.complete()
+  const me=t.by('rows').querySelector('.badge.me')
+  assert.ok(me&&me.tagName==='SPAN'&&me.classList.contains('i-eye'),'an eye icon on a plain span')
+  assert.equal(me.textContent,'待我審核');assert.equal(me.getAttribute('role'),null);assert.equal(me.tabIndex,-1)
+  const css=await readFile(new URL('../src/style.css',import.meta.url),'utf8'),block=css.slice(css.indexOf('/* ---- v0.8.2'))
+  const rule=block.match(/\.badge\.me,\.dchips \.badge\.me\{([^}]*)\}/)![1]
+  assert.match(rule,/background:none/);assert.match(rule,/border:0/);assert.match(rule,/color:var\(--me-fg\)/)
+  assert.match(block,/:root\{--me-fg:var\(--t-teal\)\}/,'a tone colour defined for dark and light')
+  assert.ok(!/overflow-x:\s*(auto|scroll)/.test(block),'no horizontal scrolling')
+  t.by('viewMode').querySelector('[data-view=table]').click();await t.tick(0)
+  assert.ok(t.by('rows').querySelector('td .badge.me.i-eye'))
+ }finally{t.close()}
+})
+test('DOM v0.8.2 first-run step 3: the Bot note is a plain note, not a button, and says Bot and Soul are set up outside the dialog',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  const note=t.by('wzBotNote')
+  assert.equal(note.tagName,'ASIDE');assert.equal(note.querySelectorAll('button,a,[role=button],[tabindex]').length,0)
+  assert.deepEqual([...note.querySelectorAll('p')].map((p:any)=>p.textContent.trim()),['尚未建立審核 Bot？','你可以先完成首次設定，不需要立即建立 Bot。','完成後，請至 Orca 建立 Bot，並參考 TFS PR 外掛設定中的 Soul 範本進行配置。','Bot 建立及 Soul 設定不在此視窗內操作。'])
+  assert.ok(note.closest('#wzPage3'))
+ }finally{t.close()}
+})
+
 test('DOM v0.5.3 management: every project and repository, hidden ones marked, move buttons keep hidden places, reset keeps aliases, failures keep data',async()=>{
  const three=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
  const t=await setup({introDismissed:true,projects:three})
@@ -2340,7 +2439,7 @@ test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本四�
   assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel'])
   assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本'])
   const cards=[...t.by('settingsPanel').querySelectorAll('details.card')] as any[]
-  assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
+  assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','自動同步與通知','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
   for(const c of cards)assert.ok(c.querySelector('summary small')?.textContent,'each card has a short description')
   assert.equal(t.by('connState').textContent,'已連線');assert.equal(t.by('connState').dataset.state,'ok')
   assert.equal(t.by('cacheState').textContent,'平衡')
@@ -3162,5 +3261,162 @@ test('首次送審提醒（v0.8.0）：Bot 正在審核時不提供安裝（不�
   t.sendReplies.push(ok({skillNote:{state:'update_available',message:'已安裝 1.0.0，可更新到 1.1.0。'}}))
   t.buttons(t.by('rows'),'送審')[1].click();await t.tick(0)
   assert.equal(t.by('copyStatus').textContent,'','the same hint once per Bot and session')
+ }finally{t.close()}
+})
+
+// ---- v0.8.3 new PRs -------------------------------------------------------------------------------------------------
+const rowTitles=(t:any)=>[...t.by('rows').querySelectorAll('.title')].map((b:any)=>b.textContent)
+test('新 PR（v0.8.3）：標題旁綠色 NEW、左側細線、群組與清單上方顯示未讀數量；非按鈕、不改變排序；三種顯示模式',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  await t.complete()
+  const before=rowTitles(t)
+  assert.equal(t.by('newBar').hidden,true,'no new PRs: no bar')
+  t.state.rows[1].isNew=true;t.state.rows[2].isNew=true
+  await t.emit('newPrs.changed',{added:2,read:0,retired:0});await new Promise(r=>setTimeout(r,300));await t.tick(0)
+  assert.deepEqual(rowTitles(t),before,'NEW never reorders the list')
+  const cards=[...t.by('rows').querySelectorAll('article.pr')] as any[]
+  assert.deepEqual(cards.map(c=>c.classList.contains('isnew')),[false,true,true])
+  const mark=cards[1].querySelector('.newmark')
+  assert.equal(mark.textContent,'NEW');assert.equal(mark.tagName,'SPAN','a state, not a button');assert.equal(mark.hasAttribute('tabindex'),false);assert.equal(mark.getAttribute('aria-label'),'新 PR，尚未閱讀')
+  assert.equal(mark.previousElementSibling.classList.contains('title'),true,'right after the title')
+  assert.ok(cards[1].querySelector('.newrail'),'thin rail on the left');assert.equal(cards[0].querySelector('.newmark,.newrail'),null)
+  // Group headers: project 2 (both repositories), repository web 1, api 1.
+  const heads=[...t.by('rows').querySelectorAll('.group')] as any[]
+  assert.deepEqual(heads.map(h=>h.querySelector('.gnew')?.textContent||''),['2 新','1 新','1 新'])
+  assert.match(heads[0].title,/尚未閱讀的新 PR：2 筆/)
+  // The bar above the list: count, filter and mark-all.
+  assert.equal(t.by('newBar').hidden,false);assert.equal(t.by('newSummary').textContent,'新 PR 2 筆未讀');assert.equal(t.by('newSummary').tagName,'SPAN')
+  assert.equal(t.by('newMarkAll').disabled,false);assert.equal(t.by('newOnly').getAttribute('aria-pressed'),'false')
+  // A collapsed project still tells how many new PRs it holds.
+  heads[0].click();await t.tick(0)
+  const closed=t.by('rows').querySelector('.group.closed')
+  assert.ok(closed);assert.equal(closed.querySelector('.gnew').textContent,'2 新')
+  closed.click();await t.tick(0)
+  // Detail and table views.
+  t.win.document.querySelector('[data-view=detail]').click();await t.tick(0)
+  assert.equal(t.by('rows').querySelectorAll('article.pr.isnew .newmark').length,2)
+  t.win.document.querySelector('[data-view=table]').click();await t.tick(0)
+  const trs=[...t.by('rows').querySelectorAll('tr.prrow')] as any[]
+  assert.deepEqual(trs.map(r=>r.classList.contains('isnew')),[false,true,true]);assert.equal(trs[1].querySelector('td.c-title .newmark').textContent,'NEW')
+  // Mixed list: no groups, the marks stay.
+  t.win.document.querySelector('[data-view=compact]').click();t.by('groupBtn').click();t.by('groupMenu').querySelector('[data-group=none]').click();await t.tick(0)
+  assert.equal(t.by('rows').querySelectorAll('.group').length,0);assert.equal(t.by('rows').querySelectorAll('.newmark').length,2)
+ }finally{t.close()}
+})
+
+test('新 PR（v0.8.3）：「只看新 PR」只在本機篩選（不重新查詢 TFS），保留排序；沒有新 PR 時說明並可切回',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  t.state.rows[2].isNew=true
+  await t.complete()
+  const queries=t.callsOf('view.query').length
+  t.by('newOnly').click();await t.tick(0)
+  assert.equal(t.callsOf('view.page').at(-1)!.input.page.onlyNew,true);assert.equal(t.callsOf('view.query').length,queries,'no new TFS query')
+  assert.equal(t.by('newOnly').getAttribute('aria-pressed'),'true')
+  assert.deepEqual(rowTitles(t),['PR 標題 3']);assert.match(t.by('count').textContent,/^1 個新 PR/)
+  // Searching or sorting keeps the filter (sent with every page request).
+  t.by('sort').value='title-asc';t.by('sort').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.equal(t.callsOf('view.page').at(-1)!.input.page.onlyNew,true)
+  // All read: an explanation, the bar stays so the filter can be turned off.
+  t.state.rows[2].isNew=false
+  await t.emit('newPrs.changed',{added:0,read:1,retired:0});await new Promise(r=>setTimeout(r,300));await t.tick(0)
+  assert.match(t.by('rows').querySelector('.empty').textContent,/沒有尚未閱讀的新 PR/)
+  assert.equal(t.by('newBar').hidden,false);assert.equal(t.by('newSummary').textContent,'沒有尚未閱讀的新 PR');assert.equal(t.by('newMarkAll').disabled,true)
+  t.by('newOnly').click();await t.tick(0)
+  assert.equal(t.callsOf('view.page').at(-1)!.input.page.onlyNew,false);assert.equal(rowTitles(t).length,3);assert.equal(t.by('newBar').hidden,true)
+ }finally{t.close()}
+})
+
+test('新 PR（v0.8.3）：「全部標為已讀」先確認並說明範圍；取消與 Esc 不變更；可選目前清單或整個 Collection；失敗保留視窗',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  t.state.rows[0].isNew=true;t.state.rows[1].isNew=true;t.state.otherNew=3
+  await t.complete()
+  t.by('newMarkAll').focus();t.by('newMarkAll').click();await t.tick(0)
+  assert.equal(t.by('newRead').hidden,false);assert.equal(t.callsOf('newPrs.markRead').length,0,'nothing is marked before confirming')
+  assert.match(t.by('newReadLead').textContent,/目前清單有 2 筆尚未閱讀的新 PR（符合目前的搜尋、專案、存放庫、建立者與 PR 狀態條件，包含所有頁，不只本頁）/)
+  assert.match(t.by('newReadAll').textContent,/目前條件以外還有 3 筆（整個 TFS Collection 共 5 筆）/)
+  assert.equal(t.by('newReadList').textContent,'標為已讀（目前清單 2 筆）');assert.equal(t.by('newReadEvery').hidden,false);assert.equal(t.by('newReadEvery').textContent,'全部標為已讀（整個 Collection 5 筆）')
+  assert.equal([...t.by('app').children].filter((el:any)=>el.id!=='newRead'&&el.tagName!=='SCRIPT').every((el:any)=>el.inert===true),true,'everything behind the dialog is inert')
+  t.by('newReadCancel').click();await t.tick(0)
+  assert.equal(t.by('newRead').hidden,true);assert.equal(t.callsOf('newPrs.markRead').length,0);assert.equal(t.win.document.activeElement,t.by('newMarkAll'),'focus back')
+  t.by('newMarkAll').click();await t.tick(0)
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await t.tick(0)
+  assert.equal(t.by('newRead').hidden,true);assert.equal(t.callsOf('newPrs.markRead').length,0)
+  // A failure keeps the dialog and says nothing changed.
+  t.state.markFails='資料中心正在切換'
+  t.by('newMarkAll').click();await t.tick(0);t.by('newReadList').click();await t.tick(0)
+  assert.equal(t.by('newRead').hidden,false);assert.match(t.by('newReadStatus').textContent,/未變更：資料中心正在切換/)
+  t.state.markFails=''
+  t.by('newReadList').click();await t.tick(0)
+  assert.equal(t.callsOf('newPrs.markRead').at(-1)!.input.scope,'list');assert.equal(t.by('newRead').hidden,true)
+  assert.equal(t.by('rows').querySelectorAll('.newmark').length,0,'marks gone after the list reloads');assert.equal(t.by('newBar').hidden,true)
+  // Only when other ranges hold new PRs is the whole-collection choice offered.
+  t.state.rows[2].isNew=true;await t.emit('newPrs.changed',{});await new Promise(r=>setTimeout(r,300));await t.tick(0)
+  t.by('newMarkAll').click();await t.tick(0)
+  assert.equal(t.by('newReadEvery').hidden,false);t.by('newReadEvery').click();await t.tick(0)
+  assert.equal(t.callsOf('newPrs.markRead').at(-1)!.input.scope,'all');assert.equal(t.state.otherNew,0)
+  t.state.rows[0].isNew=true;await t.emit('newPrs.changed',{});await new Promise(r=>setTimeout(r,300));await t.tick(0)
+  t.by('newMarkAll').click();await t.tick(0)
+  assert.equal(t.by('newReadEvery').hidden,true,'nothing outside the list: one choice only')
+ }finally{t.close()}
+})
+
+test('新 PR（v0.8.3）：開啟 PR 詳情由 Worker 清除 NEW，清單隨即更新',async()=>{
+ const t=await setup({introDismissed:true})
+ try{
+  t.state.rows[0].isNew=true
+  await t.complete()
+  assert.equal(t.by('rows').querySelectorAll('.newmark').length,1)
+  // The worker marks the PR read when its detail is asked for, then tells every panel.
+  t.setDetailHook(async(input:any)=>{const r=t.state.rows.find((x:any)=>x.key===input.key);r.isNew=false;setTimeout(()=>t.emit('newPrs.changed',{read:1}),0);return {row:{...r},description:'',reviewers:[],mergeStatus:'succeeded',targetCommit:''}})
+  ;(t.by('rows').querySelector('article.pr .title') as any).click();await t.tick(0);await new Promise(r=>setTimeout(r,350));await t.tick(0)
+  assert.equal(t.callsOf('pr.detail').length,1)
+  assert.equal(t.by('rows').querySelectorAll('.newmark').length,0)
+ }finally{t.close()}
+})
+
+test('v0.8.4 自動同步與通知：預設開啟／5 分鐘；切換間隔、自訂分秒驗證、關閉同步與通知立即存入偏好；狀態與測試通知',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  const card=t.by('autoSyncSection') as any
+  assert.equal(card.querySelector('summary strong').textContent,'自動同步與通知')
+  assert.equal(t.by('autoSyncEnabled').checked,true);assert.equal(t.by('autoSyncInterval').value,'300');assert.equal(t.by('notifyEnabled').checked,true);assert.equal(t.by('notifyScope').value,'all')
+  assert.equal(t.by('autoSyncState').textContent,'每 5 分鐘 · 通知')
+  assert.deepEqual([...t.by('autoSyncInterval').options].map((o:any)=>o.value),['60','180','300','600','custom'])
+  const change=(id:string,v?:any)=>{const el=t.by(id) as any;if(v!==undefined){if(el.type==='checkbox')el.checked=v;else el.value=v}el.dispatchEvent(new t.win.Event('change'))}
+  const saved=async()=>{await new Promise(r=>setTimeout(r,350));return t.storage.get('prefs').autoSync}
+  change('autoSyncInterval','60');assert.deepEqual(await saved(),{enabled:true,intervalSec:60,notify:true,notifyScope:'all'})
+  // Custom: shown only after choosing it; invalid values are refused with a reason and nothing is saved.
+  assert.equal(t.by('autoSyncCustom').hidden,true)
+  change('autoSyncInterval','custom');assert.equal(t.by('autoSyncCustom').hidden,false)
+  for(const [m,s,why] of [['0','29','最短 30 秒'],['1','75','0～59'],['-1','0','整數'],['1.5','0','整數']]){
+   (t.by('autoSyncMin') as any).value=m;(t.by('autoSyncSec') as any).value=s;t.by('autoSyncApply').click()
+   assert.equal(t.by('autoSyncError').hidden,false);assert.ok(t.by('autoSyncError').textContent.includes(why),why)
+  }
+  assert.equal((await saved()).intervalSec,60,'nothing saved')
+  ;(t.by('autoSyncMin') as any).value='1';(t.by('autoSyncSec') as any).value='30';t.by('autoSyncApply').click()
+  assert.equal(t.by('autoSyncError').hidden,true);assert.equal((await saved()).intervalSec,90);assert.equal(t.by('autoSyncState').textContent,'每 1 分 30 秒 · 通知')
+  assert.equal(t.by('autoSyncInterval').value,'custom');assert.equal((t.by('autoSyncMin') as any).value,'1')
+  ;(t.by('autoSyncMin') as any).value='0';(t.by('autoSyncSec') as any).value='30';t.by('autoSyncApply').click();assert.equal((await saved()).intervalSec,30,'30 seconds is the minimum')
+  change('notifyScope','review');assert.equal((await saved()).notifyScope,'review')
+  change('notifyEnabled',false);assert.equal((await saved()).notify,false);assert.equal(t.by('notifyScope').disabled,true)
+  change('autoSyncEnabled',false);assert.equal((await saved()).enabled,false);assert.equal(t.by('autoSyncState').textContent,'已關閉')
+  assert.ok(t.by('prefsSummary').textContent.includes('背景自動同步已關閉'))
+  // Status from the worker: interval, last success, state; repainted by autoSync.changed.
+  card.open=true;card.dispatchEvent(new t.win.Event('toggle'));await t.tick(0);await new Promise(r=>setTimeout(r,10))
+  const status=t.by('autoSyncStatus').textContent
+  assert.ok(status.includes('目前同步間隔'));assert.ok(status.includes('最後成功同步'));assert.ok(status.includes('同步狀態'))
+  await t.emit('autoSync.changed',{enabled:true,intervalSec:60,interval:'1 分鐘',state:'backoff',failures:2,lastSuccessAt:'',nextAt:'2026-12-01T02:00:00Z',lastResult:{ok:false,state:'error',error:'TFS HTTP 503'},stats:{runs:3,ok:0,failed:2,overlaps:0,resumes:0},notify:{stats:{notifications:0,sent:0,failed:1,skipped:0,tests:0},last:null,lastError:{at:'2026-12-01T01:00:00Z',code:'show:rate_limited'}},notifyUnavailable:''})
+  const s2=t.by('autoSyncStatus').textContent
+  assert.ok(s2.includes('同步失敗，延長間隔後重試'));assert.ok(s2.includes('連續失敗 2 次'));assert.ok(s2.includes('TFS HTTP 503'));assert.ok(s2.includes('show:rate_limited'));assert.ok(s2.includes('尚未成功同步'))
+  // Test notification: one request, the worker's message shown.
+  t.by('notifyTest').click();await t.tick(0);await new Promise(r=>setTimeout(r,5))
+  assert.equal(t.callsOf('autoSync.testNotify').length,1);assert.equal(t.by('notifyTestStatus').textContent,'已送出測試通知。')
+  // Restored after a restart from the saved preferences.
+  const t2=await setup({storedPrefs:t.storage.get('prefs')})
+  try{await t2.complete();assert.equal(t2.by('autoSyncEnabled').checked,false);assert.equal(t2.by('notifyEnabled').checked,false);assert.equal(t2.by('notifyScope').value,'review');assert.equal(t2.by('autoSyncInterval').value,'custom');assert.equal((t2.by('autoSyncSec') as any).value,'30')}finally{t2.close()}
  }finally{t.close()}
 })

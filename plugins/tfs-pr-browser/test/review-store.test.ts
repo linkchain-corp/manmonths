@@ -9,6 +9,7 @@ import { createReviewHistory } from '../src/review-history'
 import { createSqliteHistory, codecKit, sqliteStoreSource, sqliteModule, MAX_RAW_BYTES, CODEC_IDS, APPLICATION_ID } from '../src/review-store'
 import { relayScript } from '../src/relay'
 import { setBase } from '../src/core'
+import { removeTemp } from './temp-dir'
 
 const codec = codecKit(zlib)
 const RID = (n: number) => '0000000' + (n % 10) + '-3333-4333-8333-' + String(n).padStart(12, '0')
@@ -65,7 +66,7 @@ test('sqlite store answers exactly like the v0.6.0 JSON store for the same event
     assert.equal(sql.query({ requestId: RID(3) })[0].issueTotal, 2)
     assert.equal(sql.stats().records, 8)
     sql.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store: later events of the same request ID merge into its one row; the same event twice changes nothing; identity conflicts are isolated', () => {
@@ -89,7 +90,7 @@ test('sqlite store: later events of the same request ID merge into its one row; 
     assert.equal(readdirSync(join(dir, 'conflicts')).length, 1); assert.equal(s.stamp({ prUrl: PR(1) }), before)
     assert.equal(s.coverage(join(dir, 'none')).size, 0)
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store: a damaged row is quarantined, never read as data, and rebuilt from the v0.6.0 journal; other rows are unaffected', () => {
@@ -113,18 +114,22 @@ test('sqlite store: a damaged row is quarantined, never read as data, and rebuil
     assert.equal(JSON.parse(readFileSync(join(dir, 'quarantine', readdirSync(join(dir, 'quarantine'))[0]), 'utf8')).body, Buffer.from([0, 0x11, 0x22, 0x33]).toString('base64'))
     assert.deepEqual(s.integrity(), ['ok'])
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store: a locked database never blocks the worker; the write waits on timers, then goes to the outbox; the outbox is applied once', async () => {
   const dir = tmp()
+  let s: ReturnType<typeof createSqliteHistory> | undefined, holder: any
   try {
-    const s = createSqliteHistory(dir, { file: join(dir, 'reviews.sqlite'), mode: 'worker', deadlineMs: 300 })
+    s = createSqliteHistory(dir, { file: join(dir, 'reviews.sqlite'), mode: 'worker', deadlineMs: 300 })
     s.ingest(base(1))
-    const holder = new (sqliteModule().DatabaseSync)(join(dir, 'reviews.sqlite')); holder.exec('BEGIN IMMEDIATE')
+    holder = new (sqliteModule().DatabaseSync)(join(dir, 'reviews.sqlite')); holder.exec('BEGIN IMMEDIATE')
     let t = performance.now()
     assert.equal(s.ingest(base(2)), true)
-    assert.ok(performance.now() - t < 50, 'ingest returned in ' + (performance.now() - t).toFixed(1) + ' ms')
+    // Not waiting for the lock: a 5 ms spin plus one fsync'd outbox file, far below the 300 ms deadline (and SQLite's
+    // own busy handler). The bound leaves room for a loaded machine: the whole suite runs its files in parallel.
+    const took = performance.now() - t
+    assert.ok(took < 200, 'ingest returned in ' + took.toFixed(1) + ' ms')
     assert.equal(s.diagnostics().pending, 1)
     await new Promise(r => setTimeout(r, 120)); holder.exec('COMMIT')
     await new Promise(r => setTimeout(r, 200))
@@ -142,8 +147,13 @@ test('sqlite store: a locked database never blocks the worker; the write waits o
     assert.equal(readdirSync(join(dir, 'outbox')).filter(n => n.endsWith('.json')).length, 0, 'removed after commit')
     const r = s.query({ requestId: RID(3) })[0]
     assert.equal(r.dispatchState, 'failed'); assert.equal(r.appliedEvents.length, 2)
-    s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally {
+    // Close every handle first: on Windows an open database file cannot be removed, and the EPERM of the removal
+    // would replace the assertion that actually failed.
+    try { if (holder?.isOpen !== false) holder?.close() } catch {}
+    try { s?.close() } catch {}
+    removeTemp(dir)
+  }
 })
 
 test('sqlite store: blocking mode (relay) gives up after its retries into the outbox; a broken database also falls back to the outbox, never to silence', () => {
@@ -163,8 +173,8 @@ test('sqlite store: blocking mode (relay) gives up after its retries into the ou
     const t2 = tmp(); const s2 = open(t2); s2.db.close()
     writeFileSync(join(t2, 'outbox'), 'not a folder')
     assert.equal(s2.ingest(base(3)), false)
-    rmSync(t2, { recursive: true, force: true })
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+    removeTemp(t2)
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store: 4 processes write 400 requests, half of them events of shared requests: nothing lost, every merge kept, integrity ok', async () => {
@@ -186,7 +196,7 @@ test('sqlite store: 4 processes write 400 requests, half of them events of share
     assert.deepEqual(s.integrity(), ['ok'])
     assert.equal(new Set(s.db.prepare('SELECT DISTINCT written_by AS w FROM reviews').all().map((r: any) => r.w)).size >= 2, true)
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store: WAL stays bounded (checkpoint truncates it); statistics come from columns; stamps change only on writes', () => {
@@ -207,7 +217,7 @@ test('sqlite store: WAL stays bounded (checkpoint truncates it); statistics come
     const a = s.stamp({ prUrl: PR(3) }); assert.equal(s.stamp({ prUrl: PR(3) }), a); assert.equal(s.stamp({ prUrl: PR(999) }), 'none')
     s.ingest(base(5000, 3)); assert.notEqual(s.stamp({ prUrl: PR(3) }), a)
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('sqlite store refuses a newer schema or a foreign database and never changes it', () => {
@@ -220,7 +230,7 @@ test('sqlite store refuses a newer schema or a foreign database and never change
     assert.equal(code(() => createSqliteHistory(join(dir, 'a'), { file: f1 })), 'newer_schema')
     assert.equal(code(() => createSqliteHistory(join(dir, 'b'), { file: f2 })), 'foreign_database')
     const d = new S.DatabaseSync(f2); assert.equal(d.prepare("SELECT count(*) n FROM sqlite_master WHERE name='reviews'").get().n, 0); d.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('relay writes the SQLite history named in config.json through the shared store, and refuses to start when it cannot open it', async () => {
@@ -250,7 +260,7 @@ test('relay writes the SQLite history named in config.json through the shared st
     writeFileSync(join(relay, 'config.json'), JSON.stringify({ cli: [node(), cli], base: BASE, historyDir: history, historyEngine: 'sqlite', historyFile: 'relative.sqlite' }))
     assert.equal(await run(), 2)
     assert.equal(JSON.parse(readFileSync(join(relay, 'heartbeat.json'), 'utf8')).error, 'history_history_config')
-  } finally { rmSync(dir0, { recursive: true, force: true }) }
+  } finally { removeTemp(dir0) }
 })
 
 test('relay ends when the shell of its terminal ends (Orca.exe as Node is not ended by the console), heartbeat stopped', async () => {
@@ -278,5 +288,5 @@ test('relay ends when the shell of its terminal ends (Orca.exe as Node is not en
     assert.equal(ended, true, 'the relay ended after its shell: ' + JSON.stringify(hb))
     assert.equal(hb.state, 'stopped'); assert.equal(hb.handle, 'term_shell')
     assert.equal(existsSync(join(relay, 'relay.lock')), false, 'lock released')
-  } finally { rmSync(dir0, { recursive: true, force: true }) }
+  } finally { removeTemp(dir0) }
 })

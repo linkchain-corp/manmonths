@@ -14,6 +14,7 @@ import { createSkillManager, loadOfficial, skillUseFor, SKILL_NAME, type SkillBo
 import { fakeOrca, finalLine, BOT_A, BOT_B } from './fake-orca'
 import { setBase } from '../src/core'
 import { skillGuideOf as guideOf, skillReach } from '../src/ui-helpers.js'
+import { removeTemp } from './temp-dir'
 const skillGuideOf = (i: any): any => guideOf(i)
 
 const BASE = 'https://tfs.example.com/tfs/DefaultCollection'
@@ -57,7 +58,7 @@ function rig(o: RigOpts = {}) {
     return until(id, t => ['completed', 'failed', 'cancelled'].includes(t.task))
   }
   const answers = async () => skillPromptsOf(await settings.get(SKILL_PROMPTS)).bots
-  return { call, send, api, fo, settings, history, root, until, finish, briefOf, answers, cleanup: () => { api.engine.stop(); try { history.close?.() } catch {} if (!o.root) rmSync(root, { recursive: true, force: true }) } }
+  return { call, send, api, fo, settings, history, root, until, finish, briefOf, answers, cleanup: () => { api.engine.stop(); try { history.close?.() } catch {} if (!o.root) removeTemp(root) } }
 }
 
 /** A scripted Skill state per Bot and a counted install (fails, waits or succeeds as the test says). */
@@ -226,7 +227,7 @@ test('v0.8.0 acceptance: installed via the reminder and readable → short brief
     const shape = (r: any) => Object.keys(r).filter(k => !['skill', 'skillReported'].includes(k)).sort().join(',')
     assert.equal(shape(recs[0]), shape(recs[1]))
     assert.equal(history.engine, 'sqlite')
-  } finally { w.cleanup(); rmSync(root, { recursive: true, force: true }) }
+  } finally { w.cleanup(); removeTemp(root) }
 })
 
 test('v0.8.0 acceptance: a Bot without the Skill (skipped) still reports through the complete brief and is saved to the shared SQLite history', async () => {
@@ -247,7 +248,7 @@ test('v0.8.0 acceptance: a Bot without the Skill (skipped) still reports through
     assert.equal(done.task, 'completed')
     const [rec] = history.query({ prUrl: rowOf(46).web })
     assert.equal(rec.botState, 'completed'); assert.equal(rec.botId, BOT_A); assert.equal(history.engine, 'sqlite')
-  } finally { w.cleanup(); rmSync(root, { recursive: true, force: true }) }
+  } finally { w.cleanup(); removeTemp(root) }
 })
 
 test('v0.8.0 shared Skill guide decision (panel): one action per state, quiet only when installed, current and readable', () => {

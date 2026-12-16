@@ -9,6 +9,7 @@ import { confirmReasons, createDispatcher, resolveCli, versionBelow, psQuote, su
 import { registerBotDispatch } from '../src/bot-dispatch'
 import { fakeOrca, finalLine } from './fake-orca'
 import { setBase, parseBase, prIdOf, isReviewText, normalize } from '../src/core'
+import { removeTemp } from './temp-dir'
 
 const BOT = 'fb43349b-d3ca-41ac-b7fb-3eb498845769'
 const BASE_URL = 'https://tfs.example.com/tfs/DefaultCollection'
@@ -116,7 +117,7 @@ test('relay v4 sends one fixed Home Chat handoff with a concise brief file and n
     // Running again sends nothing: every request is settled.
     assert.equal(await f.run(), 0)
     assert.equal(f.sends().length, 1)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('several PRs at once: status, chat IDs and replies stay with their own request, across relay restarts', async () => {
@@ -150,7 +151,7 @@ test('several PRs at once: status, chat IDs and replies stay with their own requ
     assert.equal(await f.run(), 0)
     assert.equal(f.reads().length, readsBefore) // finished requests are never queried again
     assert.equal(f.reviews().length, 3)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('same PR reviewed again: answers of the older request never land on the newer one', async () => {
@@ -177,7 +178,7 @@ test('same PR reviewed again: answers of the older request never land on the new
     assert.equal(history.query({ requestId: first })[0].botState, 'completed')
     assert.equal(history.query({ requestId: second })[0].botState, 'reviewing')
     assert.equal(history.query({ prUrl: URL42 }).length, 2)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('ended without a report: one persisted reminder, then Bot 回報逾時, then a late real result replaces it', async () => {
@@ -219,7 +220,7 @@ test('ended without a report: one persisted reminder, then Bot 回報逾時, the
     assert.equal(phaseOf({ requestId: id, replies: list }), 'completed')
     assert.equal(f.heartbeat().pendingReviews, 0)
     assert.equal(f.reviews().length, 1)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('watch rules: 45 minutes unchanged while working, missing chat, needs confirmation, Orca busy, lookup by title, 24-hour cap', async () => {
@@ -259,7 +260,7 @@ test('watch rules: 45 minutes unchanged while working, missing chat, needs confi
     for (const id of [stalled, active, missing, confirm, busy, chatless]) assert.equal(f.replies(msg(id)).some((r: any) => r.system === 'timeout'), true, id)
     assert.equal(f.heartbeat().pendingReviews, 0)
     assert.equal(f.reviews().length, 6)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('upgrade: a v3 relay keeps its own directory and mailbox; v4 never touches its queue and still reads its answers', async () => {
@@ -295,7 +296,7 @@ test('upgrade: a v3 relay keeps its own directory and mailbox; v4 never touches 
     // A legacy request still queued can be withdrawn.
     writeFileSync(join(legacyDir, 'queue', ID(8) + '.json'), '{}')
     assert.equal(d.withdraw(ID(8)), true)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
 })
 
 test('relay refuses to run without its own Orca terminal identity', async () => {
@@ -305,7 +306,7 @@ test('relay refuses to run without its own Orca terminal identity', async () => 
     assert.equal(await f.run({ ORCA_TERMINAL_HANDLE: '' }), 2)
     assert.equal(f.calls().length, 0)
     assert.equal(readJson(join(f.dir, 'heartbeat.json')).error, 'no_terminal_identity')
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('relay takes over a lock left by a relay that is gone, even when its pid still answers', async () => {
@@ -322,7 +323,7 @@ test('relay takes over a lock left by a relay that is gone, even when its pid st
     writeFileSync(lock, String(process.pid))
     writeFileSync(join(f.dir, 'heartbeat.json'), JSON.stringify({ pid: process.pid, state: 'running', at: new Date().toISOString() }))
     assert.equal(await f.run({ ORCA_TERMINAL_HANDLE: 'term_test-3' }), 3)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('confirm reasons cover earlier sends, new commits and existing Bot chats for the PR', () => {
@@ -396,7 +397,7 @@ function dispatchHarness(over: any = {}) {
   const chatOf = (id: string) => [...fo.chats.values()].find(c => !c.home && c.entries.some(e => e.role === 'user' && e.text.includes('[TFSPR-REQ:' + id + ']')))
   /** v0.8.0: the Bot answers a direct-mode brief with a final result; resolves once the task is finished. */
   const finish = async (id: string) => { const r = [...fo.reqs.values()].find((x: any) => x.text.includes('[TFSPR-REQ:' + id + ']')); assert.ok(r, 'brief of ' + id); fo.answer(r!, finalLine(id, 42)); return until(id, t => ['completed', 'failed', 'cancelled'].includes(t.task)) }
-  return { handlers, store, row, rows, fresh, state, dispatcher, send, api, fo, task, until, chatOf, finish, tick: (ms: number) => { now += ms }, done: () => { api.engine.stop(); if (historyRoot) rmSync(historyRoot, { recursive: true, force: true }) } }
+  return { handlers, store, row, rows, fresh, state, dispatcher, send, api, fo, task, until, chatOf, finish, tick: (ms: number) => { now += ms }, done: () => { api.engine.stop(); if (historyRoot) removeTemp(historyRoot) } }
 }
 
 test('worker dispatch: re-reads the PR, refuses stale rows, asks before repeats, in-flight is busy', async () => {
@@ -689,7 +690,7 @@ test('relay cleanup removes only settled files older than 7 days', () => {
     assert.deepEqual(removed, { results: 1, done: 1, replies: 1, temp: 1, tracking: 2, reports: 0, kept: 0 })
     for (const kept of ['tracking/' + id(3) + '.json', 'briefs/' + id(3) + '.md']) assert.equal(existsSync(join(dir, kept)), true, kept)
     for (const kept of ['results/' + id(2) + '.json', 'results/' + id(3) + '.json', 'queue/' + id(4) + '.json', 'claimed/' + id(5) + '.json', 'replies/msg_new1.json', 'heartbeat.json']) assert.equal(existsSync(join(dir, kept)), true, kept)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('collection URL setting: validated, escaped, and required for PR links', () => {
@@ -789,7 +790,7 @@ test('reminder send failure: not recorded as sent, no 60-minute timer, retried n
     assert.equal(await f.run({}, t0 + 132 * min), 0)
     assert.equal(f.replies(msg).some((r: any) => r.system === 'timeout'), true)
     assert.equal(f.reviews().length, 1)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
   // Outcome unknown (CLI died without an answer): not resent, not shown as sent, timer not started.
   const g = relayFixture()
   try {
@@ -805,7 +806,7 @@ test('reminder send failure: not recorded as sent, no 60-minute timer, retried n
     assert.equal(g.reminders().length, 1)
     assert.deepEqual(g.tracking(id).alerts.map((a: any) => a.state), ['unknown'])
     assert.equal(g.tracking(id).escalatedAt, null)
-  } finally { rmSync(g.root, { recursive: true, force: true }) }
+  } finally { removeTemp(g.root) }
 })
 
 test('worker shows only reminders that were really sent; legacy records without a send state still count', async () => {
@@ -866,7 +867,7 @@ test('Target SHA: recorded with the send, passed to the brief, and compared only
     assert.equal(briefOf(ID(1)).includes('Target：' + B), true)
     assert.equal(briefOf(ID(1)).includes('Source：' + A), true)
     assert.equal(briefOf(ID(2)).includes('Target：未提供'), true)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
   // core: the PR list/detail answer's lastMergeTargetCommit is kept, lower-cased; anything else is empty.
   const raw = { repository: { id: 'r', name: 'R', project: { id: 'p' } }, pullRequestId: 7, createdBy: { id: 'u' }, status: 'active', lastMergeSourceCommit: { commitId: A }, lastMergeTargetCommit: { commitId: 'D'.repeat(40) } }
   assert.equal(normalize(raw, { id: 'p', name: 'P', description: '' }, 'c').targetCommit, 'd'.repeat(40))
@@ -892,7 +893,7 @@ test('after a reinstall the relay record of the last send decides: new commit se
     const last = d.lastSent(URL42, BOT)!
     assert.equal(last.requestId, ID(1)); assert.equal(last.sha, A); assert.equal(last.state, 'accepted')
     assert.equal(d.lastSent(URL42.replace('/42', '/44'), BOT), undefined)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
   // Worker: empty ledger (reinstalled), the Bot still has an older "PR 42 Code Review" chat and review comments.
   let record: any = { requestId: ID(1), prKey: 'c|p|r|42', prId: 42, prUrl: URL42, sha: A, botId: BOT, botName: 'PR 審核', state: 'accepted', at: '2026-12-04T09:00:00.000Z', updatedAt: '2026-12-04T09:00:00.000Z', chatMode: 'review' }
   const h = dispatchHarness({ lastSent: () => record })
@@ -975,7 +976,7 @@ test('brief and Home Chat text: structured report spec, no [TFSPR-REVIEW] reques
     for (const needed of ['只補上 "chatId"', '不得增刪改寫', '不另請 AI 整理', '不得寫入 TFS 或 PushNotification', '"schemaVersion":2']) assert.equal(home.includes(needed), true, needed)
     // No review rules or full SOUL repeated in either text.
     for (const rule of ['問題等級', '發布前檢查', '嚴重：', '商業邏輯']) assert.equal(b.includes(rule) || home.includes(rule), false, rule)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('relay: Home Chat forwards the structured result (over 4000 chars) with chatId; it is stored whole and apart from the text', async () => {
@@ -1019,7 +1020,7 @@ test('relay: Home Chat forwards the structured result (over 4000 chars) with cha
     assert.equal(await f.run(), 0)
     assert.equal(readJson(join(f.dir, 'reports', one + '.json')).length, 1)
     assert.equal(history.query({ requestId: one })[0].issueTotal, 60)
-  } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { removeTemp(f.root) }
 })
 
 test('worker: a completed review of this exact version by this Bot asks first; sends, failures, other Bots and new versions do not', async () => {
@@ -1057,7 +1058,7 @@ test('worker: a completed review of this exact version by this Bot asks first; s
     // The shared query handler answers from the history only.
     const s = await k.handlers.get('reviewHistory.summary')!({ prUrl: URL42, botId: BOT, sourceSha: SRC, targetSha: TGT })
     assert.equal(s.latest.requestId, ID(3)); assert.equal(s.latest.versionState, 'current'); assert.deepEqual(s.latest.counts, { critical: 0, high: 0, medium: 0, low: 0 })
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
 })
 
 test('stage 3 worker: review digests come in one batch from the history, per tracked request and Bot, cached until the history changes', async () => {
@@ -1097,7 +1098,7 @@ test('stage 3 worker: review digests come in one batch from the history, per tra
     done(ID(4), BOT, v2review({ conclusion: 'passed', issues: [] }), '2026-12-04T11:00:00.000Z')
     await digests({ keys: [h.row.key] })
     assert.equal(queries, before + 1)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
 })
 
 test('upgrade v4 → v5: the v4 relay keeps its pending answers; v5 reads them, never writes to the old queue, restores old sends', async () => {
@@ -1130,7 +1131,7 @@ test('upgrade v4 → v5: the v4 relay keeps its pending answers; v5 reads them, 
     d.migrateHistory()
     assert.equal(d.history!.query({ requestId: pending })[0].chatId, CHAT(4))
     assert.deepEqual(d.relayDirs(), [dir, v4, v3])
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
 })
 
 test('stage 4 worker: the detail history lists every task newest first, numbered by send time; trends skip unknown totals; chats open only for their own task', async () => {
@@ -1169,7 +1170,7 @@ test('stage 4 worker: the detail history lists every task newest first, numbered
     h.row.web = BASE_URL + '/p1/_git/r1/pullrequest/43'
     assert.equal((await open({ key: h.row.key, requestId: ID(2) })).opened, false, 'another PR never opens this PR chat')
     assert.deepEqual(opened, [CHAT(2)]); assert.equal(h.state.fetches, 0); assert.equal(h.state.queued.length, 0)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally { removeTemp(root) }
 })
 
 // ---- v0.7.2: dispatch settings, CLI status, legacy relay transition, task actions ----

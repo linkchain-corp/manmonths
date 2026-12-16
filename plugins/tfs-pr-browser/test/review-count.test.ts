@@ -19,7 +19,8 @@ test('review notification queries all active PRs independently, suppresses overl
  const counter=createReviewCounter(engine,()=>base,async s=>{updates.push(s)})
  await counter.refresh();assert.equal(queries.length,0)
  base='https://tfs.example.com/tfs/One'
- const run=counter.refresh();await counter.refresh();assert.equal(queries.length,1)
+ const run=counter.refresh();assert.equal(counter.refresh(),run,'an overlapping refresh joins the running one');assert.equal(queries.length,1)
+ assert.equal(queries[0].input.origin,'background','v0.8.4: the status-bar read is the background auto sync')
  assert.deepEqual(queries[0].input.query,{statuses:['active'],scope:'review'})
  finish({state:'complete',me:{known:true},stats:{review:7,reviewComplete:true}});await run
  assert.equal(updates.at(-1).text,'全部 PR —');assert.equal(released.at(-1),queries[0].panel)

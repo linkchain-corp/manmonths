@@ -10,6 +10,7 @@ import { createReviewHistory } from '../src/review-history'
 import { createSqliteHistory, sqliteModule } from '../src/review-store'
 import { createDispatcher, orcaExecutables, NODE_SQLITE_MIN } from '../src/dispatch'
 import { migrateHistory, backupHistory, listBackups, restoreHistory, exportJson, migration, type HistoryHost } from '../src/history-ops'
+import { removeTemp } from './temp-dir'
 
 const G = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const RID = (n: number) => '0000000' + (n % 10) + '-4444-4444-8444-' + String(n).padStart(12, '0')
@@ -28,7 +29,7 @@ function world() {
   const tmp = mkdtempSync(join(tmpdir(), 'tfspr-ops-')), env = { LOCALAPPDATA: join(tmp, 'Local') }
   const storage = new Map<string, any>()
   const make = () => new DataCenter({ env, version: '0.6.1', storage: { get: async k => storage.has(k) ? JSON.parse(JSON.stringify(storage.get(k))) : null, set: async (k, v) => { storage.set(k, JSON.parse(JSON.stringify(v))) } } })
-  return { tmp, env, storage, make, app: join(tmp, 'Local', 'Orca-TFSPR'), close: () => { try { rmSync(tmp, { recursive: true, force: true, maxRetries: 2 }) } catch (e: any) { console.log('    (temp folder kept: ' + e.code + ')') } } }
+  return { tmp, env, storage, make, app: join(tmp, 'Local', 'Orca-TFSPR'), close: () => removeTemp(tmp) }
 }
 /** A v0.6.0 data center (schemaVersion 1, JSON history in pr-logs) with `n` requests, one merged twice. */
 function v060(root: string, n: number) {
@@ -293,5 +294,5 @@ test('performance (production store, 10,000 records): single durable write and P
     assert.ok(p(write, 0.5) < 10, 'durable single write p50 ' + p(write, 0.5))
     assert.ok(p(read, 0.5) < 10, 'PR query p50 ' + p(read, 0.5))
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })

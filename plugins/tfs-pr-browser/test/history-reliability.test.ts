@@ -10,6 +10,7 @@ import { createSqliteHistory, sqliteStoreSource, sqliteModule } from '../src/rev
 import { DataCenter, readManifest } from '../src/data-center'
 import { createDispatcher } from '../src/dispatch'
 import { migrateHistory, migration, type HistoryHost } from '../src/history-ops'
+import { removeTemp } from './temp-dir'
 
 const RID = (n: number) => '0000000' + (n % 10) + '-5555-4555-8555-' + String(n).padStart(12, '0')
 const BOT = 'fb43349b-d3ca-41ac-b7fb-3eb498845769'
@@ -57,7 +58,7 @@ test('worker killed while the database is locked: every event it accepted is in 
     assert.equal(s.query({ requestId: RID(3) })[0].botState, 'completed')
     assert.equal(json(dir, 'outbox').length, 0)
     s.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('outbox cannot be written: ingest answers false, the event is held and reported, applied later in order; close() reports what stays unsaved', () => {
@@ -82,7 +83,7 @@ test('outbox cannot be written: ingest answers false, the event is held and repo
     s.close(); again.release()
     assert.match(readFileSync(join(dir, 'errors.jsonl'), 'utf8'), /"operation":"unsaved_on_close","code":"unsaved_1"/)
     assertNoContent(dir)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('conflicts cannot be written: the conflicting event stays in the outbox, is never reported isolated, other events still go through', () => {
@@ -110,7 +111,7 @@ test('conflicts cannot be written: the conflicting event stays in the outbox, is
     assert.equal(s.stats().outboxSetAside, 1); assert.equal(readdirSync(join(dir, 'quarantine')).some(n => n.startsWith('outbox-')), true)
     s.close()
     assertNoContent(dir)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('pending events retried many times, spooled twice, replayed by two writers: each event applied once, order kept', () => {
@@ -133,7 +134,7 @@ test('pending events retried many times, spooled twice, replayed by two writers:
     assert.equal(r.length, 1); assert.equal(r[0].appliedEvents.length, 2, 'two distinct events, each once')
     assert.equal(s.db.prepare('SELECT count(*) AS n FROM reviews').get().n, 1)
     s.close(); other.close()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('damaged SQLite row: complete rebuild only when the migrated version is what the old files hold; otherwise partial, and nothing recoverable is lost', () => {
@@ -178,7 +179,7 @@ test('damaged SQLite row: complete rebuild only when the migrated version is wha
     assert.equal(json(dir, 'outbox').length, 1)
     s.close()
     assertNoContent(dir)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('migration with unreadable v0.6.0 records stops before switching and says how many and why; converting the rest needs the person to confirm', async () => {
@@ -209,5 +210,5 @@ test('migration with unreadable v0.6.0 records stops before switching and says h
     assert.equal(readFileSync(join(app, 'pr-logs', 'records', RID(2) + '.json'), 'utf8'), damaged, 'original kept')
     assert.equal(d.history!.query({}).length, 4)
     d.closeHistory()
-  } finally { rmSync(tmpRoot, { recursive: true, force: true }) }
+  } finally { removeTemp(tmpRoot) }
 })

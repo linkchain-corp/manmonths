@@ -10,6 +10,7 @@ import { DataCenter, PANEL_KEYS } from '../src/data-center'
 import { SOUL_TEMPLATES, loadSoulTemplates, soulTemplate } from '../src/soul'
 import { writeClipboard, writeSoulTemplate } from '../src/clipboard'
 import { setupComplete } from '../src/ui-helpers.js'
+import { removeTemp } from './temp-dir'
 
 const BASE = 'https://tfs.example.com/tfs/DefaultCollection'
 const G = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
@@ -72,7 +73,7 @@ test('v0.7.1 folder browser: drives first, then sorted subfolders; system and do
     }
     // Browsing only reads: nothing was created in the folders it listed.
     assert.deepEqual(readdirSync(join(tmp, 'a folder')), [])
-  } finally { rmSync(tmp, { recursive: true, force: true }) }
+  } finally { removeTemp(tmp) }
 })
 
 // ---- 既有資料中心預覽、完成狀態 ---------------------------------------------------------------------------------
@@ -107,7 +108,7 @@ test('v0.7.1 existing data center: inspect validates the manifest, then previews
     assert.equal((await fresh.switchTo(target, 'use', () => '')).ok, true)
     assert.equal((await fresh.get('setup.v1')).completed, true); assert.equal((await fresh.get('prefs')).viewMode, 'detail')
     assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), before)
-  } finally { rmSync(tmp, { recursive: true, force: true }) }
+  } finally { removeTemp(tmp) }
 })
 
 test('v0.7.1 setup state is a panel key stored with the preferences of the data center', async () => {
@@ -120,7 +121,7 @@ test('v0.7.1 setup state is a panel key stored with the preferences of the data 
     await dc.set('setup.v1', { completed: true, at: '2026-12-12T00:00:00Z', via: 'upgrade' })
     const file = JSON.parse(readFileSync(join(dc.root, 'settings', 'preferences.json'), 'utf8'))
     assert.deepEqual(file.values.setup, { completed: true, at: '2026-12-12T00:00:00Z', via: 'upgrade' })
-  } finally { rmSync(tmp, { recursive: true, force: true }) }
+  } finally { removeTemp(tmp) }
 })
 
 // ---- Soul 參考範本 ----------------------------------------------------------------------------------------------

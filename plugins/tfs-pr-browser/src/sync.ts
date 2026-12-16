@@ -1,7 +1,8 @@
 import { CACHE_LIMITS, MODE_PROFILES, PrStore, RowRegistry, TtlCache, type CacheMode } from './cache'
-import { creators, GUID, inServerScope, matches, activityOf, lower, normalize, pages, person, clearInterned, internedSize, idSearchOf, refines, rangeKey, type JsonGet, type Activity, type Person, type PR, type Project, type Query, type Repo, queryOf, getBase } from './core'
+import { creators, GUID, inServerScope, matches, activityOf, activityTime, lower, normalize, pages, person, clearInterned, internedSize, idSearchOf, refines, rangeKey, type JsonGet, type Activity, type Person, type PR, type Project, type Query, type Repo, queryOf, getBase } from './core'
 import { buildPage, estimateOf, pageOptionsOf, rowDto, statsOf, type PageResult, type RowActivity } from './view'
 import type { LayoutView } from './layout'
+import type { TrackCommit } from './new-prs'
 
 export type Me = { id: string; name: string; groups: string[]; groupsComplete: boolean; warning: string }
 export type Context = { collection: string; me: Me }
@@ -55,16 +56,29 @@ type Want = Query | null
  * subscribers need: the whole range (balanced, performance) or only rows some subscriber's search matches
  * (low). When it settles each list takes its matches and the read lets go of every row.
  */
-type Fetch = { key: string; epoch: number; scope: ServerScope; controller: AbortController; subs: Map<string, Want>; retainRange: boolean; state: FetchState; error: string; errors: ProjectError[]; failed: Set<string>; rows: PR[]; keys: Set<string>; seen: Set<string>; calls: number; creators: Person[]; done: number; total: number; pages: number; read: number; startedAt: number; finishedAt: number; promise: Promise<void>; priority: number; me: Me | null }
+type Fetch = { origin: string; track: TrackState | null; collection: string; key: string; epoch: number; scope: ServerScope; controller: AbortController; subs: Map<string, Want>; retainRange: boolean; state: FetchState; error: string; errors: ProjectError[]; failed: Set<string>; rows: PR[]; keys: Set<string>; seen: Set<string>; calls: number; creators: Person[]; done: number; total: number; pages: number; read: number; startedAt: number; finishedAt: number; promise: Promise<void>; priority: number; me: Me | null }
+/**
+ * v0.8.3 what a read collects for new PR tracking, apart from the rows it keeps for lists (low mode keeps only matches):
+ * per target the newest creation time it saw and the PRs that may matter; per call nothing counts until every page arrived.
+ */
+type TrackState = { targets: Map<string, { maxCreated: number; candidates: PR[]; full: boolean }>; present: Set<string> }
+/** The worker's new PR tracker as the sync engine uses it (see new-prs.ts). */
+export type SyncTracker = { prepare(): void; relevant(pr: PR): boolean; tracked(key: string): boolean; isNew(pr: PR): boolean; commit(c: TrackCommit): unknown }
 /** One panel's base matches (all query dimensions except role), shared by list and role counts. */
 type View = { panel: string; requestId: string; query: Query; fetch: Fetch | null; fetchKey: string; rows: PR[]; stale: Set<string>; state: FetchState; error: string; errors: ProjectError[]; syncedAt: string; lastAccess: number; me: Me | null; lastProgress: number; done: Promise<void>; controller: AbortController; pinned: PR | null }
 /**
  * `layout`: the custom group order of the current collection (v0.5.3), applied before paging. `listed`: told about every
  * complete project or repository list read from TFS (never a failed or partial read), so new ones join a custom order.
  */
-export type Deps = { get: JsonGet; post?: (event: string, payload: any, panel?: string) => void; now?: () => number; log?: (message: string) => void; baseError?: () => string; layout?: () => LayoutView | undefined; listed?: (projects: Project[] | null, repos: Repo[] | null) => void }
+export type Deps = { get: JsonGet; post?: (event: string, payload: any, panel?: string) => void; now?: () => number; log?: (message: string) => void; baseError?: () => string; layout?: () => LayoutView | undefined; listed?: (projects: Project[] | null, repos: Repo[] | null) => void; tracker?: SyncTracker }
 
 export const IDLE_MS = 15 * 60000
+/**
+ * v0.8.4: who started a read. 'background': the auto sync (status-bar read); anything else is a panel or another caller.
+ * A manual refresh joins a background read of the same range that started at most this long ago (no second TFS read).
+ */
+export const BACKGROUND = 'background'
+export const FORCE_JOIN_MS = 15000
 const CONTEXT_TTL = 10 * 60000, AUX_TTL = 5 * 60000
 export const ACTIVITY_TTL = 3 * 60000
 /** PRs whose activity one request reads at most (each costs a threads and an iterations call). */
@@ -265,16 +279,27 @@ export class SyncEngine {
     for (const has of f.subs.values()) if (has === null || want !== null && refines(has, want)) return true
     return false
   }
-  private startFetch(scope: ServerScope, force: boolean, priority: number, subs: [string, Want][]): Fetch {
+  private startFetch(scope: ServerScope, force: boolean, priority: number, subs: [string, Want][], origin = ''): Fetch {
     const key = this.fetchKey(scope), running = this.fetches.get(key)
-    // A forced refresh never joins a read that started before it: it must see what TFS has now.
-    if (!force && running && running.state === 'loading' && !running.controller.signal.aborted && subs.every(([, w]) => this.joinable(running, w))) {
-      for (const [id, w] of subs) running.subs.set(id, w)
-      running.priority = Math.max(running.priority, priority); return running
+    const live = !!running && running.state === 'loading' && !running.controller.signal.aborted
+    // A forced refresh never joins a read that started before it: it must see what TFS has now. v0.8.4 exceptions that
+    // spare a second TFS read of the same range: the background sync joins any running read (it only needs a current
+    // read), and a manual refresh joins a background read that started moments ago.
+    const joinForced = origin === BACKGROUND || running?.origin === BACKGROUND && this.now() - running.startedAt <= FORCE_JOIN_MS
+    if (live && (!force || joinForced) && subs.every(([, w]) => this.joinable(running!, w))) {
+      for (const [id, w] of subs) running!.subs.set(id, w)
+      running!.priority = Math.max(running!.priority, priority); return running!
     }
-    const f: Fetch = { key, epoch: this.epoch, scope, controller: new AbortController(), subs: new Map(subs), retainRange: this.profile.retainRange, state: 'loading', error: '', errors: [], failed: new Set(), rows: [], keys: new Set(), seen: new Set(), calls: 0, creators: [], done: 0, total: 0, pages: 0, read: 0, startedAt: this.now(), finishedAt: 0, promise: Promise.resolve(), priority, me: null }
+    const f: Fetch = { origin, track: null, collection: '', key, epoch: this.epoch, scope, controller: new AbortController(), subs: new Map(subs), retainRange: this.profile.retainRange, state: 'loading', error: '', errors: [], failed: new Set(), rows: [], keys: new Set(), seen: new Set(), calls: 0, creators: [], done: 0, total: 0, pages: 0, read: 0, startedAt: this.now(), finishedAt: 0, promise: Promise.resolve(), priority, me: null }
     this.fetches.set(key, f)
     f.promise = this.runFetch(f, force)
+    // v0.8.4: a manual refresh replaces an older background read of the same range: the background subscriber moves to
+    // the new read and the old one stops (one TFS read, never two). The new read counts as the manual one.
+    if (live && running!.origin === BACKGROUND && origin !== BACKGROUND) {
+      for (const [id, w] of running!.subs) if (!f.subs.has(id)) f.subs.set(id, w)
+      for (const v of this.views.values()) if (v.fetch === running) { v.fetch = f; v.done = f.promise }
+      running!.subs.clear(); running!.controller.abort()
+    }
     return f
   }
   private unsubscribe(f: Fetch | null | undefined, subscriber: string) {
@@ -292,7 +317,7 @@ export class SyncEngine {
     const signal = f.controller.signal, s = f.scope, profile = this.profile
     try {
       const empty = s.targets && !s.targets.length
-      const ctx = empty ? { collection: '', me: { id: '', name: '', groups: [], groupsComplete: false, warning: '' } } : await this.context(force); f.me = ctx.me
+      const ctx = empty ? { collection: '', me: { id: '', name: '', groups: [], groupsComplete: false, warning: '' } } : await this.context(force); f.me = ctx.me; f.collection = ctx.collection
       const projects = empty ? [] : await this.projectList(force)
       signal.throwIfAborted()
       // Repositories are needed only for a range or chosen repositories. One chosen project keeps the per-project list
@@ -312,11 +337,17 @@ export class SyncEngine {
       const left = new Map(targets.map(t => [t.key, perTarget]))
       f.total = targets.length; f.calls = reads.length
       if (!f.subs.has('people')) this.lastPlan = { targets: targets.length, calls: reads.length, statuses: plan.statuses.join(','), creators: !s.creators.length ? 'none' : plan.creators[0] ? 'server' : 'local' }
+      // v0.8.3: a target reads every active PR of its scope when its calls cover status active (or all) without a creator filter.
+      const tracker = this.deps.tracker
+      try { tracker?.prepare() } catch {}
+      const track: TrackState | null = tracker && ctx.collection ? { targets: new Map(targets.map(t => [t.key, { maxCreated: 0, candidates: [], full: plan.creators.length === 1 && !plan.creators[0] && plan.statuses.some(x => x === 'all' || x === 'active') }])), present: new Set() } : null
+      f.track = track
       let next = 0
       const worker = async () => {
         while (next < reads.length) {
           signal.throwIfAborted()
-          const { target, status, creator } = reads[next++], p = target.project, local: PR[] = []
+          const { target, status, creator } = reads[next++], p = target.project, local: PR[] = [], seenNew: PR[] = []
+          let newest = 0
           try {
             const path = target.repositoryId ? '/' + p.id + '/_apis/git/repositories/' + target.repositoryId + '/pullrequests' : '/' + p.id + '/_apis/git/pullrequests'
             const params: Record<string, string> = { 'api-version': '5.0', 'searchCriteria.status': status }
@@ -332,6 +363,8 @@ export class SyncEngine {
                 // Rows nobody needs are dropped right here; rows some list or the cache already holds are updated in place.
                 const fresh = normalize(raw, p, ctx.collection, at)
                 if (this.store.peek(fresh.key)) f.seen.add(fresh.key)
+                // New PR tracking looks at every row of the range (not only the rows lists keep); kept until the call completes.
+                if (track) { const c = activityTime(fresh.created); if (c > newest) newest = c; if (tracker!.relevant(fresh)) seenNew.push(fresh); if (tracker!.tracked(fresh.key)) track.present.add(fresh.key) }
                 const live = this.registry.get(fresh.key)
                 if (f.retainRange || this.wanted(f, fresh)) local.push(this.registry.adopt(fresh))
                 else if (live) this.registry.adopt(fresh)
@@ -341,6 +374,7 @@ export class SyncEngine {
             // A call counts only when every page arrived; a half-read call keeps the cached rows of its target.
             // Calls never overlap (disjoint targets, statuses and creators); the key check is a safety net.
             for (const pr of local) if (!f.keys.has(pr.key)) { f.keys.add(pr.key); f.rows.push(pr) }
+            if (track) { const tt = track.targets.get(target.key)!; if (newest > tt.maxCreated) tt.maxCreated = newest; tt.candidates.push(...seenNew) }
           } catch (e) {
             if (signal.aborted) throw e
             if (!f.failed.has(target.key)) { f.failed.add(target.key); f.errors.push({ projectId: p.id, project: target.label, message: errMessage(e) }) }
@@ -383,8 +417,24 @@ export class SyncEngine {
   private viewMatches(v: View, pr: PR) {
     return matches(pr, { ...v.query, scope: 'all' }, v.me?.id ?? '', v.me?.groups ?? [])
   }
+  /**
+   * v0.8.3: hands a finished read to the new PR tracker. Only a complete or partly failed read, and of that only the
+   * targets whose every call succeeded; a cancelled or failed read hands over nothing.
+   */
+  private track(f: Fetch) {
+    const tr = this.deps.tracker, t = f.track
+    if (!tr || !t || !f.collection || !(f.state === 'complete' || f.state === 'partial')) return
+    const targets: TrackCommit['targets'] = [], candidates: PR[] = []
+    for (const [scope, x] of t.targets) {
+      const ok = !f.failed.has(scope)
+      targets.push({ scope, ok, maxCreated: x.maxCreated, full: x.full })
+      if (ok) candidates.push(...x.candidates)
+    }
+    try { tr.commit({ collection: f.collection, startedAt: f.startedAt, targets, candidates, present: t.present, origin: f.origin }) } catch (e) { this.note('新 PR 追蹤', errMessage(e)) }
+  }
   private settle(f: Fetch) {
     const ok = f.state === 'complete' || f.state === 'partial'
+    this.track(f); f.track = null
     if (ok) this.prune(f)
     if (f.state === 'complete') this.lastSync = new Date(f.finishedAt).toISOString()
     // Cache order: least useful first, so the LRU keeps active PRs and what lists show.
@@ -405,8 +455,35 @@ export class SyncEngine {
       if (ok) for (const pr of v.rows.slice(0, this.store.limits.entries)) this.store.upsert(pr)
       this.deps.post?.('view.changed', this.viewSummary(v), v.panel)
     }
+    if (ok && f.origin === BACKGROUND) this.refreshCovered(f)
     if (f.subs.has('people')) f.creators = creators(f.rows)
   }
+  /**
+   * v0.8.4: a background read (every active PR of the Collection) also refreshes open lists it fully covers (active
+   * status only; any project, repository, creator, range, search or role), with no TFS read of their own. The list keeps
+   * its query, page, sort and collapsed groups; the panel repaints it in place. Lists that are loading, or that show other
+   * statuses, are left as they are (their NEW marks still repaint through the tracker's change event).
+   */
+  private refreshCovered(f: Fetch) {
+    const s = f.scope
+    if (s.targets || s.projects.length || s.repos.length || s.creators.length || s.statuses.length !== 1 || s.statuses[0] !== 'active' || !f.retainRange && !this.keptAll(f)) return
+    for (const v of this.views.values()) {
+      if (v.fetch || v.state === 'loading' || f.subs.has(v.panel) || v.fetchKey.split('|')[0] !== String(f.epoch)) continue
+      if (v.query.statuses.length !== 1 || v.query.statuses[0] !== 'active') continue
+      const read = f.rows.filter(pr => this.viewMatches(v, pr))
+      if (f.state === 'complete') { v.rows = read; v.stale = new Set() }
+      else {
+        const keep = v.rows.filter(pr => !f.keys.has(pr.key) && this.unsynced(f, pr))
+        v.rows = [...read, ...keep]; v.stale = new Set(keep.map(pr => pr.key))
+      }
+      v.me = f.me ?? v.me; v.state = f.state; v.error = f.error; v.errors = f.errors
+      if (f.state === 'complete') v.syncedAt = new Date(f.finishedAt).toISOString()
+      if (v.pinned && !v.rows.includes(v.pinned)) { const again = v.rows.find(pr => pr.key === v.pinned!.key); if (again) v.pinned = again }
+      this.deps.post?.('view.changed', { ...this.viewSummary(v), background: true }, v.panel)
+    }
+  }
+  /** Low mode keeps only rows some subscriber wanted: covered lists can be refreshed only when one wanted every row. */
+  private keptAll(f: Fetch) { for (const w of f.subs.values()) if (w === null || !w.text && w.scope === 'all' && !w.creators.length && !w.projects.length && !w.repos.length && !w.targets) return true; return false }
 
   // ---- Panel-facing ------------------------------------------------------
   private serverScope(q: Query): ServerScope { return { projects: q.projects, repos: q.repos, statuses: q.statuses, creators: q.creators, targets: q.targets } }
@@ -419,7 +496,8 @@ export class SyncEngine {
     this.touch()
     const q = queryOf(input?.query), requestId = String(input?.requestId ?? '').slice(0, 80), force = input?.force === true
     // A manual refresh also reads last activity again (on demand); older readings stay as estimates meanwhile.
-    if (force) this.activityGen++
+    // v0.8.4: the background sync is not a manual refresh: it leaves the activity readings of open lists fresh.
+    if (force && input?.origin !== BACKGROUND) this.activityGen++
     const previous = this.views.get(panel)
     const scope = this.serverScope(q)
     const fetchKey = this.fetchKey(scope)
@@ -439,7 +517,7 @@ export class SyncEngine {
     const cachedMatches = view.rows.filter(pr => matches(pr, q, me?.id ?? '', me?.groups ?? [])).length
     if (cachedMatches) this.swr.hits++; else this.swr.misses++
     let f: Fetch
-    try { f = this.startFetch(scope, force, 2, [[panel, { ...q, scope: 'all' }]]) }
+    try { f = this.startFetch(scope, force, 2, [[panel, { ...q, scope: 'all' }]], input?.origin === BACKGROUND ? BACKGROUND : '') }
     catch (e) { view.state = 'error'; view.error = errMessage(e); if (previous) this.unsubscribe(previous.fetch, panel); return { ...this.viewSummary(view), page: this.pageOf(view, input?.page), cached: cachedMatches } }
     if (previous && previous.fetch && previous.fetch !== f) this.unsubscribe(previous.fetch, panel)
     view.fetch = f; view.done = f.promise
@@ -470,7 +548,8 @@ export class SyncEngine {
   }
   pageOf(v: View, input: any): PageResult {
     const me = v.me?.id ?? '', ids = v.me?.groups ?? []
-    return buildPage(v.rows, v.query, me, ids, pageOptionsOf(input), key => this.activityFor(key), key => v.stale.has(key), this.deps.layout?.())
+    const tr = this.deps.tracker
+    return buildPage(v.rows, v.query, me, ids, pageOptionsOf(input), key => this.activityFor(key), key => v.stale.has(key), this.deps.layout?.(), tr ? pr => tr.isNew(pr) : undefined)
   }
   page(panel: string, input: any) {
     this.touch()
@@ -480,7 +559,20 @@ export class SyncEngine {
     v.lastAccess = this.now()
     return { ...this.viewSummary(v), page: this.pageOf(v, input?.page) }
   }
-  async wait(panel: string) { const v = this.views.get(panel); if (!v) throw new Error('沒有進行中的清單'); await v.done; return this.viewSummary(v) }
+  /** v0.8.3: PRs of a panel's list (every page, its search and filters) that show as NEW. */
+  newRows(panel: string): PR[] {
+    const v = this.views.get(panel), tr = this.deps.tracker
+    if (!v) throw Object.assign(new Error('清單已過期，請重新整理。'), { code: 'conflict' })
+    if (!tr) return []
+    return v.rows.filter(pr => tr.isNew(pr) && matches(pr, v.query, v.me?.id ?? '', v.me?.groups ?? []))
+  }
+  async wait(panel: string) {
+    const v = this.views.get(panel); if (!v) throw new Error('沒有進行中的清單')
+    // v0.8.4: a background read replaced by a manual refresh hands its list to the new read: wait for that one.
+    let done: Promise<void>
+    do { done = v.done; await done } while (v.done !== done && this.views.get(panel) === v)
+    return this.viewSummary(v)
+  }
   release(panel: string) {
     const v = this.views.get(panel); if (!v) return false
     v.controller.abort()

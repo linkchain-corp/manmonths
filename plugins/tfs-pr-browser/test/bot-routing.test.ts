@@ -10,6 +10,7 @@ import { createReviewHistory } from '../src/review-history'
 import { fakeOrca, finalLine } from './fake-orca'
 import { DataCenter } from '../src/data-center'
 import { setBase } from '../src/core'
+import { removeTemp } from './temp-dir'
 
 const BASE = 'https://tfs.example.com/tfs/DefaultCollection'
 const G = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
@@ -113,7 +114,7 @@ test('v0.7.1 data center: routing lives with the Bot choice in bots.json; an exi
     assert.equal(file.values.dispatchBot, GLOBAL); assert.equal(file.values.routing.scopes[BASE.toLowerCase()].projects[P1], SEC)
     const restarted = new BotRoutingStore(dc.storage()); await restarted.load()
     assert.equal(restarted.route(BASE, P1, R11, GLOBAL).botId, SEC)
-  } finally { rmSync(tmp, { recursive: true, force: true }) }
+  } finally { removeTemp(tmp) }
 })
 
 // The worker as it is wired in worker.ts: the saved global Bot (read by the worker), the routing store, Orca's Bot list.

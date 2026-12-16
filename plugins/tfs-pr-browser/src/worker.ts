@@ -8,7 +8,8 @@ import { BASE_SETTING, getBase, setBase, parseBase, GUID, lower, setAliasLookup 
 import { LayoutStore, LAYOUT_KEY, scopeOf } from './layout'
 import { collate } from './view'
 import { cacheModeOf } from './cache'
-import { createReviewCounter } from './review-count'
+import { createReviewCounter, countSnapshot } from './review-count'
+import { AutoSync, Notifier, autoSyncOf, AUTO_SYNC_DEFAULTS, UNAVAILABLE_TEXT, type AutoSyncPrefs } from './auto-sync'
 import { Associations } from './associations'
 import { SyncEngine, ACTIVITY_MAX } from './sync'
 import { cleanupRelay, createDispatcher } from './dispatch'
@@ -17,18 +18,22 @@ import { createSkillManager, loadOfficial, skillUseFor, SOUL_SNIPPET, STATE_TEXT
 import { KEYS, PARTS, buildExport, parseExport, mergeScopes, mergeLinks, type Part } from './transfer'
 import { DataCenter, PANEL_KEYS } from './data-center'
 import { listFolders } from './folders'
+import { NewPrTracker, TRACK_FILE } from './new-prs'
 import { migrateHistory, migration, backupHistory, listBackups, restoreHistory, exportJson, exportSuggestion, historyFigures, type HistoryHost } from './history-ops'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.8.0'
+export const VERSION = '0.8.4'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
 const timers: ReturnType<typeof setInterval>[] = []
 let stopReviewCounter: (() => void) | undefined
 let stopTasks: (() => void) | undefined
+let stopAutoSync: (() => void) | undefined
+/** v0.8.4: the auto sync's last success and the status-bar counts (no PR data), kept in Orca storage across restarts. */
+export const AUTO_RUNTIME_KEY = 'autoSync.runtime'
 
 export default function activate(orca: OrcaWorkerApi): void {
   let baseError = ''
@@ -48,12 +53,62 @@ export default function activate(orca: OrcaWorkerApi): void {
   // v0.7.1 project / repository default Bots, per collection (IDs only); the global default is the existing Bot choice.
   const routing = new BotRoutingStore(store, scope => { if (scope === scopeOf(getBase())) { try { orca.panels.post('botRouting.changed', routing.dto(getBase()) as any) } catch {} } })
   void routing.load()
-  const engine = new SyncEngine({ get, post: (event, payload, panel) => { try { orca.panels.post(event, payload, panel ? { panel } : undefined) } catch {} }, baseError: () => baseError, log: m => orca.log(m),
+  // v0.8.3 new PR tracking: decided here from every successful TFS read (panel lists and the background auto sync's
+  // status-bar read alike, so it does not need an open panel); stored next to the review history, written only while nothing moves.
+  const tracker = new NewPrTracker({
+    file: () => { if (!dataCenter.ready || dataCenter.busy) return ''; const dir = dataCenter.dir('reviewHistory'); return dir ? join(dir, TRACK_FILE) : '' },
+    paused: () => dataCenter.changing, log: m => orca.log(m),
+    changed: info => { try { orca.panels.post('newPrs.changed', info as any) } catch {} },
+  })
+  const engine = new SyncEngine({ get, tracker, post: (event, payload, panel) => { try { orca.panels.post(event, payload, panel ? { panel } : undefined) } catch {} }, baseError: () => baseError, log: m => orca.log(m),
     layout: () => layout.ready && getBase() ? layout.view(getBase()) : undefined,
     listed: (projects, repos) => { const base = getBase(); if (base) void layout.appendKnown(base, projects ? projects.map(p => p.id) : null, repos ? repos.map(r => ({ projectId: r.projectId, id: r.id })) : null) } })
   const associations = new Associations(orca, force => engine.repoList('', force), undefined, store)
-  const reviewCounter = createReviewCounter(engine, getBase, async status => { await orca.host.call('statusBar.update', { id: 'tfs-reader', ...status }) })
+  // ---- v0.8.4 background auto sync and Windows notifications (see auto-sync.ts) ----------------------------------
+  // One timer drives the status-bar read (every active PR of the Collection, whatever the panels show); the read goes
+  // through the sync engine (shared, de-duplicated reads) and the new PR tracker; it also refreshes open lists it covers.
+  let autoPrefs: AutoSyncPrefs = { ...AUTO_SYNC_DEFAULTS }
+  /** Counts shown from before this worker started (until the first read), with the time they were read. */
+  let restoredAt = 0
+  const hhmm = (t: string | number) => { if (!t) return ''; const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') }
+  const syncNote = () => {
+    const st = autoSync.status(), parts: string[] = []
+    if (restoredAt && !st.lastRunAt) parts.push('以下為 ' + hhmm(restoredAt) + ' 同步的數量（Orca 或外掛重新啟動前）。')
+    if (!st.enabled) parts.push('背景自動同步已關閉：不定時查詢 TFS，數量停在最後一次同步；清單的手動重新整理不受影響。')
+    else parts.push('背景自動同步：每 ' + st.interval + (st.lastSuccessAt ? ' · 最後成功 ' + hhmm(st.lastSuccessAt) : '') + (st.running ? ' · 同步中' : st.nextAt ? ' · 下次 ' + hhmm(st.nextAt) : '') + (st.state === 'backoff' ? '（同步失敗，延長間隔）' : '') + '；每 4 秒輪播，不受清單篩選影響。')
+    return parts.join('\n')
+  }
+  const grantedNotify = () => { const g = (orca as any).grantedCapabilities; return !Array.isArray(g) || g.includes('notifications:show') }
+  const notifyUnavailable = () => !orca.host.has('notifications.show') ? 'no_method' : !grantedNotify() ? 'no_capability' : ''
+  const notifier = new Notifier({
+    tracker, prefs: () => autoPrefs, log: m => orca.log(m), changed: () => postAutoSync(),
+    show: async (title, body) => await orca.host.call('notifications.show', { title, body }) as { delivered: boolean },
+    unavailable: notifyUnavailable,
+    projectLabel: pr => (layout.ready ? layout.view(getBase()).alias(pr.projectId) : '') || pr.project,
+    identity: async () => { try { const c = await engine.context(); return c.me.id ? { id: c.me.id, groups: c.me.groups } : null } catch { return null } },
+  })
+  tracker.onNew(e => notifier.handle(e))
+  let repaintCounter = () => {}
+  const autoSync = new AutoSync({
+    log: m => orca.log(m),
+    changed: () => { repaintCounter(); postAutoSync() },
+    run: async () => {
+      await ready
+      const r = await reviewCounter.refresh()
+      try { notifier.sweep() } catch {}
+      if (r.ok) { restoredAt = 0; void orca.storage.set(AUTO_RUNTIME_KEY, { lastSuccessAt: Date.now(), base: getBase(), counts: countSnapshot(reviewCounter.summary) } as any).catch(() => {}) }
+      return r
+    },
+  })
+  // Strict JSON (Orca refuses an answer with fields left undefined).
+  const autoStatus = () => JSON.parse(JSON.stringify({ ...autoSync.status(), prefs: autoPrefs, notify: notifier.diagnostics(), notifyUnavailable: notifyUnavailable() ? UNAVAILABLE_TEXT[notifyUnavailable()] : '' }))
+  let postTimer: ReturnType<typeof setTimeout> | null = null
+  /** Panels showing the settings or diagnostics repaint the status (at most every 300 ms). */
+  function postAutoSync() { if (postTimer) return; postTimer = setTimeout(() => { postTimer = null; try { orca.panels.post('autoSync.changed', autoStatus() as any) } catch {} }, 300); (postTimer as any).unref?.() }
+  const reviewCounter = createReviewCounter(engine, getBase, async status => { await orca.host.call('statusBar.update', { id: 'tfs-reader', ...status }) }, { note: syncNote })
+  repaintCounter = reviewCounter.repaint
   stopReviewCounter = reviewCounter.stop
+  stopAutoSync = () => { autoSync.stop(); if (postTimer) clearTimeout(postTimer) }
   const queryTokens = new Map<string, symbol>()
   // The TFS collection URL lives in the data center (settings/connection.json); the Orca setting mirrors it so the
   // Orca Settings page shows (and can change) it. While the data center cannot be read, the Orca setting is used as is.
@@ -79,13 +134,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (e) { dataCenter.logError('connection_sync', e) }
       await loadBase()
     })()
-    void ready.then(reviewCounter.refresh)
+    // A new collection is read at once (when the auto sync is on); otherwise the status bar waits for the next sync.
+    void ready.then(() => autoSync.runNow('connection'))
   })
-  void ready.then(reviewCounter.refresh)
-  timers.push(setInterval(() => { void ready.then(reviewCounter.refresh) }, 5 * 60000))
   timers.push(setInterval(() => { void reviewCounter.rotate() }, 4000))
-  const loadPrefs = async () => { try { const p: any = await store.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)) } catch {} }
+  // v0.8.4: the auto sync settings are part of the personal preferences (saved, exported and imported with them).
+  const loadPrefs = async () => { try { const p: any = await store.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)); autoPrefs = autoSyncOf(p?.autoSync); autoSync.configure(autoPrefs) } catch {} }
   void loadPrefs()
+  void (async () => {
+    await ready; await loadPrefs()
+    let saved: any = null
+    try { saved = await orca.storage.get(AUTO_RUNTIME_KEY) } catch {}
+    const same = !!saved && typeof saved === 'object' && saved.base === getBase() && !!getBase()
+    const lastSuccessAt = same && Number.isSafeInteger(saved.lastSuccessAt) && saved.lastSuccessAt <= Date.now() ? saved.lastSuccessAt as number : 0
+    if (lastSuccessAt && saved.counts) { restoredAt = lastSuccessAt; reviewCounter.restore(saved.counts) }
+    autoSync.start({ lastSuccessAt, firstDelayMs: 1500 })
+    reviewCounter.repaint()
+  })()
   store.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })
   void (async () => { for (const key of LEGACY_KEYS) try { if (await orca.storage.get(key) !== null) await orca.storage.delete(key) } catch {} })()
 
@@ -250,7 +315,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('meta.context', async () => { await ready; const ctx = await engine.context(); return { me: { name: ctx.me.name, known: !!ctx.me.id, warning: ctx.me.warning }, base: getBase() } })
   orca.panels.handle('people.list', async (input: any) => { await ready; const range = await associations.scope(String(input?.range || 'all')); return engine.peopleList(range.targets) })
-  orca.panels.handle('pr.detail', async (input: any, ctx) => engine.detail(String(input?.key ?? ''), panelOf(ctx)))
+  // v0.8.3: opening a PR's detail clears its NEW mark (the PR as the list holds it; before the TFS read, which may fail).
+  orca.panels.handle('pr.detail', async (input: any, ctx) => {
+    const key = String(input?.key ?? ''), row = engine.findRow(key)
+    if (row) try { tracker.markRead({ prs: [row] }, 'detail') } catch {}
+    return engine.detail(key, panelOf(ctx))
+  })
+  // v0.8.3 new PRs: counts for the list bar and 「全部標為已讀」. `scope` 'list': the NEW PRs of this panel's list (its
+  // search and filters, every page); 'all': every unread new PR of the current TFS Collection. Nothing is read from TFS.
+  const collectionNow = async () => { try { return (await engine.context()).collection } catch { return '' } }
+  orca.panels.handle('newPrs.status', async (_input: any, ctx) => {
+    await ready
+    let list = 0
+    try { list = engine.newRows(panelOf(ctx)).length } catch {}
+    const collection = await collectionNow()
+    tracker.ensure()
+    return { list, all: collection ? tracker.unread(collection).length : 0, state: tracker.state }
+  })
+  orca.panels.handle('newPrs.markRead', async (input: any, ctx) => {
+    await ready
+    const scope = input?.scope === 'all' ? 'all' : 'list'
+    if (scope === 'list') return { scope, marked: tracker.markRead({ prs: engine.newRows(panelOf(ctx)) }, 'list') }
+    const collection = await collectionNow()
+    if (!collection) throw new Error('目前無法確認 TFS Collection，未變更已讀狀態。')
+    tracker.ensure()
+    return { scope, marked: tracker.markRead({ keys: tracker.unread(collection).map(r => r.key) }, 'all') }
+  })
   // Extra PR information, one part per request, only for the open detail (never for list rows, never polled).
   orca.panels.handle('pr.extra', async (input: any) => { await ready; return engine.extra(String(input?.key ?? ''), String(input?.part ?? ''), input?.force === true) })
   orca.panels.handle('pr.unpin', async (_input: any, ctx) => { engine.unpin(panelOf(ctx)); return { ok: true } })
@@ -347,7 +437,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (e) { lastCleanup = { at: new Date().toISOString(), error: (e as Error).message } }
   }
   orca.panels.handle('cache.clear', async () => { engine.clearCaches(); engine.metrics.reset(); return { cleared: true } })
-  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, cliTasks: await dispatcher.engine.diagnostics().catch(() => null), legacyRelay: await dispatcher.legacyStatus().catch(() => null), reviewHistory: dispatcher.history?.diagnostics() ?? null, dataCenter: dataCenter.status() }))
+  orca.panels.handle('diagnostics.get', async () => ({ version: VERSION, base: getBase(), baseError, hostApi: orca.api, ...engine.diagnostics(), relay: dispatcher.relayStatus(), relayCleanup: lastCleanup, cliTasks: await dispatcher.engine.diagnostics().catch(() => null), legacyRelay: await dispatcher.legacyStatus().catch(() => null), reviewHistory: dispatcher.history?.diagnostics() ?? null, newPrs: tracker.diagnostics(), autoSync: autoStatus(), dataCenter: dataCenter.status() }))
+  // ---- v0.8.4 auto sync and notifications: status for the settings, and a test notification (no PR record changes) ----
+  orca.panels.handle('autoSync.status', async () => autoStatus() as any)
+  orca.panels.handle('autoSync.testNotify', async () => notifier.test())
   // ---- v0.6.0 data center: the panel's own settings, status, checks and switching ----------------------------
   const panelKey = (input: any) => { const key = String(input?.key ?? ''); if (!PANEL_KEYS.includes(key)) throw Object.assign(new Error('不支援的設定項目'), { code: 'invalid_params' }); return key }
   orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
@@ -432,11 +525,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const result = await dataCenter.switchTo(String(input?.path ?? '').slice(0, 400), mode, () => switchBlocker(true))
     if (result.ok) {
       // Everything read from the old location is read again from the new one.
-      engine.clearCaches(); associations.invalidate()
+      engine.clearCaches(); associations.invalidate(); tracker.invalidate()
       await layout.load(true); await routing.load(true)
       try { orca.panels.post('botRouting.changed', routing.dto(getBase()) as any) } catch {}
       await mirrorConnection()
-      ready = loadBase(); await ready; void reviewCounter.refresh()
+      ready = loadBase(); await ready; void autoSync.runNow('dataCenter')
       void loadPrefs()
       try { dispatcher.migrateHistory() } catch (e) { dataCenter.logError('migrate_relay_history', e) }
       figures = null; migration.state = 'idle'
@@ -458,4 +551,4 @@ export default function activate(orca: OrcaWorkerApi): void {
   const first = setTimeout(cleanup, 30000)
   for (const t of [...timers, first]) (t as any).unref?.()
 }
-export function deactivate() { stopReviewCounter?.(); stopReviewCounter = undefined; stopTasks?.(); stopTasks = undefined; for (const t of timers.splice(0)) clearInterval(t) }
+export function deactivate() { stopAutoSync?.(); stopAutoSync = undefined; stopReviewCounter?.(); stopReviewCounter = undefined; stopTasks?.(); stopTasks = undefined; for (const t of timers.splice(0)) clearInterval(t) }

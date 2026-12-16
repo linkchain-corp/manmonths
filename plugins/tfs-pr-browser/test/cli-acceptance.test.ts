@@ -10,6 +10,7 @@ import { findDelegation, findResult, briefState, reviewBrief, taskMark, homeMark
 import { isCompletedReview, versionState } from '../src/review-history'
 import { fakeOrca, finalLine, reveal, BOT_A } from './fake-orca'
 import { sleep, harness, reviewChats, userMessages } from './task-harness'
+import { removeTemp } from './temp-dir'
 
 const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), D = 'd'.repeat(40)
 const homeTask = (h: ReturnType<typeof harness>, n = 42) => h.task(n, { mode: 'home', snapshot: { botId: BOT_A, botName: 'PR 審核', agent: 'claude', model: '', effort: '', mode: 'home', rev: 1, routeSource: 'global' } })
@@ -126,7 +127,7 @@ test('send: the worker stops during a retry send — the attempt count survives 
     const done = await b.until(t.requestId, x => x.task === 'completed')
     assert.equal(done.sendConfirmedBy, 'user'); assert.equal(calls, 2)
     b.engine.stop()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('send: worker stopped right after a delivered send (answer never stored) — the mark is found after the restart', async () => {
@@ -149,7 +150,7 @@ test('send: worker stopped right after a delivered send (answer never stored) �
     await b.until(t.requestId, x => x.task === 'completed')
     assert.equal(calls, 1); assert.equal(userMessages(chat), 1)
     b.engine.stop()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 // ---- 2. SHA: one version is one Source/Target pair ---------------------------------------------------------------
@@ -460,5 +461,5 @@ test('persistent CLI errors: tracking turns into 需要確認 (cli_unavailable) 
     assert.equal(orca.count('launch'), 5); assert.equal(end.attempts.launch, 5)
     assert.equal(orca.count('send'), 0)
     b.engine.stop()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })

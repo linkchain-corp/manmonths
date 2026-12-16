@@ -13,6 +13,7 @@ import { parseStatusReply } from '../src/relay'
 import { loadSoulTemplates } from '../src/soul'
 import { finalLine, BOT_A } from './fake-orca'
 import { harness, sleep, reviewChats } from './task-harness'
+import { removeTemp } from './temp-dir'
 
 const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), D = 'd'.repeat(40)
 const official = loadOfficial()
@@ -44,7 +45,7 @@ function world(names = ['測試審核 Bot', 'Codex 測試 Bot']) {
     fault: step => { if (ctl.fault === step) { if (ctl.faultOnce) ctl.fault = ''; throw Object.assign(new Error('injected ' + step), { code: 'injected_' + step }) } },
   })
   const dirOf = (i: number) => join(bots[i].home, 'skills', SKILL_NAME)
-  return { root, bots, ctl, manager, dirOf, done: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, bots, ctl, manager, dirOf, done: () => removeTemp(root) }
 }
 /** Writes an installed copy by hand (other versions, edits, a manual install). */
 function plant(dir: string, o: { version?: string; text?: string; manifest?: any; noManifest?: boolean } = {}) {
