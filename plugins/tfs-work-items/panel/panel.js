@@ -1771,8 +1771,8 @@
           {
             title: '狀態範圍',
             items: [
-              { kind: 'radio', value: 'mode:open', label: '未結案', sub: '排除已完成、已關閉、已移除等狀態', checked: query.stateMode === 'open' && !query.states.length },
-              { kind: 'radio', value: 'mode:closed', label: '已結案', sub: '只看已完成、已關閉、已移除等狀態', checked: query.stateMode === 'closed' && !query.states.length },
+              { kind: 'radio', value: 'mode:open', label: '未結案', sub: '尚未關閉或移除的工項（含「已解決」）', checked: query.stateMode === 'open' && !query.states.length },
+              { kind: 'radio', value: 'mode:closed', label: '已結案', sub: '只看已關閉、已移除等結案狀態', checked: query.stateMode === 'closed' && !query.states.length },
               { kind: 'radio', value: 'mode:all', label: '全部狀態', sub: '包含已結案的工項', checked: query.stateMode === 'all' && !query.states.length }
             ]
           },
