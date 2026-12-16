@@ -25,7 +25,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.8.6'
+export const VERSION = '0.8.7'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -447,6 +447,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const whatsNew = createWhatsNew(store, VERSION)
   orca.panels.handle('updates.list', async () => whatsNew.list())
   orca.panels.handle('updates.open', async () => whatsNew.open())
+  orca.panels.handle('updates.present', async () => whatsNew.present())
   orca.panels.handle('updates.dismiss', async () => whatsNew.dismiss())
   orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
   orca.panels.handle('store.set', async (input: any) => { const key = panelKey(input); if (key === PREFS) await whatsNew.savePrefs(input?.value); else await store.set(key, input?.value ?? null); return { ok: true } })

@@ -303,6 +303,7 @@ $('connectionForm').onsubmit=async e=>{e.preventDefault();const b=$('saveConnect
 // Wizard steps ------------------------------------------------------------------------------------------------
 let wzStep=1,wzBusy=false,wzChecked=null,savedBase=''
 function openWizard(step=1){
+  if(updateFlow==='shown')closeUpdate(true)
   if(managementPage)closeManagement()
   fillConnection('intro',savedBase)
   $('onboarding').hidden=false;showStep(connectionConfigured?step:1);renderIntro();$('introTitle').focus()
@@ -2586,7 +2587,9 @@ bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b);paintHis
 // Another location is in use now: everything portable is read again from it.
 bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await reloadPortable()})
 async function reloadPortable(){
-  closeUpdate();await loadWhatsNew()
+  // Another data center: its own update state decides; an unacknowledged notice here returns on the next start.
+  closeUpdate();updateFlow=''
+  await loadWhatsNew()
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   await loadRepoColors();repoColorRevision++
   try{introDismissed=setupComplete(await store.get(SETUP_KEY),await store.get(INTRO_KEY))||introDismissed}catch{}
@@ -3679,21 +3682,72 @@ function renderRouting(){
 }
 $('routingFilter').oninput=()=>renderRouting()
 $('routingReload').onclick=()=>{loadRouting();loadInventory(true)}
-// Bundled release summaries; opening the panel atomically consumes this version's notice.
-let updateData=null,updateFocus=null
-function showUpdate(){
-  if(!updateData?.notice||!$('onboarding').hidden)return
-  updateFocus=document.activeElement
-  $('updateBanner').hidden=false;$('updateBanner').showModal();$('updateTitle').focus()
+// ---- v0.8.7 update notice ---------------------------------------------------------------------------------------
+// The worker records the baseline or the pending range on updates.open and never consumes it there. The notice waits
+// while the first-run setup (or another dialog) is open, is claimed once per worker session (updates.present) and is
+// stored as acknowledged only when the user closes it (我知道了, ×, Esc or 查看完整更新紀錄). So the setup wins, a fresh
+// install sees only the setup, reloading the panel does not repeat it, and closing Orca unacknowledged shows it again.
+// updateFlow: '' none · 'pending' known, not claimed · 'claimed' claimed, waiting or hidden by the setup · 'shown' · 'done'
+let updateData=null,updateFocus=null,updateFlow='',updateLoading=null
+const blockingDialog=()=>!$('onboarding').hidden||!$('skillAsk').hidden||!$('newRead').hidden
+function versionCard(release){
+  const li=node('li',undefined,'updrel');li.dataset.version=release.version
+  const head=node('div',undefined,'updrelhead');head.append(node('strong','v'+release.version+' · '+release.title),node('span',release.date||'發布日期未記載','release-date'))
+  const list=node('ul');for(const text of release.highlights)list.append(node('li',text))
+  li.append(head,list)
+  for(const text of release.notices)li.append(node('p','注意：'+text,'release-notice'))
+  return li
 }
-function closeUpdate(){
+function renderUpdate(notice){
+  const known=!!notice.previous
+  $('updateTitle').textContent='已更新至 v'+notice.version
+  $('updateFrom').textContent=known?'v'+notice.previous:'較早版本'
+  $('updateTo').textContent='v'+notice.version
+  $('updateCount').textContent='本次包含 '+notice.count+' 個版本'
+  $('updateSummary').replaceChildren(...(notice.releases||[]).map(versionCard))
+  $('updateBody').scrollTop=0;$('updateError').textContent=''
+}
+async function showUpdate(){
+  if(!updateData?.notice||updateFlow==='shown'||updateFlow==='done'||blockingDialog())return
+  if(updateFlow==='pending'){
+    updateFlow='claiming'
+    let claim={show:true}
+    try{claim=await bridge.request('updates.present')}catch{/* Unknown: showing beats losing an unacknowledged notice. */}
+    if(!claim?.show){updateFlow='done';return}
+    updateFlow='claimed'
+    if(blockingDialog())return
+  }
+  if(updateFlow!=='claimed')return
+  updateFlow='shown'
+  updateFocus=document.activeElement
+  $('updateBanner').hidden=false;$('updateBanner').showModal();fitUpdate();$('updateBody').scrollTop=0;$('updateTitle').focus()
+}
+/** The list is only as tall as the largest single release (at least UPDATE_MIN_BODY px); the rest scrolls inside. */
+const UPDATE_MIN_BODY=320
+function fitUpdate(){
+  const body=$('updateBody'),cards=[...$('updateSummary').children],style=getComputedStyle(body)
+  const pad=(parseFloat(style.paddingTop)||0)+(parseFloat(style.paddingBottom)||0)
+  const tallest=Math.max(0,...cards.map(c=>c.offsetHeight))
+  body.style.setProperty('--upd-fit',Math.ceil(Math.max(UPDATE_MIN_BODY,tallest+pad))+'px')
+}
+addEventListener('resize',()=>{if(updateFlow==='shown')fitUpdate()})
+/** Hides the dialog. `held`: the setup takes over; the notice comes back when it closes (still unacknowledged). */
+function closeUpdate(held=false){
   const modal=$('updateBanner');if(modal.hidden)return
   modal.close();modal.hidden=true
-  if(updateFocus&&document.contains(updateFocus))updateFocus.focus()
+  if(updateFlow==='shown')updateFlow=held?'claimed':'done'
+  if(!held&&updateFocus&&document.contains(updateFocus))updateFocus.focus()
   updateFocus=null
 }
 $('updateBanner').addEventListener('cancel',e=>{e.preventDefault();$('dismissUpdate').click()})
-async function loadWhatsNew(){
+// Whenever the setup closes, by any path, a held notice gets its turn.
+new MutationObserver(()=>{if($('onboarding').hidden&&(updateFlow==='pending'||updateFlow==='claimed'))showUpdate()}).observe($('onboarding'),{attributes:true,attributeFilter:['hidden']})
+function loadWhatsNew(){
+  // One load at a time: a data center switch during start-up must not draw (or claim) the notice twice.
+  if(!updateLoading)updateLoading=readWhatsNew().finally(()=>{updateLoading=null})
+  return updateLoading
+}
+async function readWhatsNew(){
   try{
     try{updateData=await bridge.request('updates.open')}catch{updateData=await bridge.request('updates.list')}
     if(!updateData?.releases)return
@@ -3709,24 +3763,25 @@ async function loadWhatsNew(){
     })
     $('releaseList').replaceChildren(...rows)
     $('fullChangelog').href=updateData.changelogUrl
-    if(updateData.notice){
-      $('updateTitle').textContent='已更新至 v'+updateData.version
-      const current=updateData.releases.findIndex(release=>release.version===updateData.version)
-      const changed=updateData.releases.slice(Math.max(0,current),Math.max(0,current)+Math.min(3,updateData.notice.count))
-      const points=updateData.notice.count===1?changed[0]?.highlights||[]:changed.map(release=>release.title)
-      if(updateData.notice.count>3)points.push('共 '+updateData.notice.count+' 個版本的改善，查看完整更新內容了解更多。')
-      $('updateSummary').replaceChildren(...points.map(text=>node('li',text)))
-      showUpdate()
-    }
+    if(updateData.notice&&updateFlow!=='shown'&&updateFlow!=='claimed'){renderUpdate(updateData.notice);updateFlow='pending';await showUpdate()}
   }catch{/* Data center unavailable: do not save defaults or interfere with the PR list. */}
 }
-$('fullChangelog').onclick=e=>{e.preventDefault();openUrl($('fullChangelog').href,'完整變更紀錄')}
-$('viewUpdate').onclick=()=>{closeUpdate();showManagement('whatsNewPanel');const current=[...$('releaseList').children].find(el=>el.dataset.version===updateData?.version);if(current){current.open=true;current.scrollIntoView({block:'nearest'})}}
-$('dismissUpdate').onclick=async()=>{
-  const button=$('dismissUpdate');button.disabled=true
-  try{await bridge.request('updates.dismiss');closeUpdate();$('updateError').textContent=''}
-  catch{$('updateError').textContent='尚未儲存關閉狀態，請重試。'}finally{button.disabled=false}
+/** Stores the acknowledgement; false (and the dialog stays) when it could not be saved. */
+async function acknowledgeUpdate(button){
+  button.disabled=true
+  try{await bridge.request('updates.dismiss');$('updateError').textContent='';closeUpdate();return true}
+  catch{$('updateError').textContent='尚未儲存已讀狀態，請重試。';return false}finally{button.disabled=false}
 }
+$('fullChangelog').onclick=e=>{e.preventDefault();openUrl($('fullChangelog').href,'完整變更紀錄')}
+$('viewUpdate').onclick=async()=>{
+  if(!await acknowledgeUpdate($('viewUpdate')))return
+  showManagement('whatsNewPanel')
+  const shown=new Set((updateData?.notice?.releases||[]).map(r=>r.version))
+  for(const el of $('releaseList').children)el.open=shown.size?shown.has(el.dataset.version):el.dataset.version===updateData?.version
+  const current=[...$('releaseList').children].find(el=>el.dataset.version===updateData?.version);if(current)current.scrollIntoView({block:'nearest'})
+}
+$('ackUpdate').onclick=()=>acknowledgeUpdate($('ackUpdate'))
+$('dismissUpdate').onclick=()=>acknowledgeUpdate($('dismissUpdate'))
 async function start(){
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   applyDetailLayout()

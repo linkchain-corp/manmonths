@@ -1322,8 +1322,8 @@ html.light{--sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 6%,var(--card));--sec-b
   --sec-a-icon-bg:color-mix(in srgb,var(--sec-a-hue) 13%,transparent);--sec-b-icon-bg:color-mix(in srgb,var(--sec-b-hue) 13%,transparent)}
 /* Which tone a section takes: by position among its siblings (cards, help topics, releases) or, for filtered lists, by
    the .alt class the panel sets on every second visible row. */
-.sec-a,.drawerbody>details.settingsection.card:nth-of-type(odd),#releaseList>.release-entry:nth-child(odd),.linkrow{--sec-bg:var(--sec-a-bg);--sec-hover:var(--sec-a-hover);--sec-line:var(--sec-a-line);--sec-rail:var(--sec-a-rail);--sec-icon:var(--sec-a-icon);--sec-icon-bg:var(--sec-a-icon-bg)}
-.sec-b,.drawerbody>details.settingsection.card:nth-of-type(even),#releaseList>.release-entry:nth-child(even),.linkrow.alt{--sec-bg:var(--sec-b-bg);--sec-hover:var(--sec-b-hover);--sec-line:var(--sec-b-line);--sec-rail:var(--sec-b-rail);--sec-icon:var(--sec-b-icon);--sec-icon-bg:var(--sec-b-icon-bg)}
+.sec-a,.drawerbody>details.settingsection.card:nth-of-type(odd),#releaseList>.release-entry:nth-child(odd),#updateSummary>.updrel:nth-child(odd),.linkrow{--sec-bg:var(--sec-a-bg);--sec-hover:var(--sec-a-hover);--sec-line:var(--sec-a-line);--sec-rail:var(--sec-a-rail);--sec-icon:var(--sec-a-icon);--sec-icon-bg:var(--sec-a-icon-bg)}
+.sec-b,.drawerbody>details.settingsection.card:nth-of-type(even),#releaseList>.release-entry:nth-child(even),#updateSummary>.updrel:nth-child(even),.linkrow.alt{--sec-bg:var(--sec-b-bg);--sec-hover:var(--sec-b-hover);--sec-line:var(--sec-b-line);--sec-rail:var(--sec-b-rail);--sec-icon:var(--sec-b-icon);--sec-icon-bg:var(--sec-b-icon-bg)}
 .i-search{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cpath d='M10.5 10.5 14 14'/%3E%3C/svg%3E")}
 .i-sort{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.8 2.5v11M2.6 11.3l2.2 2.2 2.2-2.2M11.2 13.5v-11M9 4.7l2.2-2.2 2.2 2.2'/%3E%3C/svg%3E")}
 .i-spark{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.8 9.4 6.6 14.2 8 9.4 9.4 8 14.2 6.6 9.4 1.8 8 6.6 6.6z'/%3E%3C/svg%3E")}
@@ -1419,3 +1419,36 @@ html.light{--sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 6%,var(--card));--sec-b
 .soulmd{padding:12px 14px 14px 15px}
 @media(prefers-reduced-motion:reduce){.release-entry>summary::after{transition:none}}
 @media (forced-colors:active){.drawerbody>details.settingsection.card,.release-entry,.linkrow{border-color:CanvasText}.linkstate,.linksource{border-color:CanvasText}}
+
+/* ---- v0.8.7 update notice: from → to, one card per release, only the list scrolls --------------------------------
+   The title row and the actions stay put; the release cards reuse the v0.8.6 two-tone section tokens. */
+#updateBanner[open]{display:flex;flex-direction:column;overflow:hidden;padding:0}
+#updateBanner .updhead{flex:none;padding:18px 20px 12px;border-bottom:1px solid var(--line)}
+#updateBanner .updhead>div{min-width:0}
+.updrange{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;font-size:13px;color:var(--sub)}
+.updver{font-weight:650;color:var(--fg);font-variant-numeric:tabular-nums}.updver.now{color:var(--proj)}
+.updarrow{color:var(--muted)}
+.updcount{padding:1px 8px;border:1px solid var(--line);border-radius:999px;font-size:12px;white-space:nowrap}
+.vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.updbody{flex:1 1 auto;min-height:0;max-height:var(--upd-fit,340px);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:12px 20px}
+.updbody:focus-visible{outline:2px solid var(--proj);outline-offset:-2px}
+#updateSummary.updlist{list-style:none;margin:0;padding:0;display:grid;gap:8px;line-height:1.6}
+#updateSummary>li+li{margin-top:0}
+.updrel{position:relative;margin:0;padding:9px 14px 10px 15px;border:1px solid var(--sec-line);border-radius:var(--sec-radius,8px);background:var(--sec-bg);overflow:hidden}
+.updrel::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--sec-rail)}
+.updrelhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+.updrelhead>strong{min-width:0;font-size:13px;font-weight:650}
+.updrelhead .release-date{margin:0}
+.updrel>ul{margin:4px 0 0;padding-left:1.3em}
+.updrel>ul li::marker{color:var(--sec-icon)}
+.updrel>.release-notice{margin:6px 0 0;border-radius:0 6px 6px 0}
+#updateBanner .updfoot{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin:0;padding:12px 20px;border-top:1px solid var(--line)}
+#updateBanner #updateError{flex:none;margin:0;padding:0 20px}
+#updateBanner #updateError:not(:empty){padding-bottom:12px}
+@media (max-width:420px){
+  #updateBanner{width:calc(100% - 12px);max-height:calc(100dvh - 12px)}
+  #updateBanner .updhead,.updbody,#updateBanner .updfoot{padding-left:12px;padding-right:12px}
+  #updateBanner h2{font-size:18px}
+  #updateBanner .updfoot>.btn{flex:1 1 auto}
+}
+@media (forced-colors:active){.updrel{border-color:CanvasText}}
