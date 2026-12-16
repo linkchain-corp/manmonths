@@ -1,4 +1,5 @@
 // v1.8.0：AI 任務類型、自訂 Prompt 範本與工項傳送模式。
+import { limitMarkdown } from './description-markdown.mjs';
 //
 // 任務類型（預設一般聊天）：一般聊天、功能開發、Bug 修正、需求分析、程式碼審查、測試規劃。
 // 每種任務有簡短的預設 Prompt，使用者可在設定頁修改或還原預設；派送前可臨時修改（不影響範本）。
@@ -40,7 +41,7 @@ export const VARIABLES = [
   { key: 'project', label: '原始專案名稱' },
   { key: 'projectAlias', label: '專案別名（未設定時用面板顯示的專案名稱）' },
   { key: 'url', label: '工項網址' },
-  { key: 'description', label: '工項描述（純文字，最多 3000 字）' },
+  { key: 'description', label: '工項描述（聊天保留 Markdown 表格、連結與圖片來源）' },
   { key: 'type', label: '工項類型' }
 ];
 const VAR_KEYS = VARIABLES.map((v) => v.key);
@@ -49,7 +50,7 @@ const VAR_RE = new RegExp(`\\{(${VAR_KEYS.join('|')})\\}`, 'g');
 export const TEMPLATE_MAX = 2000;   // 設定頁保存的範本
 export const OVERRIDE_MAX = 4000;   // 派送前臨時修改
 const DESC_MAX = 3000;
-const CHAT_MAX = 8000;
+const CHAT_MAX = 24000;
 const TERMINAL_MAX = 4000;
 
 export const isTask = (v) => TASK_IDS.includes(v);
@@ -92,7 +93,7 @@ export function unknownVariables(template) {
 export const usesVariable = (template, key) => String(template || '').includes(`{${key}}`);
 
 /** 工項 → 範本變數值 */
-export function variablesOf(item = {}, { description = '' } = {}) {
+export function variablesOf(item = {}, { description = '', markdown = false } = {}) {
   const project = String(item.projectName || '').trim();
   // 專案別名：本外掛的自訂名稱 → 面板顯示的專案名稱（TFS 描述）→ 原始名稱
   const alias = String(item.projectAlias || item.projectLabel || '').trim();
@@ -104,7 +105,7 @@ export function variablesOf(item = {}, { description = '' } = {}) {
     project,
     projectAlias: alias || project,
     url,
-    description: desc.length > DESC_MAX ? `${desc.slice(0, DESC_MAX)}…（以下省略）` : desc,
+    description: markdown ? limitMarkdown(desc, 20000) : desc.length > DESC_MAX ? `${desc.slice(0, DESC_MAX)}…（以下省略）` : desc,
     type: String(item.type || '').trim()
   };
 }
@@ -140,8 +141,10 @@ function detailLines(item, brief, vars) {
  *   terminal 終端機用（單行，避免換行被當成 Enter 提前送出）
  */
 export function composeMessage({ item = {}, brief = {}, template = '', sendMode = DEFAULT_SEND_MODE }) {
-  const vars = variablesOf(item, { description: brief.cleanDesc || '' });
+  const vars = variablesOf(item, { description: brief.markdownDesc ?? brief.cleanDesc ?? '', markdown: brief.markdownDesc !== undefined });
+  const terminalDesc = variablesOf(item, { description: brief.cleanDesc || '' }).description;
   const prompt = renderTemplate(template, vars).trim();
+  const terminalPrompt = renderTemplate(template, { ...vars, description: terminalDesc }).trim();
   const head = `Azure DevOps ${vars.type || 'Task'} #${vars.id}：${vars.title}`;
   let chat;
   let terminal;
@@ -152,17 +155,20 @@ export function composeMessage({ item = {}, brief = {}, template = '', sendMode 
       `（請使用 TFS MCP 讀取工項 #${vars.id} 的內容；若無法讀取，請先告訴我，不要自行猜測工項內容。）`
     ].filter(Boolean);
     chat = [prompt, '', ...tail].join('\n');
-    terminal = [singleLine(prompt), ...tail.map(singleLine)].filter(Boolean).join(' ');
+    terminal = [singleLine(terminalPrompt), ...tail.map(singleLine)].filter(Boolean).join(' ');
   } else {
     const lines = detailLines(item, brief, vars);
     const desc = vars.description;
     chat = [prompt, '', '---', head, ...lines.map((l) => `- ${l}`)].join('\n');
     if (desc) chat += `\n\n說明：\n${desc}`;
-    terminal = [singleLine(prompt), head, ...lines, desc ? `說明：${singleLine(desc).slice(0, 1500)}` : ''].filter(Boolean).join('；');
+    terminal = [singleLine(terminalPrompt), head, ...lines, terminalDesc ? `說明：${singleLine(terminalDesc).slice(0, 1500)}` : ''].filter(Boolean).join('；');
+  }
+  if (brief.images?.length && (sendMode === 'full' || usesVariable(template, 'description'))) {
+    chat += '\n\n> 圖片保留來源與位置，尚未附加圖片檔。TFS 圖片通常需要登入；若無法讀取，請回報並由使用者補上圖片，勿猜測圖片內容。';
   }
   return {
     prompt,
-    chat: chat.slice(0, CHAT_MAX),
+    chat: limitMarkdown(chat, CHAT_MAX),
     terminal: terminal.slice(0, TERMINAL_MAX),
     unknown: unknownVariables(template)
   };

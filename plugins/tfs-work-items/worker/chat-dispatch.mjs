@@ -1,9 +1,9 @@
 // v1.8.0：工項「傳送至聊天」。
 //
 // 傳送對象（依 Orca 實際支援能力提供，不支援的不顯示成可用選項）：
-//   new-chat         開新的聊天（Orca 結構化聊天，背後由 Claude／Codex 等 Agent 驅動）：Orca CLI agent launch --surface chat
+//   new-chat         預設回傳草稿；自動送出開啟時：Orca CLI agent launch --surface chat
 //   new-cli          開新的 Claude CLI／Codex CLI（終端機）：Host API agent.launch（沿用 v1.7 的流程，只放進輸入框不送出）
-//   existing-chat    既有聊天：Orca CLI agent send（Orca 直接送出；聊天忙碌時排在目前回合之後）
+//   existing-chat    預設回傳草稿；自動送出開啟時：Orca CLI agent send（忙碌時排在目前回合之後）
 //   existing-terminal 既有終端機 Agent：Host API terminal.sendText（沿用 v1.7，只放進輸入框不送出）
 //
 // 專案對應（TFS 專案 → Orca 專案），依序：
@@ -37,7 +37,7 @@ function collectionKeyOf(tfsUrl) {
 }
 
 export function sanitizeStore(raw) {
-  const out = { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: Prompts.DEFAULT_SEND_MODE } };
+  const out = { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: Prompts.DEFAULT_SEND_MODE, autoSubmit: false } };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   const p = raw.prefs && typeof raw.prefs === 'object' ? raw.prefs : {};
   if (['new-chat', 'new-cli', 'existing'].includes(p.kind)) out.prefs.kind = p.kind;
@@ -48,6 +48,7 @@ export function sanitizeStore(raw) {
   if (Prompts.isSendMode(p.sendMode)) out.prefs.sendMode = p.sendMode;
   const st = raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings) ? raw.settings : {};
   out.settings.templates = Prompts.sanitizeTemplates(st.templates);
+  out.settings.autoSubmit = st.autoSubmit === true;
   if (Prompts.isSendMode(st.defaultSendMode)) out.settings.defaultSendMode = st.defaultSendMode;
   for (const [coll, m] of Object.entries(raw.maps && typeof raw.maps === 'object' ? raw.maps : {}).slice(0, 50)) {
     if (!m || typeof m !== 'object') continue;
@@ -189,6 +190,7 @@ export function createChatDispatch(orca, deps) {
         { id: 'mcp', label: 'MCP 精簡', hint: '只傳工項編號、標題、連結與任務提示詞，由 Agent 用 TFS MCP 讀取內容；Agent 需已安裝 TFS MCP' }
       ],
       defaultSendMode: store.settings.defaultSendMode,
+      autoSubmit: store.settings.autoSubmit,
       variables: Prompts.VARIABLES,
       templateMax: Prompts.TEMPLATE_MAX
     };
@@ -203,6 +205,7 @@ export function createChatDispatch(orca, deps) {
    * 變更預設傳送模式時，派送區上次記住的模式也改成新的預設，讓設定立即生效。
    */
   async function settingsSet(input = {}) {
+    if (input.autoSubmit !== undefined && typeof input.autoSubmit !== 'boolean') throw err('自動送出設定必須是布林值。', 'invalid_params');
     if (input.templates !== undefined && (typeof input.templates !== 'object' || input.templates === null || Array.isArray(input.templates))) {
       throw err('範本格式不正確。', 'invalid_params');
     }
@@ -213,6 +216,7 @@ export function createChatDispatch(orca, deps) {
       if (Array.from(v.trim()).length > Prompts.TEMPLATE_MAX) throw err(`範本最多 ${Prompts.TEMPLATE_MAX} 字。`, 'invalid_params');
     }
     const s = await writeStore((st) => {
+      if (input.autoSubmit !== undefined) st.settings.autoSubmit = input.autoSubmit;
       if (input.templates) {
         const next = { ...st.settings.templates };
         for (const [k, v] of Object.entries(input.templates)) {
@@ -498,11 +502,16 @@ export function createChatDispatch(orca, deps) {
       throw err(`傳送對象屬於「${gotName}」，與這筆工項對應的 Orca 專案「${wantName}」不同，未送出。若確定要傳送到其他專案，請勾選「允許傳送到其他專案」。`, 'cross_project', { data: { expected: wantName, actual: gotName } });
     }
 
-    const opts = normalizeCompose(input, await readStore());
+    const store = await readStore();
+    const opts = normalizeCompose(input, store);
     const brief = await compose(item, opts);
     brief.title = `#${itemId} ${String(item.title || '').replace(/\s+/g, ' ')}`.slice(0, 60);
     let result;
-    if (target.kind === 'new-chat') {
+    // Orca CLI / Host API 尚無聊天草稿輸入介面。關閉自動送出時回傳草稿，
+    // 由面板供使用者檢查、複製；絕不以 agent send 或 launch --prompt 替代。
+    if (!store.settings.autoSubmit && (target.kind === 'new-chat' || target.kind === 'existing-chat')) {
+      result = { mode: target.kind, surface: 'chat', submitted: false, draft: brief.chat, workspaceName: loc.workspace.name, projectName: gotName, chatTitle: loc.chat?.title || loc.chat?.workspace || '' };
+    } else if (target.kind === 'new-chat') {
       const r = await cli.launchChat({ agent: target.agent, selector: worktreeSelector(target.workspaceId), prompt: brief.chat, focus: true }).catch((e) => {
         if (e.code === 'timeout') throw err('Orca 沒有在時限內回覆建立結果，聊天可能已建立。為避免重複建立，未自動重試，請先到 Orca 確認。', 'unknown_outcome');
         throw e;

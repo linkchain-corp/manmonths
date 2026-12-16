@@ -12,6 +12,7 @@ import * as Detail from './detail.mjs';
 import { createBlobStore } from './blob-store.mjs';
 import { createOrcaCli } from './orca-cli.mjs';
 import { createChatDispatch } from './chat-dispatch.mjs';
+import { descriptionMarkdown } from './description-markdown.mjs';
 
 // 外掛版本：與 orca-plugin.json、CHANGELOG、README 一致（test/panel-ui.test.mjs 會檢查）
 export const PLUGIN_VERSION = '1.9.0';
@@ -2311,6 +2312,7 @@ export default function activate(orca) {
       descSrc = raw?.fields?.['Microsoft.VSTS.TCM.ReproSteps'] || raw?.fields?.['System.Description'] || '';
     }
     const cleanDesc = stripHtml(descSrc);
+    const { markdown: markdownDesc, images } = descriptionMarkdown(descSrc, { baseUrl: input.webUrl || `${cfg.tfsUrl.replace(/\/+$/, '')}/` });
     const projPart = input.projectLabel
       ? `${input.projectLabel}${input.projectName && input.projectLabel !== input.projectName ? ` (${input.projectName})` : ''}`
       : '';
@@ -2321,7 +2323,7 @@ export default function activate(orca) {
       .reverse()
       .map((p) => `${p.type} #${p.id} ${p.title}`)
       .join(' > ');
-    return { cleanDesc, projPart, ancestorText };
+    return { cleanDesc, markdownDesc, images, projPart, ancestorText };
   }
 
   // 終端機用：單行文字，避免換行被終端機當成 Enter 而提前送出（v1.7 格式，不變）
@@ -2366,7 +2368,7 @@ export default function activate(orca) {
       // 預覽與送出常在幾秒內連續呼叫：同一工項的描述與上層路徑短暫重複使用，避免重複呼叫 TFS。
       // 依 Collection 與登入身分分開（換帳號或換 Collection 不會用到前一身分的內容）
       const cfg = await ctx();
-      const key = `${urlKey(cfg.tfsUrl)}|${cfg.idKey || cfg.authMode}|${input.id}|${input.descriptionLoaded ? 1 : 0}|${String(input.description || '').length}|${String(input.reproSteps || '').length}|${input.projectLabel || ''}`;
+      const key = `${urlKey(cfg.tfsUrl)}|${cfg.idKey || cfg.authMode}|${input.id}|${input.descriptionLoaded ? 1 : 0}|${sha256(JSON.stringify([input.description || '', input.reproSteps || '', input.webUrl || '']))}|${input.projectLabel || ''}`;
       const hit = briefCache.get(key);
       if (hit && Date.now() - hit.at < 60000) return hit.brief;
       const brief = await buildWorkItemBrief(cfg, input);
