@@ -58,6 +58,21 @@ html, body {
   position: relative;
 }
 
+.local-images-bar {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  background: var(--app-card-bg);
+  border-bottom: 1px solid var(--app-border);
+  color: var(--app-fg);
+  font-size: 12px;
+  max-height: 30vh;
+  overflow: auto;
+}
+.local-images-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.local-images-bar details { margin-top: 6px; color: var(--app-muted); }
+.local-images-bar li { margin-left: 20px; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+
 /* ==========================================================================
    Toolbar
    ========================================================================== */
@@ -538,7 +553,7 @@ body.light .hljs-comment, body.light .hljs-code, body.light .hljs-formula {
    ========================================================================== */
 
 @media print {
-  .toolbar {
+  .toolbar, .local-images-bar {
     display: none !important;
   }
   

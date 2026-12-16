@@ -4,7 +4,7 @@
   "id": "marp-mermaid-preview",
   "publisher": "linkchain-corp",
   "name": "Markdown Marp & Mermaid 預覽",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Orca Markdown 增強預覽自訂編輯器，支援 Marp 投影片簡報、Mermaid 流程架構圖表與 GitHub 風格排版。",
   "icon": "assets/icon.png",
   "author": {

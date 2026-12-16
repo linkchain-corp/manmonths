@@ -1,0 +1,11 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+const root = new URL('../.orca/image-fixture/', import.meta.url);
+await mkdir(new URL('架構圖/', root), { recursive: true });
+await mkdir(new URL('docs/', root), { recursive: true });
+await writeFile(new URL('文件 空白.md', root), '# 圖片回歸測試\n\n![中文 SVG](架構圖/問題%20空白.svg)\n\n![小圖](架構圖/pixel.png)\n');
+await writeFile(new URL('架構圖/問題 空白.svg', root), '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200"><rect width="400" height="200" fill="#086ca1"/><text x="24" y="110" fill="white" font-size="28">本機圖片正常顯示</text></svg>');
+await writeFile(new URL('架構圖/pixel.png', root), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6mZkAAAAASUVORK5CYII=', 'base64'));
+await writeFile(new URL('架構圖/bad.svg', root), 'not valid SVG');
+await writeFile(new URL('docs/child.md', root), '# 子文件\n\n![上層圖片](../架構圖/問題%20空白.svg)');
+console.log(fileURLToPath(root));
