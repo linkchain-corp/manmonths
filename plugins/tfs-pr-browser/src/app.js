@@ -1,4 +1,4 @@
-import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo,REVIEW_TYPES,skillGuideOf,SKILL_PURPOSE} from './ui-helpers.js'
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,groupSortOf,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo,REVIEW_TYPES,skillGuideOf,SKILL_PURPOSE,AUTO_SYNC_PRESETS,intervalLabel,customInterval} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
 // v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
 const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
@@ -23,6 +23,8 @@ let scope='all',selectedCreators=[],people=[],peopleState='none',pickerSerial=0
 const creatorLabels=new Map()
 let summary=null,lastPage=null,page=0,collapsed=new Set(),selectedKey='',selectedRow=null,projects=[],repos=[],reposLoaded=false,projectsReady=false,repoSeq=0,pageSeq=0,detailSeq=0
 let det=null,forceNext=false,conflictRetry=0,projectsLoaded=false
+/** v0.8.3: the list shows only NEW PRs (a local filter of this panel, not saved). */
+let onlyNew=false
 const activityTried=new Set(),manualCopies=new Map(),pickers=new Map()
 const clock=createQueryClock(run)
 
@@ -62,6 +64,8 @@ function icon(name,cls,label){
 }
 /** Draws the icon on an existing element (::before), so a button or badge needs no child for it. */
 const withIcon=(el,name)=>{el.classList.add('ix');for(const c of [...el.classList])if(c.startsWith('i-'))el.classList.remove(c);el.classList.add('i-'+name);return el}
+/** v0.8.2 待我審核: a state, not an action: an eye icon and its own text colour, no fill or frame. */
+const waitingMeBadge=()=>{const me=withIcon(node('span','待我審核','badge me'),'eye');me.title='審核角色：待我審核（直接或群組指派）';return me}
 const iconBtn=(name,label,cls)=>{const b=btn('', 'icon '+(cls||''),label);b.setAttribute('aria-label',label);return withIcon(b,name)}
 
 function chevron(){const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');svg.setAttribute('class','chevron');svg.setAttribute('viewBox','0 0 16 16');svg.setAttribute('aria-hidden','true');path.setAttribute('d','M4 6l4 4 4-4');path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');path.setAttribute('stroke-width','1.5');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');svg.append(path);return svg}
@@ -98,10 +102,10 @@ function savePrefs(){mirrorLegacy(prefs);clearTimeout(prefsTimer);prefsTimer=set
 function saveCollapsed(){prefs.collapsed=[...collapsed].slice(-MAX_COLLAPSED);collapsed=new Set(prefs.collapsed);savePrefs()}
 function applyPrefsToControls(){
   $('queryRange').value=prefs.range
-  $('sort').value=prefs.sort;$('pageSize').value=String(prefs.pageSize);$('cacheMode').value=prefs.cacheMode
+  $('sort').value=prefs.sort;$('groupSort').value=prefs.groupSort;$('pageSize').value=String(prefs.pageSize);$('cacheMode').value=prefs.cacheMode
   collapsed=new Set(prefs.collapsed)
   for(const b of $('viewMode').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.view===prefs.viewMode))
-  paintGroupMenu()
+  paintGroupMenu();paintGroupSort();paintAutoSync()
   // Chosen projects and repositories not loaded yet show as "loading" items, so the restored choice is kept.
   fillStatus();fillContext();fillRepos();updateFavorite();updateFilterState()
 }
@@ -462,7 +466,7 @@ $('openSoulTemplates').onclick=()=>showManagement('soulPanel')
 // ---- Queries (stale-while-revalidate) -------------------------------------
 // v0.5.1: projects, repositories (ids; their projects stay in prefs), creators and statuses are sets; the worker sorts them.
 const query=()=>({range:prefs.range,text:$('search').value,projects:prefs.projects,repos:prefs.repos.map(x=>x.split('/')[1]),creators:selectedCreators,scope,statuses:prefs.statuses})
-const pageOpts=()=>({groupMode:prefs.groupMode,...sortOptions(prefs.sort),pageSize:prefs.pageSize,page,collapsed:[...collapsed],pinned:prefs.favorites})
+const pageOpts=()=>({groupMode:prefs.groupMode,groupSort:prefs.groupSort,...sortOptions(prefs.sort),pageSize:prefs.pageSize,page,collapsed:[...collapsed],pinned:prefs.favorites,onlyNew})
 function schedule(immediate=false,force=false){page=0;if(force)forceNext=true;clock.schedule(immediate);pending();updateFilterState()}
 function pending(){setSync('loading',clock.composing?'中文組字中，尚未查詢':'等待查詢…');$('listPane').classList.add('loading');$('hiddenHint').hidden=true}
 async function run(version){
@@ -520,7 +524,7 @@ function applySummary(s){
   if(s.state==='complete'||s.state==='partial'){
     if(!projectsLoaded)loadProjects()
     if(peopleState==='none'&&!$('people').hidden)loadPeople()
-    if(prefs.sort==='updated-desc')sortByActivity()
+    if(activityWanted())sortByActivity()
   }
 }
 function renderStats(stats){
@@ -540,7 +544,7 @@ const activityTip=(row,error)=>row.updated?activityTitle(row):error||''
 function badges(row,withState){
   const box=node('span',undefined,'badges'),st=prState(row)
   if(withState||st.key!=='active')box.append(node('span',st.label,'badge st-'+st.key))
-  if(row.waitingMe)box.append(node('span','待我審核','badge me'))
+  if(row.waitingMe)box.append(waitingMeBadge())
   // The AI review summary (the PR detail shows the full result in its own section instead of a badge).
   if(!withState){const review=reviewBadge(row);if(review)box.append(review)}
   if(row.stale){const s=node('span','快取','badge stale');s.title='此專案本次同步失敗，顯示的是先前讀到的資料';box.append(s)}
@@ -913,11 +917,11 @@ const locationTitle=row=>ptitle(row.projectId,row.project)+' / '+row.repo
 function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,pickInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision,sendPicks.get(row.key)||'',profiles.length])}
 function drawCard(el,row,depth){
   const detailMode=prefs.viewMode==='detail'
-  el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')
+  el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')+(row.isNew?' isnew':'')
   // A PR under a repository header sits on that repository's faint group background.
   if(prefs.groupMode==='tree'&&depth>0&&row.projectId&&row.repoId)paintRepo(el,row.projectId,row.repoId)
   const main=node('div',undefined,'main'),tl=node('div',undefined,'tl'),title=node('button',row.title,'title');title.type='button';title.title=row.title;title.onclick=()=>openDetail(row)
-  tl.append(title,badges(row,false));main.append(tl)
+  tl.append(title);if(row.isNew)tl.append(newMark());tl.append(badges(row,false));main.append(tl)
   const meta=node('div',undefined,'meta');meta.append(node('span','#'+row.id,'id'))
   const loc=locationOf(row);if(loc){const l=withIcon(node('span',loc,'loc'),'repo');l.title=locationTitle(row);meta.append(l)}
   const who=node('span',row.creator.name,'who');who.title=row.creator.account;meta.append(who,timeSpan('建立 ',row.created))
@@ -931,6 +935,7 @@ function drawCard(el,row,depth){
     main.append(m2)
   }
   el.replaceChildren(stateIcon(row),main,rowActions(row,detailMode))
+  if(row.isNew)el.append(newRail())
   const box=dispatchBox(row,detailMode);if(box)el.append(box)
   const manual=manualCopies.get(row.key);if(manual)el.append(manualBox(row,manual))
 }
@@ -948,10 +953,12 @@ function fillGroup(el,g){
   const proj=pname(g.projectId,g.project),orig=aliasOf(g.projectId)?'\n原始名稱：'+g.project:''
   el.title=(g.collapsed?'展開':'收合')+(g.level==='repo'?'存放庫 ':'專案 ')+(g.level==='repo'?proj+' / '+g.label:proj+(g.sub?' '+g.sub:''))+orig
   if(g.latest)el.title+='\n群組最新活動：'+fullTime(g.latest)
-  const movable=groupMovable(g)
-  el.classList.toggle('movable',movable)
+  const movable=groupMovable(g),locked=groupLocked(g)
+  el.classList.toggle('movable',movable);el.classList.toggle('locked',locked)
   if(movable)el.title+='\n拖拉左側握把可調整順序（或 Alt+↑／↓）'
+  if(locked)el.title+='\n'+LOCK_TIP
   const parts=[node('span','▸','chev'),icon(g.level==='repo'?'repo':'project','gicon')]
+  if(locked){const lock=withIcon(node('span',undefined,'glock'),'lock');lock.title=LOCK_TIP;lock.setAttribute('role','img');lock.setAttribute('aria-label',LOCK_TIP);lock.onclick=e=>e.stopPropagation();parts.unshift(lock)}
   if(movable){const grip=node('span',undefined,'grip');grip.setAttribute('aria-hidden','true');grip.title='拖拉調整'+(g.level==='repo'?'存放庫':'專案')+'順序';grip.onpointerdown=e=>startGroupDrag(e,el,g);grip.onclick=e=>e.stopPropagation();parts.unshift(grip)}
   // A repository header names its project too: shown only while the header is stuck at the top (or always, without support), so the current place is always readable.
   if(g.level==='repo'){const pp=node('span',proj+' /',g.combined?'gproj':'gpath');if(orig)pp.title=ptitle(g.projectId,g.project);parts.push(pp)}
@@ -973,6 +980,8 @@ function fillGroup(el,g){
   const c=node('span',partial?g.shown+' / '+g.count:String(g.count),'gcount');c.title=partial?'本頁 '+g.shown+' 筆，共 '+g.count+' 筆符合（其餘在其他頁；收合不影響分頁）':'此分組符合條件的 PR：'+g.count+' 筆'
   if(g.level==='repo'){const linked=linkRows.filter(r=>r.state==='linked'&&r.link.repoId===g.repoId&&r.link.tfsProjectId===g.projectId);if(linked.length){const badge=node('span','🔗','linked');badge.title='已關聯 Orca 專案：'+linked.map(r=>r.name).join('、');badge.setAttribute('aria-label',badge.title);right.append(badge);const spaces=[...new Map(linked.flatMap(r=>r.workspaces).map(w=>[w.id,w])).values()];if(spaces.length)right.append(workspaceSelect(spaces,g.projectId,g.repoId))}}
   const gchip=groupBotChip(g);if(gchip)right.prepend(gchip)
+  // v0.8.3: unread new PRs of the whole group (every page), shown on the header so a collapsed group still tells.
+  if(g.fresh){const f=node('span',g.fresh+' 新','gnew');f.title='此'+(g.level==='repo'?'存放庫':'專案')+'有 '+g.fresh+' 筆尚未閱讀的新 PR（所有頁）';el.title+='\n尚未閱讀的新 PR：'+g.fresh+' 筆';right.append(f)}
   right.append(c);parts.push(right)
   el.replaceChildren(...parts)
   el.onclick=()=>toggleGroup(g.key)
@@ -998,13 +1007,13 @@ function ensureContainer(){
   return rows
 }
 function drawTableRow(tr,row,depth){
-  tr.className='prrow d'+depth+(row.key===selectedKey?' selected':'')
+  tr.className='prrow d'+depth+(row.key===selectedKey?' selected':'')+(row.isNew?' isnew':'')
   const cells=[]
   for(const c of tableCols()){
     const td=node('td',undefined,TABLE_COLS[c][1])
     if(c==='state'){td.append(stateIcon(row));td.append(node('span',prState(row).label,'stlabel'))}
     else if(c==='id')td.textContent='#'+row.id
-    else if(c==='title'){const title=node('button',row.title,'title');title.type='button';title.title=row.title;title.onclick=()=>openDetail(row);td.append(title);if(row.waitingMe)td.append(' ',node('span','待我審核','badge me'));if(row.stale)td.append(' ',node('span','快取','badge stale'))}
+    else if(c==='title'){const title=node('button',row.title,'title');title.type='button';title.title=row.title;title.onclick=()=>openDetail(row);td.append(title);if(row.isNew)td.append(newMark());if(row.waitingMe)td.append(' ',waitingMeBadge());if(row.stale)td.append(' ',node('span','快取','badge stale'))}
     else if(c==='loc'){td.textContent=locationOf(row);td.title=locationTitle(row)}
     else if(c==='who'){td.textContent=row.creator.name;td.title=row.creator.account}
     else if(c==='created'){td.textContent=relTime(row.created);td.title=fullTime(row.created)}
@@ -1035,19 +1044,20 @@ function renderPage(pg){
     if(i.kind==='group'){if(table){el.className='grouprow lv-'+i.g.level;const td=node('td');td.colSpan=cols;td.append(fillGroup(node('div'),i.g));el.replaceChildren(td)}else fillGroup(el,i.g);el.dataset.glevel=i.g.combined?'combined':i.g.level;el.dataset.gpid=i.g.projectId;el.dataset.gid=i.g.level==='repo'?i.g.repoId:i.g.projectId;el.dataset.gname=i.g.level==='repo'?i.g.label:pname(i.g.projectId,i.g.label)}
     else if(i.kind==='note'){el.className='noterow';const td=node('td');td.colSpan=cols;const box=dispatchBox(i.row,true);if(box)td.append(box);const m=manualCopies.get(i.row.key);if(m)td.append(manualBox(i.row,m));el.replaceChildren(td)}
     else if(table)drawTableRow(el,i.row,i.depth);else drawCard(el,i.row,i.depth)
-  },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,cols,i.g,linkRevision,repoColorRevision,layoutRevision,routeRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
+  },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,prefs.groupSort,cols,i.g,linkRevision,repoColorRevision,layoutRevision,routeRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
   if(activeWorkspace&&!activeWorkspace.owner.isConnected)activeWorkspace.close()
   syncReviewTip()
   const rowsEl=$('rows')
   rowsEl.querySelector(':scope>.empty')?.remove()
   if(!pg.items.length){
     const iq=summary?.query||query(),incompatible=iq.scope==='review'&&!!iq.statuses?.length&&!iq.statuses.includes('active')
-    const st=summary?.state,text=currentRangeWarning&&prefs.range!=='all'&&st==='complete'?'目前範圍沒有可顯示的 PR，請查看上方關聯提示。':st==='loading'?'快取中沒有符合條件的 PR，正在向 TFS 查詢完整資料…':st==='error'?'同步失敗，且沒有可用的快取資料。':st==='partial'?'已完成的專案中沒有符合條件的 PR；有專案查詢失敗，結果可能不完整。':incompatible?'待我審核僅適用作用中且非草稿的 PR；目前 PR 狀態下沒有相容結果。':'TFS 最新資料中沒有符合條件的 PR。'
+    const st=summary?.state,text=pg.onlyNew&&st!=='loading'?'目前的搜尋與篩選條件下沒有尚未閱讀的新 PR。按「只看新 PR」可回到全部 PR。':currentRangeWarning&&prefs.range!=='all'&&st==='complete'?'目前範圍沒有可顯示的 PR，請查看上方關聯提示。':st==='loading'?'快取中沒有符合條件的 PR，正在向 TFS 查詢完整資料…':st==='error'?'同步失敗，且沒有可用的快取資料。':st==='partial'?'已完成的專案中沒有符合條件的 PR；有專案查詢失敗，結果可能不完整。':incompatible?'待我審核僅適用作用中且非草稿的 PR；目前 PR 狀態下沒有相容結果。':'TFS 最新資料中沒有符合條件的 PR。'
     if(table)rowsEl.replaceChildren();rowsEl.append(node('div',text,'empty'))
   }
   const q=summary?.state==='loading'?'（快取，同步中）':''
   const where=pg.total&&pg.groupMode!=='none'?(pg.projects>1||prefs.groupMode!=='tree'?' · '+pg.projects+' 個專案':'')+(pg.groupMode==='tree'?' · '+pg.repos+' 個存放庫':''):''
-  $('count').textContent=pg.total.toLocaleString()+' 個 PR'+where+q
+  $('count').textContent=pg.total.toLocaleString()+(pg.onlyNew?' 個新 PR':' 個 PR')+where+q
+  paintNewBar(pg)
   const qq=summary?.query||query()
   const sts=qq.statuses||[]
   const names=(ids,name)=>!ids?.length?'全部':ids.slice(0,3).map(name).join('、')+(ids.length>3?' 等 '+ids.length+' 個':'')
@@ -1068,6 +1078,63 @@ function renderPage(pg){
   if(s&&s.state!=='loading'){loadActivity(visible);loadDispatch(visible.map(r=>r.key))}
   if(lmVisible())renderLayoutManager();else lmDirty=true
 }
+// ---- v0.8.3 new PRs -----------------------------------------------------------------------------------------------
+// The worker decides which PRs are new (new-prs.ts); the panel only shows it: a green NEW after the title, a thin rail on
+// the left, a count on group headers and above the list, a local "only new" filter (no TFS read, order unchanged) and
+// 「全部標為已讀」 behind a confirmation that names its scope. Opening a PR's detail marks it read (in the worker).
+let newRead=null,newReadFocus=null,newTimer=0
+function newMark(){const m=node('span','NEW','newmark');m.title='新 PR：開始追蹤後才建立，尚未開啟詳情（開啟詳情後自動清除）';m.setAttribute('role','img');m.setAttribute('aria-label','新 PR，尚未閱讀');return m}
+function newRail(){const r=node('span',undefined,'newrail');r.setAttribute('aria-hidden','true');return r}
+function paintNewBar(pg){
+  const n=pg?.newTotal||0,sum=$('newSummary')
+  $('newBar').hidden=!n&&!onlyNew
+  sum.textContent=n?'新 PR '+n.toLocaleString()+' 筆未讀':'沒有尚未閱讀的新 PR'
+  sum.toggleAttribute('data-none',!n)
+  sum.title='符合目前搜尋與篩選條件（所有頁）、尚未開啟詳情的新 PR'
+  $('newOnly').setAttribute('aria-pressed',String(onlyNew))
+  $('newMarkAll').disabled=!n
+}
+$('newOnly').onclick=()=>{onlyNew=!onlyNew;page=0;$('newOnly').setAttribute('aria-pressed',String(onlyNew));loadPage()}
+// A sync (a panel's list or the status-bar count) found new PRs, or a PR was marked read: redraw the list as it is.
+bridge.on('newPrs.changed',()=>{clearTimeout(newTimer);newTimer=setTimeout(()=>{newTimer=0;if(lastPage&&summary&&!drag)loadPage()},250)})
+async function openNewRead(){
+  if(newRead)return
+  newRead={list:lastPage?.newTotal||0,all:0,busy:false}
+  try{const st=await bridge.request('newPrs.status');newRead.list=st.list;newRead.all=st.all}catch{}
+  if(!newRead)return
+  newReadFocus=document.activeElement
+  for(const el of $('app').children)if(el.id!=='newRead'&&el.tagName!=='SCRIPT'){el.dataset.newInert=el.inert?'1':'';el.inert=true}
+  paintNewRead();$('newRead').hidden=false;$('newReadTitle').focus()
+}
+function paintNewRead(){
+  const r=newRead;if(!r)return
+  const others=Math.max(0,r.all-r.list)
+  $('newReadLead').textContent=r.list?'目前清單有 '+r.list.toLocaleString()+' 筆尚未閱讀的新 PR（符合目前的搜尋、專案、存放庫、建立者與 PR 狀態條件，包含所有頁，不只本頁）。':'目前清單沒有尚未閱讀的新 PR。'
+  $('newReadAll').hidden=!others
+  $('newReadAll').textContent='目前條件以外還有 '+others.toLocaleString()+' 筆（整個 TFS Collection 共 '+r.all.toLocaleString()+' 筆）。'
+  $('newReadList').textContent='標為已讀（目前清單 '+r.list.toLocaleString()+' 筆）';$('newReadList').hidden=!r.list
+  $('newReadEvery').textContent='全部標為已讀（整個 Collection '+r.all.toLocaleString()+' 筆）';$('newReadEvery').hidden=!others
+  for(const id of ['newReadList','newReadEvery','newReadCancel'])$(id).disabled=r.busy
+  $('newReadStatus').textContent=r.busy?'正在標為已讀…':r.error||''
+}
+function closeNewRead(){
+  if(!newRead)return
+  newRead=null;$('newRead').hidden=true
+  for(const el of $('app').children)if(el.id!=='newRead'&&el.tagName!=='SCRIPT'){el.inert=el.dataset.newInert==='1';delete el.dataset.newInert}
+  const back=newReadFocus&&document.contains(newReadFocus)&&!newReadFocus.disabled?newReadFocus:$('newOnly')
+  newReadFocus=null;back?.focus()
+}
+async function markNewRead(scope){
+  const r=newRead;if(!r||r.busy)return
+  r.busy=true;r.error='';paintNewRead()
+  try{const x=await bridge.request('newPrs.markRead',{scope});toast('已將 '+x.marked+' 筆新 PR 標為已讀。');closeNewRead();loadPage()}
+  catch(e){if(newRead!==r)return;r.busy=false;r.error='未變更：'+(e.message||'未知錯誤');paintNewRead()}
+}
+$('newMarkAll').onclick=()=>openNewRead()
+$('newReadList').onclick=()=>markNewRead('list')
+$('newReadEvery').onclick=()=>markNewRead('all')
+$('newReadCancel').onclick=()=>{if(!newRead?.busy)closeNewRead()}
+
 // ---- Last activity (v0.5.2) ------------------------------------------------------------------------------------
 // The list shows at once with what the worker holds (fresh readings, older readings and creation/close estimates).
 // Sorting by activity then reads the missing PRs in small batches (real counts as progress), reorders at most every
@@ -1075,10 +1142,13 @@ function renderPage(pg){
 // A run belongs to one list version: a new search, refresh or leaving the sort drops its answers.
 const ACTIVITY_BATCH=20,ACTIVITY_RESORT_MS=4000,ACTIVITY_RETRY_MS=60000
 let actRun=null,actSeq=0,actResortAt=0,actResortTimer=0
-const activityLive=run=>actRun===run&&!run.cancelled&&prefs.sort==='updated-desc'&&run.version===String(clock.version)
+/** v0.8.2: activity readings serve the PR sort by last activity and the group sort by last activity alike. */
+const groupAuto=()=>prefs.groupMode!=='none'&&prefs.groupSort!=='custom'
+const activityWanted=()=>prefs.sort==='updated-desc'||groupAuto()&&prefs.groupSort.startsWith('activity')
+const activityLive=run=>actRun===run&&!run.cancelled&&activityWanted()&&run.version===String(clock.version)
 function cancelActivity(){if(actRun)actRun.cancelled=true;actRun=null;clearTimeout(actResortTimer);actResortTimer=0;paintActivity()}
 function paintActivity(pg=lastPage){
-  const on=prefs.sort==='updated-desc'&&!!pg
+  const on=activityWanted()&&!!pg
   const st=on?activityStatus(actRun,pg.activityMissing||0,pg.total||0):{text:'',estimated:false,retry:false,state:'off'}
   $('estimate').hidden=!st.estimated
   $('activityHint').hidden=!st.text;$('activityHint').dataset.state=st.state
@@ -1090,12 +1160,12 @@ function paintActivity(pg=lastPage){
 /** Reorder with the readings so far: at most once per ACTIVITY_RESORT_MS while reading, so rows do not jump on every answer. */
 function resortActivity(run,final){
   clearTimeout(actResortTimer);actResortTimer=0
-  const go=()=>{actResortTimer=0;if(!run||activityLive(run)||!actRun&&prefs.sort==='updated-desc'){actResortAt=Date.now();loadPage()}}
+  const go=()=>{actResortTimer=0;if(!run||activityLive(run)||!actRun&&activityWanted()){actResortAt=Date.now();loadPage()}}
   if(final){go();return}
   actResortTimer=setTimeout(go,Math.max(0,ACTIVITY_RESORT_MS-(Date.now()-actResortAt)))
 }
 async function sortByActivity(force=false){
-  if(prefs.sort!=='updated-desc'||!summary||summary.state==='loading')return
+  if(!activityWanted()||!summary||summary.state==='loading')return
   const version=String(clock.version)
   if(!force&&actRun&&actRun.version===version)return
   if(actRun)actRun.cancelled=true
@@ -1149,7 +1219,7 @@ async function loadActivity(rows){
   for(const it of items)if(it.error)retryLater(it.key)
   updateActivityText(items)
   // Sorted by activity: new readings reorder the list (throttled), never on every answer.
-  if(prefs.sort==='updated-desc'&&items.some(it=>it.updated&&!it.error))resortActivity(actRun,!actRun||actRun.phase!=='loading')
+  if(activityWanted()&&items.some(it=>it.updated&&!it.error))resortActivity(actRun,!actRun||actRun.phase!=='loading')
 }
 
 // ---- Detail ---------------------------------------------------------------------
@@ -1388,7 +1458,7 @@ function detailSections(){
     const st=prState(row),chips=node('div',undefined,'badges dchips')
     const num=node('span','#'+row.id,'badge dnum');num.title='PR #'+row.id;chips.append(num)
     const sb=withIcon(node('span',st.label,'badge st-'+st.key),st.key);sb.title='PR 狀態：'+st.label;chips.append(sb)
-    if(row.waitingMe){const me=node('span','待我審核','badge me');me.title='審核角色：待我審核（直接或群組指派）';chips.append(me)}
+    if(row.waitingMe)chips.append(waitingMeBadge())
     else{const me=node('span','不需我審核','badge drole');me.title='審核角色：目前不需要我審核';chips.append(me)}
     if(row.stale){const s=node('span','快取','badge stale');s.title='此專案本次同步失敗，顯示的是先前讀到的資料';chips.append(s)}
     el.append(where,node('h2',row.title,'dtitle'),chips)
@@ -1828,7 +1898,7 @@ $('groupMenu').onkeydown=e=>{
 }
 $('groupMenu').onclick=e=>{
   const b=e.target.closest('button');if(!b)return
-  if(b.dataset.group){prefs.groupMode=b.dataset.group;savePrefs();paintGroupMenu();page=0;loadPage()}
+  if(b.dataset.group){prefs.groupMode=b.dataset.group;savePrefs();paintGroupMenu();paintGroupSort();page=0;activityFollows();loadPage()}
   else if(b.id==='expandAll'){collapsed.clear();saveCollapsed();loadPage()}
   else if(b.id==='collapseAll'){if(!lastPage)return;for(const k of lastPage.groupKeys)collapsed.add(k);saveCollapsed();loadPage()}
   setMenu(false);$('groupBtn').focus()
@@ -1837,7 +1907,23 @@ document.addEventListener('pointerdown',e=>{
   if(!$('people').hidden&&!$('combo').contains(e.target))closePeople()
   if(!$('groupMenu').hidden&&!e.target.closest('.menuwrap'))setMenu(false)
 })
-$('sort').onchange=()=>{prefs.sort=$('sort').value;savePrefs();page=0;if(prefs.sort==='updated-desc')sortByActivity(true);else cancelActivity();loadPage()}
+$('sort').onchange=()=>{prefs.sort=$('sort').value;savePrefs();page=0;activityFollows();loadPage()}
+/** Starts or stops the activity readings when a sort that needs them is chosen or left. */
+function activityFollows(){if(activityWanted())sortByActivity(true);else cancelActivity()}
+// v0.8.2 group sort: apart from the PR sort; hidden for the mixed list. An automatic group sort only pauses the drag:
+// the saved custom order (layout) is never written here, so choosing 自訂排序 again brings it back as it was.
+function paintGroupSort(){
+  const grouped=prefs.groupMode!=='none',auto=groupAuto()
+  $('groupSortField').hidden=!grouped
+  $('groupSortHint').hidden=!auto
+  if($('groupSort').value!==prefs.groupSort){$('groupSort').value=prefs.groupSort;pickers.get('groupSort')?.sync()}
+}
+function setGroupSort(value){
+  const next=groupSortOf(value);if(next===prefs.groupSort)return
+  prefs.groupSort=next;savePrefs();paintGroupSort();page=0;activityFollows();loadPage()
+}
+$('groupSort').onchange=()=>setGroupSort($('groupSort').value)
+$('groupSortCustom').onclick=()=>{setGroupSort('custom');$('groupSortSearch')?.focus()}
 $('activityRetry').onclick=()=>{activityTried.clear();sortByActivity(true)}
 $('pageSize').onchange=()=>{prefs.pageSize=Number($('pageSize').value);savePrefs();page=0;loadPage()}
 $('viewMode').onclick=e=>{const b=e.target.closest('[data-view]');if(!b)return;prefs.viewMode=b.dataset.view;savePrefs();for(const x of $('viewMode').querySelectorAll('button'))x.setAttribute('aria-pressed',String(x===b));$('rows').replaceChildren();if(lastPage)renderPage(lastPage)}
@@ -1890,6 +1976,7 @@ for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showMa
 for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
 document.addEventListener('keydown',e=>{
+  if(!$('newRead').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!newRead?.busy)closeNewRead()}else if(e.key==='Tab')trapFocus(e,$('newRead'));return}
   if(!$('skillAsk').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!skillAsk?.busy)$('skillAskCancel').click()}else if(e.key==='Tab')trapFocus(e,$('skillAsk'));return}
   if(!$('onboarding').hidden){
     if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!$('wzBrowser').hidden){closeFolderBrowser('wz');$('wzBrowse').focus();return}$('dismissIntro').click();return}
@@ -1931,7 +2018,11 @@ $('linksSearch').oninput=()=>{const q=$('linksSearch').value.trim().toLocaleLowe
 // grip) still just expands or collapses. While dragging, live list updates wait and are drawn at the drop. Only the
 // order of the items shown changes: the worker refills the places they held in the complete order (layoutStore.move).
 let drag=null
-const groupMovable=g=>prefs.groupMode!=='none'&&!g.combined&&(g.level==='project'||g.level==='repo'&&prefs.groupMode==='tree')
+const groupOrderable=g=>prefs.groupMode!=='none'&&!g.combined&&(g.level==='project'||g.level==='repo'&&prefs.groupMode==='tree')
+/** Only the custom group sort can be dragged; an automatic one shows a grey lock where the grip was. */
+const groupMovable=g=>groupOrderable(g)&&prefs.groupSort==='custom'
+const groupLocked=g=>groupOrderable(g)&&prefs.groupSort!=='custom'
+const LOCK_TIP='自動排序中，請切換回自訂排序後再調整順序。'
 /** The page's movable blocks of the same kind as `g` (a project, or a repository of the same project), each a header with the rows under it. */
 function listBlocks(g){
   const container=prefs.viewMode==='table'?$('rows').querySelector('tbody'):$('rows')
@@ -2040,9 +2131,10 @@ async function saveOrder(kind,projectId,ids){
   catch(e){toast('順序未儲存：'+(e.message||'未知錯誤'));if(lastPage)loadPage();renderLayoutManager(true)}
 }
 const groupKind=g=>g.level==='repo'?'repo':'project',groupId=g=>g.level==='repo'?g.repoId:g.projectId
-function startGroupDrag(e,el,g){beginDrag(e,{id:groupId(g),label:el.dataset.gname||g.label,blocks:()=>listBlocks(g),box:()=>$('rows'),drop:ids=>saveOrder(groupKind(g),g.projectId,ids)})}
+function startGroupDrag(e,el,g){if(!groupMovable(g))return;beginDrag(e,{id:groupId(g),label:el.dataset.gname||g.label,blocks:()=>listBlocks(g),box:()=>$('rows'),drop:ids=>saveOrder(groupKind(g),g.projectId,ids)})}
 /** Alt+↑／↓ on a header: one place up or down among the shown headers of its kind. */
 function keyMoveGroup(el,g,step){
+  if(!groupMovable(g))return
   const ids=listBlocks(g).map(b=>b.id),from=ids.indexOf(groupId(g)),to=from+step
   if(from<0||to<0||to>=ids.length)return
   saveOrder(groupKind(g),g.projectId,moveItem(ids,from,to)).then(()=>loadPage()).then(()=>{const k='g:'+g.key,own=[...$('rows').querySelectorAll('[data-key]')].find(x=>x.dataset.key===k);(own?.classList.contains('group')?own:own?.querySelector('.group'))?.focus()})
@@ -2152,6 +2244,61 @@ $('resetPrefs').onclick=async()=>{
   collapsed.clear();$('search').value='';setScope('all');selectedCreators=[];fillPeople()
   applyPrefsToControls();applyDetailLayout();explainCacheMode();renderPrefsSummary();fillProjects();$('rows').replaceChildren();schedule(true);loadDiagnostics()
 }
+// ---- v0.8.4 auto sync and Windows notifications ---------------------------------------------------------------
+// Saved in the personal preferences (prefs.autoSync); the worker hears the write and applies it at once (new interval,
+// on/off, notification choice). The status comes from the worker (autoSync.status / autoSync.changed).
+let autoStatus=null,autoCustomOpen=false
+const AUTO_STATE={waiting:'等待下次同步',running:'同步中',backoff:'同步失敗，延長間隔後重試',disabled:'已關閉',stopped:'尚未啟動'}
+function paintAutoSync(){
+  const a=prefs.autoSync,preset=AUTO_SYNC_PRESETS.includes(a.intervalSec)
+  $('autoSyncEnabled').checked=a.enabled;$('notifyEnabled').checked=a.notify;$('notifyScope').value=a.notifyScope
+  if(!autoCustomOpen){
+    $('autoSyncInterval').value=preset?String(a.intervalSec):'custom';$('autoSyncCustom').hidden=preset
+    if(!preset){$('autoSyncMin').value=String(Math.floor(a.intervalSec/60));$('autoSyncSec').value=String(a.intervalSec%60)}
+  }
+  $('notifyScope').disabled=!a.notify;$('autoSyncSub').classList.toggle('off',!a.enabled);$('notifySub').classList.toggle('off',!a.notify)
+  setCardState('autoSyncState',a.enabled?'ok':'none',a.enabled?'每 '+intervalLabel(a.intervalSec)+(a.notify?' · 通知':''):'已關閉')
+  syncPickers();renderAutoStatus()
+}
+function renderAutoStatus(){
+  const dl=$('autoSyncStatus');if(!dl)return;dl.replaceChildren()
+  const add=(k,v)=>dl.append(node('dt',k),node('dd',v)),a=prefs.autoSync,s=autoStatus
+  add('目前同步間隔',a.enabled?intervalLabel(a.intervalSec):'已關閉（不定時查詢 TFS）')
+  if(!s){add('同步狀態','讀取中…');return}
+  add('同步狀態',(AUTO_STATE[s.state]||s.state)+(s.failures?'（連續失敗 '+s.failures+' 次）':''))
+  add('最後成功同步',s.lastSuccessAt?fullTime(s.lastSuccessAt):'尚未成功同步')
+  if(s.enabled&&s.nextAt)add('下次同步',fullTime(s.nextAt))
+  if(s.lastResult&&!s.lastResult.ok&&!s.lastResult.skipped)add('最後一次結果','失敗：'+(s.lastResult.error||s.lastResult.state))
+  const n=s.notify||{}
+  add('桌面通知',!a.notify?'已關閉':s.notifyUnavailable?s.notifyUnavailable:(n.last?'最後通知 '+fullTime(n.last.at)+'（'+n.last.count+' 個 PR）':'尚未發送')+(n.stats?' · 累計 '+n.stats.notifications+' 則':''))
+  if(n.lastError)add('最後通知錯誤',fullTime(n.lastError.at)+' '+n.lastError.code)
+}
+async function loadAutoStatus(){try{autoStatus=await bridge.request('autoSync.status')}catch{autoStatus=null}renderAutoStatus()}
+bridge.on('autoSync.changed',s=>{autoStatus=s;renderAutoStatus()})
+$('autoSyncSection').addEventListener('toggle',()=>{if($('autoSyncSection').open)loadAutoStatus()})
+function saveAutoSync(message){$('autoSyncError').hidden=true;savePrefs();paintAutoSync();renderPrefsSummary();$('autoSyncSaved').textContent=message||'已儲存，立即生效。';setTimeout(loadAutoStatus,700)}
+$('autoSyncEnabled').onchange=()=>{prefs.autoSync={...prefs.autoSync,enabled:$('autoSyncEnabled').checked};saveAutoSync(prefs.autoSync.enabled?'已開啟背景自動同步。':'已關閉背景自動同步；手動重新整理仍可使用。')}
+$('autoSyncInterval').onchange=()=>{
+  const v=$('autoSyncInterval').value
+  if(v==='custom'){autoCustomOpen=true;$('autoSyncCustom').hidden=false;const sec=prefs.autoSync.intervalSec;$('autoSyncMin').value=String(Math.floor(sec/60));$('autoSyncSec').value=String(sec%60);$('autoSyncMin').focus();return}
+  autoCustomOpen=false;prefs.autoSync={...prefs.autoSync,intervalSec:Number(v)};saveAutoSync()
+}
+function applyCustomInterval(){
+  const r=customInterval($('autoSyncMin').value,$('autoSyncSec').value)
+  if(!r.ok){$('autoSyncError').textContent=r.error;$('autoSyncError').hidden=false;$('autoSyncMin').focus();return}
+  autoCustomOpen=false;prefs.autoSync={...prefs.autoSync,intervalSec:r.sec};saveAutoSync('已套用自訂間隔 '+intervalLabel(r.sec)+'，立即生效。')
+}
+$('autoSyncApply').onclick=applyCustomInterval
+for(const id of ['autoSyncMin','autoSyncSec'])$(id).addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();applyCustomInterval()}})
+$('notifyEnabled').onchange=()=>{prefs.autoSync={...prefs.autoSync,notify:$('notifyEnabled').checked};saveAutoSync(prefs.autoSync.notify?'已開啟 Windows 桌面通知。':'已關閉 Windows 桌面通知；關閉期間不累積，重新開啟後不補發。')}
+$('notifyScope').onchange=()=>{prefs.autoSync={...prefs.autoSync,notifyScope:$('notifyScope').value==='review'?'review':'all'};saveAutoSync()}
+$('notifyTest').onclick=async()=>{
+  const b=$('notifyTest');b.disabled=true;$('notifyTestStatus').textContent='傳送中…'
+  try{const r=await bridge.request('autoSync.testNotify');$('notifyTestStatus').textContent=r.message}
+  catch(e){$('notifyTestStatus').textContent='測試通知失敗：'+(e.message||'未知錯誤')}
+  finally{b.disabled=false}
+}
+
 // ---- v0.5.4 settings export / import ----------------------------------------------------------
 // The worker builds the export from storage and checks a pasted one completely before anything is written.
 const IMPORT_LABELS={connection:'TFS 連線',prefs:'檢視偏好、收藏與篩選',repoColors:'存放庫配色',layout:'專案別名與排序',dispatchBot:'全域預設 Bot',botRouting:'專案與存放庫的預設 Bot',repositoryLinks:'Orca 專案關聯',onboarding:'首次設定已完成'}
@@ -2264,6 +2411,9 @@ async function loadDiagnostics(){
     if(d.cliTasks){const t=d.cliTasks,by=t.byState||{};add('審核派送（Orca CLI）',t.tasks+' 筆任務'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':'')+' · CLI 呼叫 '+(t.cli?.calls??0)+' 次，失敗 '+(t.cli?.failures??0)+'、逾時 '+(t.cli?.timeouts??0)+(t.cli?.lastError?'，最後錯誤 '+t.cli.lastError.code+'（'+t.cli.lastError.command+'）':''))}
     add('舊版中繼',(d.legacyRelay?.pending?'待接收 '+d.legacyRelay.pending+' 筆 · ':'沒有待接收的請求 · ')+(d.relay.running?'執行中':d.relay.pendingCreate?'建立結果不明':'未執行'))
     if(d.relayCleanup)add('中繼清理',d.relayCleanup.error?'失敗：'+d.relayCleanup.error:fullTime(d.relayCleanup.at)+' · 移除結果 '+d.relayCleanup.results+'、回覆 '+d.relayCleanup.replies)
+    if(d.newPrs){const n=d.newPrs,st={ready:'運作中',idle:'待讀取',unavailable:'資料中心無法使用，暫停',error:'無法讀取追蹤資料'}[n.state]||n.state;add('新 PR 追蹤',st+' · 已建立基準 '+n.scopes+' 個專案／存放庫 · 未讀 '+n.unread+'、已讀 '+n.read+'、已結束 '+n.retired+(n.pendingReads?' · 待寫入已讀 '+n.pendingReads:'')+(n.lastError?' · 最後錯誤 '+n.lastError.code:''))}
+    if(d.autoSync){const a=d.autoSync,n=a.notify||{};add('背景同步',(a.enabled?'每 '+a.interval:'已關閉')+' · '+(AUTO_STATE[a.state]||a.state)+' · 最後同步 '+(a.lastRunAt?fullTime(a.lastRunAt):'—')+'（'+(a.lastResult?(a.lastResult.ok?'成功':a.lastResult.skipped?'略過':'失敗：'+(a.lastResult.error||a.lastResult.state)):'—')+'）· 最後成功 '+(a.lastSuccessAt?fullTime(a.lastSuccessAt):'—')+' · 下次 '+(a.nextAt?fullTime(a.nextAt):'—')+' · 執行 '+a.stats.runs+' 次、失敗 '+a.stats.failed+'、重疊略過 '+a.stats.overlaps+'、睡眠恢復 '+a.stats.resumes)
+      add('Windows 通知',(a.prefs?.notify?'開啟（'+(a.prefs.notifyScope==='review'?'僅待我審核':'全部新 PR')+'）':'關閉')+' · 已發 '+(n.stats?.notifications??0)+' 則（'+(n.stats?.sent??0)+' 個 PR）、失敗 '+(n.stats?.failed??0)+'、略過 '+(n.stats?.skipped??0)+(n.last?' · 最後 '+fullTime(n.last.at):'')+(n.lastError?' · 最後錯誤 '+n.lastError.code:' · 無錯誤')+(a.notifyUnavailable?' · '+a.notifyUnavailable:''))}
     add('最近錯誤',d.errors.length?d.errors.map(e=>fullTime(e.at)+' '+e.where+'：'+e.message).join('\n'):'無')
     $('diagnosticText').textContent=JSON.stringify(d,null,2)
   }catch(e){$('diagnosticText').textContent=e.message}
@@ -3226,11 +3376,15 @@ function renderPrefsSummary(){
   const add=(k,v)=>dl.append(node('dt',k),node('dd',v))
   add('檢視模式',{compact:'精簡',detail:'詳細',table:'表格'}[prefs.viewMode]||prefs.viewMode)
   add('分組方式',GROUP_LABEL[prefs.groupMode]||prefs.groupMode)
-  add('排序',[...$('sort').options].find(o=>o.value===prefs.sort)?.textContent||prefs.sort)
+  add('PR 排序',[...$('sort').options].find(o=>o.value===prefs.sort)?.textContent||prefs.sort)
+  add('群組排序',prefs.groupMode==='none'?'（混合清單不分組）':[...$('groupSort').options].find(o=>o.value===prefs.groupSort)?.textContent||prefs.groupSort)
   add('每頁筆數',String(prefs.pageSize))
   add('PR 詳情',prefs.detailLayout==='full'?'只看詳情（寬面板）':'並排顯示')
   add('查詢範圍',RANGE_LABEL[prefs.range]||prefs.range)
   add('收藏專案',prefs.favorites.length?prefs.favorites.length+' 個':'無')
+  const a=prefs.autoSync
+  add('背景自動同步',a.enabled?'每 '+intervalLabel(a.intervalSec):'已關閉')
+  add('桌面通知',a.notify?(a.notifyScope==='review'?'僅待我審核的新 PR':'全部新 PR'):'已關閉')
 }
 
 // Searchable controls adapt the existing select values and change handlers; queries stay unchanged.
@@ -3340,7 +3494,10 @@ function searchableSelect(target,config={}){
   }
   const open=()=>{if(select.disabled)return;for(const [other,picker]of pickers)if(other!==id)picker.close();config.onOpen?.();if(multi&&!snapshot)snapshot=values();list.hidden=false;wrap.classList.add('is-open');input.setAttribute('aria-expanded','true');toggle.setAttribute('aria-expanded','true');render()}
   input.onfocus=()=>{if(quiet)return;typed=false;index=-1;open();input.select()}
-  input.onclick=()=>{if(list.hidden){typed=false;index=-1;open();input.select()}}
+  // A click on the field toggles: it closes a list that was already open before this click (not one the focus just
+  // opened) unless the user is typing a search.
+  let openAtPress=false;input.onmousedown=()=>{openAtPress=!list.hidden}
+  input.onclick=()=>{if(list.hidden){typed=false;index=-1;open();input.select()}else if(openAtPress&&!typed){close();if(multi)refocus()}openAtPress=false}
   input.oninput=()=>{typed=true;index=0;if(!composing)open()}
   input.addEventListener('compositionstart',()=>{composing=true});input.addEventListener('compositionend',()=>{composing=false;typed=true;index=0;open()})
   input.onkeydown=e=>{
@@ -3381,7 +3538,7 @@ searchableSelect('status',{multiple:true,exclusive:v=>v==='all',fallback:()=>'al
   reset:sel=>{for(const o of sel.options)o.selected=o.value==='active'},
   actions:[{label:'恢復預設',title:'恢復預設條件：只看作用中',run:sel=>{for(const o of sel.options)o.selected=o.value==='active'}}]})
 searchableSelect('creator',{multiple:true,emptyText:'全部建立者',inputId:'person',wrapId:'combo',toggleId:'personToggle',clearId:'personClear',listId:'people',onOpen:()=>{if(peopleState==='none')loadPeople()}})
-for(const [id,label]of [['sort','排序'],['pageSize','每頁筆數'],['bot','審核 Bot'],['cacheMode','快取模式']])searchableSelect(id,{label,searchable:false,clearable:false})
+for(const [id,label]of [['sort','PR 排序'],['groupSort','群組排序'],['pageSize','每頁筆數'],['bot','審核 Bot'],['cacheMode','快取模式'],['autoSyncInterval','刷新間隔'],['notifyScope','通知範圍']])searchableSelect(id,{label,searchable:false,clearable:false})
 $('groupBtn').append(chevron())
 document.addEventListener('pointerdown',e=>{for(const picker of pickers.values())if(!picker.wrap.contains(e.target))picker.close()})
 

@@ -67,7 +67,7 @@ test('manual copy selects the exact text and never claims clipboard success',()=
   assert.equal(field.value,'https://example.invalid/pr/1 請審核');assert.equal(field.focused,true);assert.equal(field.selected,true);assert.equal(message.includes('尚未複製'),true)
 })
 test('preferences: defaults, legacy and invalid values, never ids that are not GUIDs',()=>{
-  assert.deepEqual(normalizePrefs(null),{...DEFAULT_PREFS,repoByProject:{},favorites:[]})
+  assert.deepEqual(normalizePrefs(null),{...DEFAULT_PREFS,repoByProject:{},favorites:[],autoSync:{enabled:true,intervalSec:300,notify:true,notifyScope:'all'}})
   const p=normalizePrefs({viewMode:'table',pageSize:'100',sort:'bogus',project:'../x',favorites:['00000000-0000-4000-8000-000000000001','x'],repoByProject:{'00000000-0000-4000-8000-000000000001':'00000000-0000-4000-8000-000000000011',bad:'x'},cacheMode:'performance'})
   assert.equal(p.viewMode,'table');assert.equal(p.pageSize,100);assert.equal(p.sort,'created-desc');assert.equal(p.project,'');assert.deepEqual(p.favorites,['00000000-0000-4000-8000-000000000001']);assert.deepEqual(Object.keys(p.repoByProject).length,1);assert.equal(p.cacheMode,'performance')
 })

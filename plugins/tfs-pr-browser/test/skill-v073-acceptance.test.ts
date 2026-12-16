@@ -10,6 +10,7 @@ import { createSkillManager, loadOfficial, inspectHome, agentAccess, skillUseFor
 import { reviewBrief, homeBrief, type BriefTask } from '../src/review-protocol'
 import { finalLine, BOT_A, BOT_B } from './fake-orca'
 import { harness, sleep, reviewChats } from './task-harness'
+import { removeTemp } from './temp-dir'
 
 const official = loadOfficial()
 const VERSION = official.manifest.version
@@ -45,7 +46,7 @@ function world(names: string[], root = mkdtempSync(join(tmpdir(), 'tfspr-acc-'))
     assert.ok(readFileSync(join(bots[i].home, 'skills', 'my-own-skill', 'SKILL.md'), 'utf8').includes('my-own-skill'), 'other Skill untouched')
   }
   const sideDirs = (i: number) => readdirSync(bots[i].home).filter(n => n.startsWith('.tfspr'))
-  return { root, bots, ctl, manager: make(), make, dirOf, journalOf, untouched, sideDirs, done: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, bots, ctl, manager: make(), make, dirOf, journalOf, untouched, sideDirs, done: () => removeTemp(root) }
 }
 /** An older official-looking copy (manifest + SKILL.md), as an earlier plugin version would have installed. */
 function plantOld(dir: string) {
@@ -197,7 +198,7 @@ test('race: a task queued while an install checks for active reviews makes it re
     await h.engine.enqueue(t2)
     const d2 = await h.until(t2.requestId, x => x.task === 'completed')
     assert.equal(d2.skill!.state, 'installed'); assert.equal(d2.skill!.agents, 'claude:link')
-  } finally { h.done(); rmSync(root, { recursive: true, force: true }) }
+  } finally { h.done(); removeTemp(root) }
 })
 
 test('Skill operation lock is released after success, failure, an exception and a crash; never shared between Bots', async () => {

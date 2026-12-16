@@ -25,7 +25,7 @@ export function popupPosition(anchor,popup,viewport){
 /** v3 (0.5.1): projects, repositories and statuses are sets. v2 single `project`/`status` and `repoByProject` still load. */
 export const PREFS_VERSION=3
 export const PR_STATUSES=Object.freeze(['active','completed','abandoned'])
-export const DEFAULT_PREFS=Object.freeze({version:PREFS_VERSION,range:'all',cacheMode:'balanced',viewMode:'compact',detailLayout:'split',groupMode:'tree',sort:'created-desc',pageSize:25,statuses:['active'],projects:[],repos:[],status:'active',project:'',repoByProject:{},favorites:[],collapsed:[]})
+export const DEFAULT_PREFS=Object.freeze({version:PREFS_VERSION,range:'all',cacheMode:'balanced',viewMode:'compact',detailLayout:'split',groupMode:'tree',groupSort:'custom',sort:'created-desc',pageSize:25,statuses:['active'],projects:[],repos:[],status:'active',project:'',repoByProject:{},favorites:[],collapsed:[]})
 const GUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 /** Collapsed group keys: `p:<project id>` or `r:<project id>/<repository id>`. */
 export const GROUP_KEY=/^(p:[0-9a-f-]{36}|r:[0-9a-f-]{36}\/[0-9a-f-]{36})$/i
@@ -38,6 +38,9 @@ export const groupModeOf=v=>v==='project'||v==='none'?v:'tree'
 export const SORTS=['created-desc','created-asc','updated-desc','title-asc']
 export const LEGACY_SORTS=Object.freeze({'id-desc':'created-desc','id-asc':'created-asc'})
 export const sortOf=v=>SORTS.includes(v)?v:LEGACY_SORTS[v]||'created-desc'
+/** v0.8.2 group order (projects and repositories), apart from the PR sort. `custom`: the saved drag order (default). */
+export const GROUP_SORTS=Object.freeze(['custom','activity-desc','activity-asc','name-asc','name-desc'])
+export const groupSortOf=v=>GROUP_SORTS.includes(v)?v:'custom'
 /** A status set in its fixed order; every status (or `all`) is the same as none: no status filter. */
 export function normalizeStatuses(list,legacy){
   if(Array.isArray(list)){if(list.includes('all'))return [];const set=new Set(list.filter(v=>PR_STATUSES.includes(v)));const out=PR_STATUSES.filter(v=>set.has(v));return out.length===PR_STATUSES.length?[]:out}
@@ -48,6 +51,29 @@ export function normalizeStatuses(list,legacy){
 export const idSet=list=>[...new Set((Array.isArray(list)?list:[]).map(x=>String(x).toLowerCase()).filter(x=>GUID.test(x)))].sort().slice(0,MAX_CHOICES)
 /** Chosen repositories as `projectId/repositoryId`, both GUIDs. */
 export const repoSet=list=>[...new Set((Array.isArray(list)?list:[]).map(x=>String(x).toLowerCase()).filter(x=>{const [p,r,...rest]=x.split('/');return !rest.length&&GUID.test(p||'')&&GUID.test(r||'')}))].sort().slice(0,MAX_CHOICES)
+/**
+ * v0.8.4 background auto sync and Windows notifications (the worker reads the same field with autoSyncOf in auto-sync.ts):
+ * on by default, every 5 minutes (presets 1, 3, 5, 10 minutes or a custom time of at least 30 seconds), notify all new PRs.
+ */
+export const AUTO_SYNC_PRESETS=Object.freeze([60,180,300,600])
+export const AUTO_SYNC_MIN=30,AUTO_SYNC_MAX=24*3600
+export function autoSyncPrefsOf(raw){
+  const p=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{},sec=Number(p.intervalSec)
+  return {enabled:typeof p.enabled==='boolean'?p.enabled:true,intervalSec:Number.isInteger(sec)&&sec>=AUTO_SYNC_MIN&&sec<=AUTO_SYNC_MAX?sec:300,notify:typeof p.notify==='boolean'?p.notify:true,notifyScope:p.notifyScope==='review'?'review':'all'}
+}
+/** 「5 分鐘」「1 分 30 秒」「45 秒」. */
+export function intervalLabel(sec){const m=Math.floor(sec/60),s=sec%60;return !m?s+' 秒':!s?m+' 分鐘':m+' 分 '+s+' 秒'}
+/** A custom interval typed as minutes and seconds: whole numbers, at least 30 seconds, at most 24 hours. */
+export function customInterval(min,sec){
+  const ms=String(min??'').trim(),ss=String(sec??'').trim()
+  if(!/^\d{0,4}$/.test(ms)||!/^\d{0,4}$/.test(ss))return {ok:false,error:'分與秒請填入 0 以上的整數。'}
+  const m=Number(ms||0),s=Number(ss||0)
+  if(s>59)return {ok:false,error:'秒數請填 0～59。'}
+  const total=m*60+s
+  if(total<AUTO_SYNC_MIN)return {ok:false,error:'刷新間隔最短 30 秒。'}
+  if(total>AUTO_SYNC_MAX)return {ok:false,error:'刷新間隔最長 24 小時。'}
+  return {ok:true,sec:total}
+}
 /** Personal preferences from storage: unknown or invalid fields fall back to defaults (v0.2.0 stored none, v0.3.0 is version 1). */
 export function normalizePrefs(raw){
   const p=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{}
@@ -66,11 +92,13 @@ export function normalizePrefs(raw){
     viewMode:pick(p.viewMode,['compact','detail','table'],'compact'),
     detailLayout:pick(p.detailLayout,['split','full'],'split'),
     groupMode:groupModeOf(p.groupMode),
+    groupSort:groupSortOf(p.groupSort),
     sort:sortOf(p.sort),
     pageSize:pick(Number(p.pageSize),[25,50,100],25),
     statuses,projects,repos,status:'active',project:'',
     repoByProject,
     favorites:Array.isArray(p.favorites)?[...new Set(p.favorites.map(String).filter(x=>GUID.test(x)).map(x=>x.toLowerCase()))].slice(0,50):[],
+    autoSync:autoSyncPrefsOf(p.autoSync),
     collapsed:Array.isArray(p.collapsed)?[...new Set(p.collapsed.map(String).filter(x=>GROUP_KEY.test(x)).map(x=>x.toLowerCase()))].slice(-MAX_COLLAPSED):[],
   })
 }

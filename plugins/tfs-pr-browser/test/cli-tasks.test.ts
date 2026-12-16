@@ -8,6 +8,7 @@ import { reviewBrief, homeBrief, findResult, findDelegation, taskMark, chatTitle
 import { sha256 } from '../src/review-tasks'
 import { fakeOrca, finalLine, BOT_A, BOT_B, HOME_A } from './fake-orca'
 import { BASE, sleep, harness, reviewChats, userMessages } from './task-harness'
+import { removeTemp } from './temp-dir'
 
 test('direct mode: operation ID persisted before launch, ownership verified, brief sent once, result validated and saved', async () => {
   const h = harness()
@@ -320,7 +321,7 @@ test('worker restart mid-review: the new engine resumes the same chat and Orca r
     assert.equal(new Set(orca.calls.filter(x => x.cmd === 'launch' && x.args.operationId).map(x => x.args.operationId)).size, 2) // t and t2 only
     assert.equal(reviewChats({ orca } as any).length, 2)
     d.engine.stop()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('restart while the brief may have been sent: the chat is checked first, nothing is sent twice', async () => {
@@ -342,7 +343,7 @@ test('restart while the brief may have been sent: the chat is checked first, not
     await b.until(t.requestId, x => x.task === 'completed')
     assert.equal(userMessages(chat), 1)
     b.engine.stop()
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('Orca lost the request (wait unproven): a result in the chat still completes; an unanswered brief needs a person', async () => {

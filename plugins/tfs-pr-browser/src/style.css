@@ -39,7 +39,7 @@ html.dark{color-scheme:dark}
 .linkrow.state-linked>strong{color:var(--repo-ink,var(--proj))}
 .linkmore{position:relative}.linkmore>summary{cursor:pointer;padding:4px 8px;list-style:none;color:var(--muted)}
 .linkmore[open]{display:flex;flex-direction:column;gap:6px;max-width:230px}
-#onboarding,#skillAsk{position:fixed;z-index:100;inset:0;margin:auto;box-sizing:border-box;width:min(560px,calc(100% - 32px));height:fit-content;max-height:calc(100dvh - 32px);overflow:auto;padding:24px;text-align:left;color:var(--fg);background:var(--card);box-shadow:0 0 0 100vmax #0008,0 12px 50px #0005;border:1px solid var(--line);border-radius:var(--radius)}
+#onboarding,#skillAsk,#newRead{position:fixed;z-index:100;inset:0;margin:auto;box-sizing:border-box;width:min(560px,calc(100% - 32px));height:fit-content;max-height:calc(100dvh - 32px);overflow:auto;padding:24px;text-align:left;color:var(--fg);background:var(--card);box-shadow:0 0 0 100vmax #0008,0 12px 50px #0005;border:1px solid var(--line);border-radius:var(--radius)}
 #onboarding .introhead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 #onboarding .introeyebrow{font-size:11px;letter-spacing:.06em;color:var(--sub)}
 #onboarding h2{font-size:21px;line-height:1.35;margin:5px 0 0;font-weight:650}
@@ -1191,3 +1191,100 @@ html.light{--t-blue:#0969da;--t-teal:#0f7b75;--t-violet:#8250df;--t-amber:#9a670
 .skillaskacts .btn{white-space:normal;text-align:center}
 #skillAskFoot{margin:10px 0 0;font-size:11.5px}
 @media (max-width:420px){#skillAsk{padding:14px}.skillaskacts{flex-direction:column}.skillaskacts .btn{width:100%}}
+/* ---- v0.8.2 ---------------------------------------------------------------------------------------------------
+   Non-operational states read as text, never as buttons: 待我審核 is an icon with its own text colour (no fill, no
+   frame); the cache mark and the estimate note lose their frames. Buttons keep frames and fills. */
+/* Teal from the tone palette (both themes): apart from the PR state colours (green, grey, violet, red) and warnings. */
+:root{--me-fg:var(--t-teal)}
+.i-eye{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z'/%3E%3Ccircle cx='8' cy='8' r='2'/%3E%3C/svg%3E")}
+.i-lock{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 7.5h9v6h-9zM5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5'/%3E%3C/svg%3E")}
+.i-info{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM8 7.3v3.7M8 5h.01'/%3E%3C/svg%3E")}
+.badge.me,.dchips .badge.me{color:var(--me-fg);background:none;border:0;border-radius:0;padding:0;font-weight:600;cursor:default;min-width:0;white-space:nowrap}
+.badge.me.ix::before{width:12px;height:12px}
+.badge.stale,.dchips .badge.stale{color:var(--warn);background:none;border:0;padding:0;font-weight:500;cursor:default}
+.tag{border:0;padding:0;text-decoration:underline dotted;text-underline-offset:2px}
+@media (forced-colors:active){.badge.me{color:CanvasText}}
+
+/* Two sort menus: a short visible caption tells the PR sort from the group sort; both shrink in a narrow sidebar. */
+.sortsel{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%}
+.sortsel[hidden]{display:none}
+.sortcap{flex:none;font-size:11px;color:var(--muted);white-space:nowrap}
+.sortsel .combo{flex:0 1 auto;min-width:0}
+.tools{min-width:0;max-width:100%}
+#groupSortHint{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;padding:4px 10px;border-bottom:1px solid var(--line);min-width:0}
+#groupSortHint[hidden]{display:none}
+#groupSortHint .ic{width:12px;height:12px}
+#groupSortHint .sorthint-text{flex:1 1 12em;min-width:0;overflow-wrap:anywhere}
+#groupSortHint .btn{flex:none}
+
+/* Automatic group sort: the drag grip becomes a grey lock, always visible, with its own tooltip. */
+.glock{flex:none;display:inline-flex;align-items:center;justify-content:center;width:12px;height:20px;color:var(--muted);opacity:.6;cursor:not-allowed}
+.glock::before{width:11px;height:11px}
+.glock:hover{opacity:1}
+.group.locked{position:sticky}
+.group.locked>.glock,.grouprow .group.locked>.glock{position:absolute;left:4px;top:50%;margin-top:-10px}
+.group.lv-project.locked{padding-left:18px}
+.group.lv-repo.locked>.glock{left:2px}
+
+/* First-run step 3: a plain note (a rule on the left, no frame, no hover), never mistaken for a button. */
+.wznote{margin:12px 0 0;padding:2px 0 2px 10px;border-left:3px solid var(--line);font-size:11.5px;line-height:1.6;color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.wznote p{margin:0}
+.wznote .wznote-title{display:flex;align-items:center;gap:5px;margin-bottom:2px;color:var(--fg);font-weight:600;font-size:12px}
+.wznote .wznote-title .ic{width:13px;height:13px;color:var(--muted)}
+/* First-run step indicator: a progress bar under each step, not framed boxes (the steps are not clickable). */
+.wzsteps li{border:0;border-bottom:2px solid var(--line);border-radius:0;padding:4px 2px 6px;background:none}
+.wzsteps li[data-state=current]{background:none;border-bottom-color:var(--tone)}
+.wzsteps li[data-state=done]{border-bottom-color:color-mix(in srgb,var(--t-blue) 45%,var(--line))}
+
+/* ---- v0.8.3 new PRs ---------------------------------------------------------------------------------------------
+   NEW is a state, never an action: plain green text (no fill, frame, hover or pointer), a thin rail on the left of the
+   row, and a green count on group headers. Green from the tone palette (both themes), apart from 待我審核 (teal). */
+:root{--new-fg:var(--t-green);--new-rail:color-mix(in srgb,var(--t-green) 72%,transparent)}
+.newmark{flex:none;align-self:center;font-size:9.5px;font-weight:700;letter-spacing:.08em;line-height:1;color:var(--new-fg);cursor:default;user-select:none;white-space:nowrap;background:none;border:0;padding:0}
+.newrail{position:absolute;left:2px;top:5px;bottom:5px;width:2px;border-radius:2px;background:var(--new-rail);pointer-events:none}
+table.prs tr.prrow.isnew>td:first-child{box-shadow:inset 2px 0 0 var(--new-rail)}
+table.prs td.c-title .newmark{margin-left:6px;vertical-align:1px}
+.gnew{flex:none;font-size:11px;font-weight:600;line-height:18px;color:var(--new-fg);white-space:nowrap;cursor:inherit}
+.newbar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:4px 10px;border-bottom:1px solid var(--line);min-width:0}
+.newbar[hidden]{display:none}
+.newsum{flex:1 1 10em;min-width:0;font-size:12px;font-weight:600;color:var(--new-fg);overflow-wrap:anywhere;cursor:default}
+.newsum[data-none]{color:var(--muted);font-weight:500}
+.newsum::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:1px}
+.newbar .btn{flex:none}
+#newOnly[aria-pressed=true]{background:var(--tint);border-color:var(--proj-bar);color:var(--fg);box-shadow:inset 0 -2px 0 var(--new-fg)}
+#newRead{z-index:110;width:min(480px,calc(100% - 24px));max-height:calc(100dvh - 24px);padding:20px}
+#newRead h2{font-size:16px;line-height:1.4;margin:0 0 8px;font-weight:650}
+#newRead p{margin:6px 0;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+#newRead .hint{font-size:11.5px;color:var(--muted)}
+@media (max-width:420px){#newRead{padding:14px}.newbar{padding:4px 8px}.newsum{flex-basis:100%}}
+@media (forced-colors:active){.newmark,.gnew,.newsum{color:CanvasText}.newrail{background:CanvasText}}
+/* v0.8.4 自動同步與通知 */
+.autosync .as-group{border:1px solid var(--line);border-radius:var(--radius);margin:0 0 10px;background:color-mix(in srgb,var(--fg) 2%,transparent)}
+.autosync .as-switch{display:flex;align-items:center;gap:12px;padding:9px 12px;cursor:pointer;position:relative}
+.autosync .as-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}.autosync .as-text strong{font-size:12.5px;font-weight:600}.autosync .as-text small{font-size:11.5px;color:var(--muted)}
+.autosync .as-switch input{position:absolute;opacity:0;width:1px;height:1px;min-height:0;margin:0;padding:0;pointer-events:none}
+.autosync .as-track{flex:none;width:34px;height:18px;border-radius:9px;background:var(--field);border:1px solid var(--line);position:relative;transition:background .15s}
+.autosync .as-track::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--fg);opacity:.75;transition:transform .15s}
+.autosync .as-switch input:checked+.as-track{background:var(--pri);border-color:var(--pri)}.autosync .as-switch input:checked+.as-track::after{transform:translateX(16px);background:var(--pri-fg);opacity:1}
+.autosync .as-switch input:focus-visible+.as-track{outline:2px solid var(--ring);outline-offset:2px}
+.autosync .as-sub{border-top:1px solid var(--line);padding:8px 12px 10px}.autosync .as-sub>:last-child{margin-bottom:0}
+.autosync .as-sub.off{opacity:.5}
+.autosync .as-row{display:grid;grid-template-columns:5em minmax(0,1fr);align-items:center;gap:8px;margin:0 0 8px;font-size:12px}.autosync .as-row>span:first-child{color:var(--muted)}
+.autosync .as-test{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.autosync .as-test .muted{font-size:11.5px}
+.autosync .as-custom{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 8px calc(5em + 8px);font-size:12px}.autosync .as-custom input{width:5em}
+.autosync .as-sub .hint{margin:4px 0 0;line-height:1.5}
+.autosync .as-saved{font-size:11.5px;color:var(--muted);margin:0 0 6px;min-height:1em}.autosync .as-saved:empty{display:none}
+.autosync .as-head{font-size:11.5px;font-weight:600;color:var(--muted);margin:10px 0 4px}
+.autosync #autoSyncStatus{margin-top:0}
+/* v0.8.4 list toolbar: the two sort pickers share the first line and stretch together; the grouping button and the view
+   switch keep to the right, on the same line when there is room, otherwise right-aligned on the next line. */
+.listbar>.tools{flex:1 1 auto;justify-content:flex-end}
+.tools .sortsel{flex:1 1 170px;max-width:260px}.tools .sortsel .combo{flex:1 1 auto;width:auto;max-width:none}
+.tools .menuwrap{margin-left:auto}
+/* v0.8.4 bot chip: one line. The badge and the bot name keep their full width; only the relay text after them gives
+   way (ellipsis, then hidden), and the chip takes the free space of the top bar up to 420px. */
+#botChip{flex:0 1 auto;min-width:0;max-width:min(100%,420px);flex-wrap:nowrap;overflow:hidden}
+#botChip>svg,#botChip .chipk,#botChip .relaydot{flex:none}
+#botChip .chipk{white-space:nowrap}
+#botSummary{flex:none;max-width:14em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#botRelaySummary{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

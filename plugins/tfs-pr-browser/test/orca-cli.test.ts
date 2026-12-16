@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createOrcaCli, defaultExec, resolveBotTarget, createLimiter, newOperationId, OPERATION_ID, versionBelow, type Exec, type ExecResult } from '../src/orca-cli'
+import { removeTemp } from './temp-dir'
 
 const BOT = 'fb43349b-d3ca-41ac-b7fb-3eb498845769', HOME = 'folder:776a475c-42c3-409a-8ed8-23e234b12713'
 const SID = '0b7c2a8e-0000-4000-8000-00000000000a', RID = '0b7c2a8e-0000-4000-8000-00000000000b'
@@ -127,7 +128,7 @@ test('real child process: 繁體中文, quotes, newlines and shell characters su
     assert.equal(slow.code, 'timeout')
     const missing = await defaultExec(join(dir, 'missing.exe'), [], 5000)
     assert.equal(missing.code, 'ENOENT')
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { removeTemp(dir) }
 })
 
 test('at most N CLI processes run at once', async () => {

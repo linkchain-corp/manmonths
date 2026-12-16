@@ -6,6 +6,7 @@ import { execFile, execFileSync } from 'node:child_process'
 import { createReviewHistory, legacyStoreSource } from '../src/review-history'
 import { registerBotDispatch } from '../src/bot-dispatch'
 import { cleanupRelay } from '../src/dispatch'
+import { removeTemp } from './temp-dir'
 
 const id = (n: number) => '00000000-1111-4111-8111-' + String(n).padStart(12, '0')
 const bot = id(99), url = 'https://tfs.example.com/tfs/DefaultCollection/p/_git/r/pullrequest/42'
@@ -14,7 +15,7 @@ const entry = (n: number, extra: any = {}) => ({ requestId: id(n), prId: 42, prK
 const reply = (n: number, phase: string, at: number, extra: any = {}) => ({ requestId: id(n), id: 'reply_' + n + '_' + at, phase, at: time(at), ...extra })
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'tfspr-history-')), dir = join(root, 'review-history')
-  return { root, dir, h: createReviewHistory(dir), close: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, dir, h: createReviewHistory(dir), close: () => removeTemp(root) }
 }
 
 test('history: three sends of identical PR/Bot/commits remain independent; duplicate and older reports never replace latest task', () => {

@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { prBlock } from '../src/review-tasks'
 import { fakeOrca, finalLine, BOT_A, BOT_B } from './fake-orca'
 import { setBase } from '../src/core'
+import { removeTemp } from './temp-dir'
 
 /**
  * v0.8.0 multi-Bot dispatch through the worker handlers (fake Orca CLI, in-memory settings, a real history store):
@@ -54,7 +55,7 @@ function rig(o: { store?: Map<string, unknown>; settings?: ReturnType<typeof mem
     return until(id, t => ['completed', 'failed', 'cancelled'].includes(t.task))
   }
   const chatOf = (id: string) => [...fo.chats.values()].find((c: any) => !c.home && c.entries.some((e: any) => e.role === 'user' && e.text.includes('[TFSPR-REQ:' + id + ']')))
-  return { handlers, call, send, api, fo, settings, store, routing, history, rows, root, until, finish, chatOf, done: () => { api.engine.stop() }, cleanup: () => { api.engine.stop(); if (!o.root) rmSync(root, { recursive: true, force: true }) } }
+  return { handlers, call, send, api, fo, settings, store, routing, history, rows, root, until, finish, chatOf, done: () => { api.engine.stop() }, cleanup: () => { api.engine.stop(); if (!o.root) removeTemp(root) } }
 }
 
 test('v0.8.0 one-off Bot: overrides every level, must be an associated and available Bot, and changes no setting', async () => {
@@ -340,7 +341,7 @@ test('v0.8.0 worker restart: a task resumes on its own Bot and chat, even after 
       const rec = history.query({ requestId: r.entry.requestId })[0]
       assert.equal(rec.botId, BOT_B); assert.equal(rec.routeSource, 'manual')
     } finally { w2.done() }
-  } finally { w.done(); rmSync(root, { recursive: true, force: true }) }
+  } finally { w.done(); removeTemp(root) }
 })
 
 test('v0.8.0 shared history: one PR, several Bots, kept apart; filters; legacy records; another Bot never counts for this one', async () => {
@@ -572,5 +573,5 @@ test('v0.8.0 re-review basis: a legacy record without a scope is never claimed t
     const t = await w.api.engine.get(c.entry.requestId)
     assert.equal(t.reviewKind, 'rereview'); assert.equal(t.basis.requestId, n.entry.requestId); assert.equal(t.basis.reviewLabel, '')
     assert.ok(!/前次審核：[^\n]*（/.test(reviewBrief({ ...t })), 'the brief names no scope for it')
-  } finally { w.done(); rmSync(root, { recursive: true, force: true }) }
+  } finally { w.done(); removeTemp(root) }
 })

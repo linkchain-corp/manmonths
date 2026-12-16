@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { parseStatusReply } from '../src/relay'
 import { createReviewHistory, severityCounts, versionState, findSameVersionReview, reviewSummary, isCompletedReview, reviewDigest, reviewView } from '../src/review-history'
 import { cleanupRelay } from '../src/dispatch'
+import { removeTemp } from './temp-dir'
 
 const id = (n: number) => '00000000-2222-4222-8222-' + String(n).padStart(12, '0')
 const BOT = id(99), OTHER_BOT = id(98), URL = 'https://tfs.example.com/tfs/DefaultCollection/p/_git/r/pullrequest/42'
@@ -18,7 +19,7 @@ const reply = (n: number, phase: string, at: number, extra: any = {}) => ({ requ
 const report = (n: number, at: number, phase: string, body: any) => ({ replyId: 'reply_' + n + '_' + at, requestId: id(n), phase, receivedAt: time(at), ...body })
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'tfspr-structured-')), dir = join(root, 'review-history')
-  return { root, dir, h: createReviewHistory(dir), close: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, dir, h: createReviewHistory(dir), close: () => removeTemp(root) }
 }
 
 test('status v2: completed with issues, zero issues, failed draft; JSON never stays in the text', () => {
