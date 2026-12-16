@@ -4,8 +4,8 @@
   "id": "tfs-work-items",
   "publisher": "linkchain-corp",
   "name": "Azure DevOps",
-  "version": "1.8.1",
-  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天；可選 AI 任務類型、自訂 Prompt 與 MCP 精簡／完整內容傳送模式）。",
+  "version": "1.9.0",
+  "description": "Azure DevOps / 地端 TFS 工項互動面板，支援查詢、工項詳情（描述、討論、附件、連結、其他頁籤；安全的 HTML、圖片預覽、附件下載）、新增（Task / Bug），可用分組清單或專案頁籤瀏覽多專案工項，並可將工項傳送至 Orca 聊天（新聊天、Claude／Codex CLI、既有聊天；可選 AI 任務類型、自訂 Prompt 與 MCP 精簡／完整內容傳送模式）。",
   "icon": "assets/icon.png",
   "author": {
     "name": "人月",

@@ -6,6 +6,9 @@
   const PALETTE_SIZE = 8;
   const PREFS_VERSION = 2;
   const VIEW_MODES = ['compact', 'detailed'];
+  // v1.9.0：清單版面：分組清單（預設，與 1.8 相同）／專案頁籤
+  const LIST_LAYOUTS = ['groups', 'tabs'];
+  const MAX_TAB_COLLECTIONS = 20;
   const MAX_COLLAPSED = 500;
   const MAX_COLORS = 1000;
   // 專案配色模式：多色（8 色輪循）、同色系（同一色系的深淺）、統一（所有專案同色）
@@ -291,8 +294,76 @@
       // 第四階段：詳情頁各區塊的展開／收合（區塊種類 -> true 展開／false 收合；沒有記錄的區塊用預設值）
       detailSections: normalizeSectionState(p.detailSections),
       // 討論與留言的排列順序：desc 新到舊（預設）／asc 舊到新
-      commentOrder: p.commentOrder === 'asc' ? 'asc' : 'desc'
+      commentOrder: p.commentOrder === 'asc' ? 'asc' : 'desc',
+      // v1.9.0：清單版面（新安裝與 1.8 升級都預設分組清單）與各 Collection 最後選擇的專案頁籤
+      listLayout: LIST_LAYOUTS.includes(p.listLayout) ? p.listLayout : 'groups',
+      projectTabs: normalizeProjectTabs(p.projectTabs)
     };
+  }
+
+  // ---- v1.9.0：專案頁籤 ----
+
+  /** Collection 的識別鍵（不分大小寫、去掉結尾斜線與空白）；檢視狀態依此分開保存 */
+  function collectionKey(url) {
+    return String(url || '').trim().replace(/\/+$/, '').toLowerCase();
+  }
+
+  /** 各 Collection 最後選擇的專案頁籤：{ collectionKey: 專案名稱 }；空字串（全部）不保存，最多保留 20 個 Collection */
+  function normalizeProjectTabs(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    const entries = Object.entries(raw).filter(([k, v]) => k && typeof k === 'string' && typeof v === 'string' && v && v.length <= 300);
+    for (const [k, v] of entries.slice(-MAX_TAB_COLLECTIONS)) out[k] = v;
+    return out;
+  }
+
+  /** 記住某個 Collection 的頁籤，回傳新物件（最近設定的放最後，超過上限時移除最舊的） */
+  function rememberProjectTab(map, collKey, tab) {
+    const next = { ...normalizeProjectTabs(map) };
+    if (!collKey) return next;
+    delete next[collKey];
+    if (tab) next[collKey] = tab;
+    return normalizeProjectTabs(next);
+  }
+
+  /**
+   * 依目前已取得的工項產生專案頁籤：只包含有工項的專案，順序與分組清單相同（自訂順序，否則依顯示名稱），
+   * 不依工項數量或最後活動時間重新排列。
+   *  items：工項清單（已由伺服器篩選與排序）；order：完整的專案順序；labelOf(name, item)：顯示名稱
+   *  回傳 [{ key, name, label, count }]，key 為專案名稱（沒有專案名稱的工項歸在 'unknown'）
+   */
+  function buildProjectTabs(items, order, labelOf = (n) => n) {
+    const groups = new Map();
+    for (const it of items || []) {
+      const key = (it && it.projectName) || 'unknown';
+      let g = groups.get(key);
+      if (!g) {
+        g = { key, name: (it && it.projectName) || '', label: String(labelOf(key, it) || key), count: 0 };
+        groups.set(key, g);
+      }
+      g.count++;
+    }
+    const keys = sortByOrder([...groups.keys()], Array.isArray(order) ? order : [], (k) => groups.get(k).label);
+    return keys.map((k) => groups.get(k));
+  }
+
+  /**
+   * 決定目前的頁籤：
+   *  - 換了關鍵字或編號搜尋：回到「全部」
+   *  - 結果尚未就緒（載入中）：維持原本的選擇
+   *  - 目前專案已沒有符合的工項：回到「全部」；否則維持（背景更新、篩選變更都不任意切換）
+   */
+  function resolveActiveTab(current, tabs, { ready = true, searchChanged = false } = {}) {
+    if (searchChanged) return '';
+    if (!current || !ready) return current || '';
+    return (tabs || []).some((t) => t.key === current) ? current : '';
+  }
+
+  /** 溢出選單的搜尋：比對顯示名稱（別名）與原始專案名稱，不分大小寫 */
+  function matchProjectTab(tab, q) {
+    const s = String(q || '').trim().toLowerCase();
+    if (!s) return true;
+    return `${tab.label}\n${tab.name}`.toLowerCase().includes(s);
   }
 
   // ---- 專案自訂順序（與工項排序分開保存） ----
@@ -634,6 +705,13 @@
   }
 
   const api = {
+    LIST_LAYOUTS,
+    collectionKey,
+    normalizeProjectTabs,
+    rememberProjectTab,
+    buildProjectTabs,
+    resolveActiveTab,
+    matchProjectTab,
     PALETTE_SIZE,
     PREFS_VERSION,
     hashString,

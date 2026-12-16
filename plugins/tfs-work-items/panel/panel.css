@@ -615,7 +615,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }
 .listbar-count { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .listbar-count strong { font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .listbar-count .muted { font-size: 11.5px; }
-.listbar-tools { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.listbar-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; margin-left: auto; min-width: 0; }
 .listbar-tools .btn-icon { color: var(--sub); }
 
 /* ---------- 主要捲動區 ---------- */
@@ -1714,3 +1714,131 @@ html.light .cd-pop { box-shadow: 0 10px 28px rgba(31, 35, 40, .16); }
   .cd-sendmode button { flex: 1 1 0; padding: 0 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .cd-spin { animation: none; } }
+
+/* ---------- v1.9.0 專案頁籤：固定在結果列下方，單列水平捲動；「全部」固定在左側 ---------- */
+.ptabs {
+  display: flex;
+  align-items: stretch;
+  min-height: 32px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.pt-list { display: flex; align-items: stretch; flex: 1; min-width: 0; }
+.pt-fixed {
+  display: flex;
+  flex: none;
+  padding: 0 3px 0 6px;
+  border-right: 1px solid var(--line-soft);
+  margin: 4px 0 0;
+}
+.pt-track {
+  position: relative; /* 頁籤的 offsetLeft 以頁籤列為準 */
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.pt-track::-webkit-scrollbar { display: none; }
+.ptab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: min(190px, 46vw);
+  height: 27px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+  background: transparent;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.ptab::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--pc, var(--ring));
+  opacity: 0;
+  transform: scaleX(0.4);
+  transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.ptab:hover { background: var(--hover); color: var(--fg); }
+.ptab:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.ptab.is-active {
+  color: color-mix(in srgb, var(--pc, var(--fg)) var(--pc-mix-fg), var(--fg));
+  background: color-mix(in srgb, var(--pc, var(--ring)) var(--pc-mix-bg), transparent);
+  font-weight: 600;
+}
+.ptab.is-active::after { opacity: 1; transform: none; }
+.ptab.is-all { --pc: var(--ring); }
+.ptab.is-all.is-active { color: var(--fg); background: var(--tint); }
+.pt-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pc); }
+.pt-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pt-count {
+  flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.ptab.is-active .pt-count { background: color-mix(in srgb, var(--pc, var(--ring)) 24%, transparent); color: inherit; }
+.pt-nav, .pt-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  cursor: pointer;
+}
+.pt-nav .ic { width: 18px; height: 18px; }
+.pt-more { width: 30px; border-left: 1px solid var(--line-soft); }
+/* 以滑鼠拖曳頁籤列水平捲動 */
+.ptabs.is-overflow .pt-track { cursor: grab; }
+.ptabs.is-overflow .pt-track .ptab { cursor: pointer; }
+.pt-track.is-panning, .pt-track.is-panning .ptab { cursor: grabbing; }
+.pt-track.is-panning .ptab { pointer-events: none; }
+.pt-nav:hover:not(:disabled), .pt-more:hover { background: var(--hover); color: var(--fg); }
+.pt-nav:disabled { opacity: 0.28; cursor: default; }
+.pt-more[aria-expanded="true"] { background: var(--tint); color: var(--fg); }
+.pt-more:focus-visible, .pt-nav:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.ptabs.is-overflow .pt-nav, .ptabs.is-overflow .pt-more { display: inline-flex; }
+/* 超出時兩側淡出，提示還有其他頁籤 */
+.ptabs.is-overflow .pt-track { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%); mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%); }
+.ptabs.is-overflow.at-start .pt-track { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%); }
+.ptabs.is-overflow.at-end .pt-track { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px); mask-image: linear-gradient(to right, transparent 0, #000 14px); }
+.ptabs.is-overflow.at-start.at-end .pt-track { -webkit-mask-image: none; mask-image: none; }
+@media (max-width: 340px) {
+  .ptab { padding: 0 6px; max-width: 52vw; }
+  .pt-nav { width: 26px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ptab, .ptab::after { transition: none; }
+}
+@media (forced-colors: active) {
+  .ptab.is-active { outline: 2px solid CanvasText; outline-offset: -2px; }
+}
