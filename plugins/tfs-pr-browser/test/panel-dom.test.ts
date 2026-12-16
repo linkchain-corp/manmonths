@@ -20,6 +20,9 @@ async function setup(opts:Opts={}){
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
   const dom=new JSDOM(html,{url:'https://preview.invalid/',runScripts:'outside-only'})
   const win=dom.window as any;win.HTMLElement.prototype.scrollIntoView=()=>{};win.scrollTo=()=>{}
+  // jsdom does not implement the browser's modal top layer.
+  win.HTMLDialogElement.prototype.showModal=function(){this.open=true}
+  win.HTMLDialogElement.prototype.close=function(){this.open=false}
   let at=0,next=0
   const tasks=new Map<number,{at:number;fn:()=>void}>()
   const timers={set:(fn:()=>void,ms:number)=>{tasks.set(++next,{at:at+ms,fn});return next},clear:(id:number)=>{tasks.delete(id)}}
@@ -3433,8 +3436,19 @@ test('v0.8.5 更新紀錄：完整版本、安裝標記、獨立展開、注意�
   await t.complete()
   assert.equal(t.by('updateBanner').hidden,false)
   assert.equal(t.by('updateTitle').textContent,'已更新至 v0.8.5')
+  assert.equal(t.by('updateSummary').tagName,'UL')
+  assert.deepEqual([...t.by('updateSummary').children].map((li:any)=>li.textContent),[
+   '設定新增各版本的使用者版更新紀錄','升級後首次開啟清單顯示精簡提示','跨版本升級可查看期間更新重點'
+  ])
+  assert.equal([...t.by('updateSummary').children].every((li:any)=>li.tagName==='LI'),true)
+  assert.equal(t.by('updateBanner').tagName,'DIALOG')
+  assert.equal(t.by('updateBanner').open,true)
+  assert.equal(t.by('updateBanner').parentElement.id,'app')
+  assert.equal(t.win.document.activeElement,t.by('updateTitle'))
   t.by('viewUpdate').click();await t.tick(0)
   assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false)
+  assert.equal(t.by('updateBanner').hidden,true);assert.equal(t.by('updateBanner').open,false)
+  assert.equal(t.by('whatsNewPanel').tagName,'SECTION','the page itself cannot collapse out of existence')
   assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
   assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.5')
   const entries=[...t.by('releaseList').children] as any[]
@@ -3448,7 +3462,9 @@ test('v0.8.5 更新紀錄：完整版本、安裝標記、獨立展開、注意�
   t.by('fullChangelog').click();await t.tick(0)
   assert.equal(t.callsOf('shell.openExternal').at(-1)?.input.url,'https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md')
   t.by('pageBack').click();await t.tick(0)
-  assert.equal(t.by('updateBanner').hidden,false)
+  assert.equal(t.by('updateBanner').hidden,true,'viewing release notes closes the popup')
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click()
+  assert.equal(t.by('whatsNewPanel').hidden,false,'the history remains reachable after closing entries')
   t.by('dismissUpdate').click();await t.tick(0)
   assert.equal(t.by('updateBanner').hidden,true)
   assert.equal(t.storage.get('prefs').updates.dismissedVersion,'0.8.5')
@@ -3464,6 +3480,7 @@ test('v0.8.5 更新提示：首次安裝、降級與同版本靜默；跨版本�
  try{
   assert.equal(t.by('updateBanner').hidden,false);assert.equal(t.by('updateSummary').textContent.length<100,true)
   assert.ok(t.by('updateSummary').textContent.includes('個版本'))
+  assert.equal(t.by('updateSummary').children.length,4,'three release topics plus the total, each on its own line')
   t.state.updateWriteFails=true;t.by('dismissUpdate').click();await t.tick(0)
   assert.equal(t.by('updateBanner').hidden,false);assert.ok(t.by('updateError').textContent.includes('請重試'))
   t.state.updateWriteFails=false;t.by('dismissUpdate').click();await t.tick(0);assert.equal(t.by('updateBanner').hidden,true)
@@ -3478,5 +3495,21 @@ test('v0.8.5 偏好無法讀寫時仍可查看內附更新紀錄，不消耗升�
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
   assert.equal(t.by('releaseList').children.length,33)
   assert.equal(t.storage.get('prefs').updates.lastUsedVersion,'0.8.4')
+ }finally{t.close()}
+})
+
+test('v0.8.5 update dialog: Escape dismisses and Tab stays inside the popup',async()=>{
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.8.4'}}})
+ try{
+  const modal=t.by('updateBanner')
+  assert.equal(modal.open,true)
+  for(const el of modal.querySelectorAll('button'))Object.defineProperty(el,'offsetParent',{get:()=>modal})
+  t.by('viewUpdate').focus()
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}))
+  assert.equal(t.win.document.activeElement,t.by('dismissUpdate'))
+  t.win.document.dispatchEvent(new t.win.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+  await t.tick(0)
+  assert.equal(modal.hidden,true);assert.equal(modal.open,false)
+  assert.equal(t.storage.get('prefs').updates.dismissedVersion,'0.8.5')
  }finally{t.close()}
 })

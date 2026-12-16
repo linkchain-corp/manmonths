@@ -1290,8 +1290,14 @@ table.prs td.c-title .newmark{margin-left:6px;vertical-align:1px}
 #botRelaySummary{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* v0.8.5: release notes use the panel's theme tokens and natural wrapping. */
-.update-banner{display:flex;align-items:flex-start;gap:12px;margin:10px 0;padding:12px;border-left:3px solid var(--proj);background:var(--card);border-radius:6px;overflow-wrap:anywhere}
-.update-banner>div{flex:1;min-width:0}.update-banner p{margin:6px 0}.update-banner>button{flex-shrink:0}
+#updateBanner{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(600px,calc(100% - 24px));max-height:calc(100dvh - 32px);overflow:auto;padding:20px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:0 12px 50px color-mix(in srgb,black 33%,transparent);overflow-wrap:anywhere}
+#updateBanner::backdrop{background:color-mix(in srgb,black 53%,transparent)}
+#updateBanner .introhead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+#updateBanner .introeyebrow{font-size:11px;color:var(--sub)}
+#updateBanner h2{font-size:21px;line-height:1.35;margin:5px 0 0}
+#updateSummary{line-height:1.8;margin:16px 0;padding-left:22px}
+#updateSummary>li+li{margin-top:4px}
+#updateError{color:var(--bad);margin-bottom:0}
 .whats-new{min-width:0;padding:12px;overflow-wrap:anywhere}.release-entry{margin:10px 0;border-bottom:1px solid var(--line);padding:10px 0}
 .release-entry>summary{cursor:pointer;line-height:1.7}.release-date{display:inline-block;white-space:nowrap;margin-inline:8px;color:var(--muted);font-size:12px}.release-current{display:inline-block;color:var(--proj);font-size:12px;font-weight:600}
 .release-entry ul{padding-left:22px;line-height:1.8}.release-notice{border-left:3px solid var(--warn);padding:8px 10px;background:var(--card);line-height:1.7}.whats-new a{color:var(--proj);text-decoration:underline}

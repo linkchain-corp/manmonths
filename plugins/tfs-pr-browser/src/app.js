@@ -1946,7 +1946,7 @@ document.addEventListener('keydown',e=>{
 // Management pages keep the PR DOM and query state mounted.
 const DRAWERS={botPanel:'botChip',settingsPanel:'settingsBtn',helpPanel:'helpBtn',linksPanel:'settingsBtn',soulPanel:'settingsBtn',whatsNewPanel:'settingsBtn'}
 let managementPage='',returnFocus=null,returnScroll=0
-const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','onboarding','skillAsk','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel','whatsNewPanel'].includes(el.id))
+const mainNodes=[...$('app').children].filter(el=>!['HEADER','SCRIPT'].includes(el.tagName)&&!['management','updateBanner','onboarding','skillAsk','botPanel','settingsPanel','helpPanel','linksPanel','soulPanel','whatsNewPanel'].includes(el.id))
 for(const id of Object.keys(DRAWERS)){$('managementBody').append($(id));$(id).open=false}
 function showManagement(id){
   if(!connectionConfigured&&id!=='whatsNewPanel'){openWizard(1);return}
@@ -1976,6 +1976,7 @@ for(const b of document.querySelectorAll('[data-settings]'))b.onclick=()=>showMa
 for(const [id,toggle] of Object.entries(DRAWERS))if(id!=='linksPanel'&&id!=='soulPanel'&&id!=='whatsNewPanel')$(toggle).onclick=()=>{if(managementPage===id){closeManagement();return}const fresh=!managementPage;showManagement(id);if(fresh)returnFocus=$(toggle)}
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=closeManagement
 document.addEventListener('keydown',e=>{
+  if(!$('updateBanner').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();$('dismissUpdate').click()}else if(e.key==='Tab')trapFocus(e,$('updateBanner'));return}
   if(!$('newRead').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!newRead?.busy)closeNewRead()}else if(e.key==='Tab')trapFocus(e,$('newRead'));return}
   if(!$('skillAsk').hidden){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(!skillAsk?.busy)$('skillAskCancel').click()}else if(e.key==='Tab')trapFocus(e,$('skillAsk'));return}
   if(!$('onboarding').hidden){
@@ -2579,7 +2580,7 @@ bridge.on('dataCenter.progress',b=>{if(b||!dcApplying)showDcProgress(b);paintHis
 // Another location is in use now: everything portable is read again from it.
 bridge.on('dataCenter.changed',async status=>{dc=status;renderDataCenter();await reloadPortable()})
 async function reloadPortable(){
-  $('updateBanner').hidden=true;await loadWhatsNew()
+  closeUpdate();await loadWhatsNew()
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   await loadRepoColors();repoColorRevision++
   try{introDismissed=setupComplete(await store.get(SETUP_KEY),await store.get(INTRO_KEY))||introDismissed}catch{}
@@ -3673,7 +3674,19 @@ function renderRouting(){
 $('routingFilter').oninput=()=>renderRouting()
 $('routingReload').onclick=()=>{loadRouting();loadInventory(true)}
 // Bundled release summaries; opening the panel atomically consumes this version's notice.
-let updateData=null
+let updateData=null,updateFocus=null
+function showUpdate(){
+  if(!updateData?.notice||!$('onboarding').hidden)return
+  updateFocus=document.activeElement
+  $('updateBanner').hidden=false;$('updateBanner').showModal();$('updateTitle').focus()
+}
+function closeUpdate(){
+  const modal=$('updateBanner');if(modal.hidden)return
+  modal.close();modal.hidden=true
+  if(updateFocus&&document.contains(updateFocus))updateFocus.focus()
+  updateFocus=null
+}
+$('updateBanner').addEventListener('cancel',e=>{e.preventDefault();$('dismissUpdate').click()})
 async function loadWhatsNew(){
   try{
     try{updateData=await bridge.request('updates.open')}catch{updateData=await bridge.request('updates.list')}
@@ -3690,18 +3703,25 @@ async function loadWhatsNew(){
     })
     $('releaseList').replaceChildren(...rows)
     $('fullChangelog').href=updateData.changelogUrl
-    if(updateData.notice){$('updateTitle').textContent='已更新至 v'+updateData.version;$('updateSummary').textContent=updateData.notice.summary;$('updateBanner').hidden=false}
+    if(updateData.notice){
+      $('updateTitle').textContent='已更新至 v'+updateData.version
+      const current=updateData.releases.findIndex(release=>release.version===updateData.version)
+      const changed=updateData.releases.slice(Math.max(0,current),Math.max(0,current)+Math.min(3,updateData.notice.count))
+      const points=updateData.notice.count===1?changed[0]?.highlights||[]:changed.map(release=>release.title)
+      if(updateData.notice.count>3)points.push('共 '+updateData.notice.count+' 個版本的改善，查看完整更新內容了解更多。')
+      $('updateSummary').replaceChildren(...points.map(text=>node('li',text)))
+      showUpdate()
+    }
   }catch{/* Data center unavailable: do not save defaults or interfere with the PR list. */}
 }
 $('fullChangelog').onclick=e=>{e.preventDefault();openUrl($('fullChangelog').href,'完整變更紀錄')}
-$('viewUpdate').onclick=()=>{showManagement('whatsNewPanel');const current=[...$('releaseList').children].find(el=>el.dataset.version===updateData?.version);if(current){current.open=true;current.scrollIntoView({block:'nearest'})}}
+$('viewUpdate').onclick=()=>{closeUpdate();showManagement('whatsNewPanel');const current=[...$('releaseList').children].find(el=>el.dataset.version===updateData?.version);if(current){current.open=true;current.scrollIntoView({block:'nearest'})}}
 $('dismissUpdate').onclick=async()=>{
   const button=$('dismissUpdate');button.disabled=true
-  try{await bridge.request('updates.dismiss');$('updateBanner').hidden=true;$('updateError').textContent=''}
+  try{await bridge.request('updates.dismiss');closeUpdate();$('updateError').textContent=''}
   catch{$('updateError').textContent='尚未儲存關閉狀態，請重試。'}finally{button.disabled=false}
 }
 async function start(){
-  await loadWhatsNew()
   try{prefs=normalizePrefs(await store.get('prefs'))}catch{prefs=normalizePrefs(null)}
   applyDetailLayout()
   await loadRepoColors()
@@ -3721,6 +3741,7 @@ async function start(){
   try{const support=await bridge.request('links.support');if(support.supported===false){introState.linksSupported=false;prefs.range='all';integrationWarning='此 Orca 版本不支援專案整合，已回到全部 TFS。';$('rangeWarning').hidden=false;$('rangeWarning').textContent=integrationWarning;for(const o of $('queryRange').options)if(o.value!=='all')o.disabled=true}}catch{}
   $('queryRange').value=prefs.range
   renderIntro();renderPrefsSummary();if(!$('onboarding').hidden)$('introTitle').focus()
+  await loadWhatsNew()
   loadBots();if(connectionConfigured)loadRouting()
   schedule(true)
   if(connectionConfigured&&(prefs.projects.length||prefs.repos.length))loadRepos()
