@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.8.4
+# TFS PR 清單 v0.8.5
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 
@@ -50,6 +50,20 @@ Worker 以專案、存放庫、狀態、建立者與關聯存放庫範圍共用 
 - **失敗時**：只採用每個分頁都讀完的專案或存放庫；失敗、取消或部分失敗的專案不建立基準、不改寫紀錄，下次成功同步時依建立時間補上。
 - **何時不再顯示**：開啟詳情、標為已讀，或 PR 已完成、放棄後不再顯示 NEW（紀錄保留，重新開啟也不會再顯示）。
 - **存放位置**：資料中心 `pr-logs/pr-tracking.sqlite`（與審核歷程 `reviews.sqlite` 分開），保存 PR Key、建立與首次發現時間、已讀狀態與時間、狀態，以及 Windows 通知狀態（v0.8.4）；不存標題、說明或人員。重新啟動、重新整理或切換專案後仍保留；資料中心搬移時一併複製，審核歷程的備份與還原不影響它。
+
+## 更新紀錄與升級提示（v0.8.5）
+
+「設定 → 更新紀錄」可查看全部歷史版本的繁體中文摘要、日期、目前版本標記與注意事項。最新版本預設展開，各版本可獨立展開收合，底部可開啟 GitHub 完整 CHANGELOG。摘要隨外掛內附於 `WHATS_NEW.json`，不呼叫外部摘要服務。
+
+升級後首次開啟 PR 面板，清單上方會出現可關閉的提示，可直接查看本次更新。跨版本整合期間主題，最多顯示三個主題與版本總數。首次安裝與降級不提示，同版本重新啟動或降級再升回後不重複。沿用個人偏好保存，恢復預設與匯入偏好不重設本機提示紀錄。
+
+v0.8.4 以前未保存使用版本：首次導入以既有偏好判斷升級，只提示 v0.8.5；空白安裝不提示。v0.2.0 的 CHANGELOG 沒有日期，介面如實標示未記載；僅一項改善的小版本保留原有重點，不補寫功能。
+
+## 開發與版本發布規則
+
+每次發布新版本，必須同步更新 `CHANGELOG.md` 與 `WHATS_NEW.json`：前者保留完整開發紀錄，後者提供簡短的繁體中文摘要（版本、日期、主題、原則上 3～5 項且每項盡量 30 字內）。重要權限、相容性與額外操作列於 `notices`，不得新增 CHANGELOG 沒有的功能。同步更新 manifest、package 與 README 版本，執行 `orca plugin test .`、`orca plugin check .` 及根目錄 `node scripts/generate_catalog.mjs`。
+
+此外掛由 Orca 直接轉譯 TypeScript 載入，沒有獨立 bundle 建置步驟；發布檢查須確保內附 `WHATS_NEW.json`，並核對版本與完整歷史紀錄。
 
 ## 背景自動同步與 Windows 通知（v0.8.4）
 

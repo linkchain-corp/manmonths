@@ -1,3 +1,4 @@
+import {createWhatsNew} from '../src/whats-new'
 import {assert,test} from 'orca/testing'
 import {JSDOM} from 'jsdom'
 import {readFile} from 'node:fs/promises'
@@ -13,7 +14,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
+type Opts={updatesUnavailable?:boolean;legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -27,6 +28,7 @@ async function setup(opts:Opts={}){
   const row=(id:number,extra:any={})=>({key:'c|'+G(1)+'|'+G(11)+'|'+id,id,projectId:G(1),project:'DEMO-001',projectName:'範例一',repoId:G(11),repo:'web',title:'PR 標題 '+id,creator:{id:G(101),name:'王小明',account:'EXAMPLE\\ming'},status:'active',draft:false,created:'2026-11-01T00:00:00Z',closed:'',source:'refs/heads/f'+id,target:'refs/heads/main',web:'https://tfs.example.com/tfs/DefaultCollection/'+G(1)+'/_git/'+G(11)+'/pullrequest/'+id,sourceCommit:'a'.repeat(40),reviewers:1,approvals:0,rejections:0,waitingMe:false,updated:'',stale:false,...extra})
   const state:any={rows:[row(1),row(2,{repoId:G(12),repo:'api',key:'c|'+G(1)+'|'+G(12)+'|2'}),row(3,{status:'active',draft:true})],viewState:'complete',stats:{all:3,review:1,mine:2,reviewComplete:true,mineComplete:true,state:'complete'},cached:0,error:''}
   const calls:{name:string;input:any}[]=[],storage=new Map<string,any>()
+  const updates=createWhatsNew({get:async()=>storage.get('prefs')??null,set:async(_key,value)=>{if(state.updateWriteFails)throw new Error('locked');storage.set('prefs',JSON.parse(JSON.stringify(value)))}},'0.8.5')
   // v0.5.3: the real worker layout store over a test storage (aliases and custom order, per collection).
   const LBASE='https://tfs.example.com/tfs/DefaultCollection',layoutData=new Map<string,any>()
   const layoutStore=new LayoutStore({get:async(k:string)=>layoutData.has(k)?JSON.parse(JSON.stringify(layoutData.get(k))):null,set:async(k:string,v:any)=>{layoutData.set(k,JSON.parse(JSON.stringify(v)))}})
@@ -71,6 +73,9 @@ async function setup(opts:Opts={}){
     on:(name:string,fn:any)=>{listeners.set(name,fn)},
     request:async(name:string,input:any)=>{
       calls.push({name,input})
+      if(name==='updates.open'){if(opts.updatesUnavailable)throw new Error('unavailable');return updates.open()}
+      if(name==='updates.list')return updates.list()
+      if(name==='updates.dismiss')return updates.dismiss()
       if(name==='links.list')return {supported:true,rows:opts.links||[]}
       if(name==='layout.get'){await layoutStore.load();return layoutStore.dto(LBASE)}
       if(name==='layout.alias')return layoutStore.setAlias(LBASE,input.projectId,input.alias)
@@ -81,7 +86,7 @@ async function setup(opts:Opts={}){
       if(name==='links.set'){const row=opts.links?.find(r=>r.id===input.projectId);if(row){row.state=input.repoId?'linked':'unlinked';row.link=input.repoId?{tfsProjectId:input.tfsProjectId,repoId:input.repoId,source:'manual'}:null}return {ok:true}}
       // v0.6.0: the panel's own settings go through the worker (data center); the same test map stands in for it.
       if(name==='store.get')return {value:storage.has(input.key)?storage.get(input.key):null}
-      if(name==='store.set'){if(input.key==='onboarding.v1.dismissed'&&opts.introWriteFails)throw new Error('無法儲存');if(input.value===null)storage.delete(input.key);else storage.set(input.key,JSON.parse(JSON.stringify(input.value)));return {ok:true}}
+      if(name==='store.set'){if(input.key==='onboarding.v1.dismissed'&&opts.introWriteFails)throw new Error('無法儲存');if(input.key==='prefs')await updates.savePrefs(input.value);else if(input.value===null)storage.delete(input.key);else storage.set(input.key,JSON.parse(JSON.stringify(input.value)));return {ok:true}}
       if(name==='dataCenter.status')return state.dataCenter??{state:'ready',root:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',isDefault:true,defaultRoot:'C:\\Users\\demo\\AppData\\Local\\Orca-TFSPR',readOnly:false,error:null,notice:'',busy:null,storageId:'11111111-2222-4333-8444-555555555555',schemaVersion:1,layout:'standard',stats:{settingsFiles:6,historyRecords:128,bytes:null,measuredAt:null},blocker:''}
       if(name==='dataCenter.inspect'&&state.inspectHook)return state.inspectHook(input)
       if(name==='dataCenter.apply'&&state.applyHook)return state.applyHook(input)
@@ -2430,14 +2435,14 @@ const SOUL_LIST=[
  {id:'testing',name:'測試品質審核',recommended:false,summary:'只看測試。',focus:['覆蓋'],file:'testing.md',markdown:'# 測試品質審核\n\n專注測試。\n'}]
 const openSettings=async(t:any,page:string)=>{t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="'+page+'"]').click();await t.tick(0)}
 
-test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本四頁，卡片可展開且有狀態',async()=>{
+test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本與更新紀錄五頁，卡片可展開且有狀態',async()=>{
  const t=await setup({introDismissed:true})
  try{
   await t.complete()
   t.by('settingsBtn').click();await t.tick(0)
   const tabs=[...t.win.document.querySelectorAll('#settingsNav [data-settings]')] as any[]
-  assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel'])
-  assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本'])
+  assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel','whatsNewPanel'])
+  assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本','更新紀錄'])
   const cards=[...t.by('settingsPanel').querySelectorAll('details.card')] as any[]
   assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','自動同步與通知','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
   for(const c of cards)assert.ok(c.querySelector('summary small')?.textContent,'each card has a short description')
@@ -3418,5 +3423,60 @@ test('v0.8.4 自動同步與通知：預設開啟／5 分鐘；切換間隔、�
   // Restored after a restart from the saved preferences.
   const t2=await setup({storedPrefs:t.storage.get('prefs')})
   try{await t2.complete();assert.equal(t2.by('autoSyncEnabled').checked,false);assert.equal(t2.by('notifyEnabled').checked,false);assert.equal(t2.by('notifyScope').value,'review');assert.equal(t2.by('autoSyncInterval').value,'custom');assert.equal((t2.by('autoSyncSec') as any).value,'30')}finally{t2.close()}
+ }finally{t.close()}
+})
+
+
+test('v0.8.5 更新紀錄：完整版本、安裝標記、獨立展開、注意事項與完整連結',async()=>{
+ const t=await setup({storedPrefs:{viewMode:'table',updates:{lastUsedVersion:'0.8.4'}}})
+ try{
+  await t.complete()
+  assert.equal(t.by('updateBanner').hidden,false)
+  assert.equal(t.by('updateTitle').textContent,'已更新至 v0.8.5')
+  t.by('viewUpdate').click();await t.tick(0)
+  assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false)
+  assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
+  assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.5')
+  const entries=[...t.by('releaseList').children] as any[]
+  assert.equal(entries.length,33);assert.equal(entries[0].open,true)
+  assert.equal(entries.slice(1).every(e=>!e.open),true)
+  assert.equal(entries[0].querySelector('.release-current').textContent,'目前安裝')
+  entries[1].open=true;assert.equal(entries[0].open,true)
+  entries[0].open=false;assert.equal(entries[1].open,true)
+  assert.ok(entries[1].querySelector('.release-notice').textContent.includes('重新核准'))
+  assert.ok(entries.at(-1).textContent.includes('發布日期未記載'))
+  t.by('fullChangelog').click();await t.tick(0)
+  assert.equal(t.callsOf('shell.openExternal').at(-1)?.input.url,'https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md')
+  t.by('pageBack').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,false)
+  t.by('dismissUpdate').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,true)
+  assert.equal(t.storage.get('prefs').updates.dismissedVersion,'0.8.5')
+  const next=await setup({storedPrefs:t.storage.get('prefs')})
+  try{assert.equal(next.by('updateBanner').hidden,true)}finally{next.close()}
+ }finally{t.close()}
+})
+test('v0.8.5 更新提示：首次安裝、降級與同版本靜默；跨版本摘要與關閉失敗',async()=>{
+ for(const storedPrefs of [undefined,{updates:{lastUsedVersion:'0.9.0'}},{updates:{lastUsedVersion:'0.8.5'}}]){
+  const t=await setup({storedPrefs});try{assert.equal(t.by('updateBanner').hidden,true)}finally{t.close()}
+ }
+ const t=await setup({storedPrefs:{updates:{lastUsedVersion:'0.4.0'}}})
+ try{
+  assert.equal(t.by('updateBanner').hidden,false);assert.equal(t.by('updateSummary').textContent.length<100,true)
+  assert.ok(t.by('updateSummary').textContent.includes('個版本'))
+  t.state.updateWriteFails=true;t.by('dismissUpdate').click();await t.tick(0)
+  assert.equal(t.by('updateBanner').hidden,false);assert.ok(t.by('updateError').textContent.includes('請重試'))
+  t.state.updateWriteFails=false;t.by('dismissUpdate').click();await t.tick(0);assert.equal(t.by('updateBanner').hidden,true)
+ }finally{t.close()}
+})
+
+test('v0.8.5 偏好無法讀寫時仍可查看內附更新紀錄，不消耗升級提示',async()=>{
+ const prefs={updates:{lastUsedVersion:'0.8.4'}}
+ const t=await setup({storedPrefs:prefs,updatesUnavailable:true})
+ try{
+  assert.equal(t.by('updateBanner').hidden,true)
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
+  assert.equal(t.by('releaseList').children.length,33)
+  assert.equal(t.storage.get('prefs').updates.lastUsedVersion,'0.8.4')
  }finally{t.close()}
 })
