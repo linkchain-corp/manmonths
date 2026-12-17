@@ -1,5 +1,42 @@
 # 變更紀錄
 
+## 0.9.1（2026-12-17）
+
+接續審核的操作改善、送出前確認，以及正式發布新版本的檢查與提示。保留 v0.9.0 的接續機制、通訊協定、Ledger、防重、STATUS 衝突處理與歷程；共用審核 Skill 與交辦協定不變（維持 1.2.0），Soul 範本不變，不修改既有 SOUL.md。未新增權限或外部套件（新版本檢查使用 trusted-worker 內建的 `node:https`，Orca 沒有對應的網路權限項目）。SQLite `review_chats` 新增可為空的 `compat_ack` 欄位（舊版開啟時自動加入；退回 v0.9.0 仍可讀取）。
+
+- 派送方式切換可接續：移除 `mode_changed`，直接派送／Home Chat 主控四種切換都可接續同一個審核 Chat，一律使用 Bot 目前的派送方式，每筆歷程記錄實際的派送方式與路徑；快照不變。外掛以 `agent read` 檢查原 Chat 實際的 Agent（不同時新建，原因 `chat_agent`），其餘相容檢查（審核類型、共用 Skill、SOUL.md、接續上限、Chat 忙碌、前次未結案、STATUS 衝突）不變。直接派送兩邊的 Model／Effort 照舊比對；只要一邊是 Home Chat 主控（Model／Effort 可能寫在 SOUL.md，不能以空白判斷），Orca CLI 也無法查詢 Chat 實際的 Model／Effort，因此不自動接續或新建：送出前請使用者選「接續原 Chat 並送審」或「建立新 Chat 並送審」（任務層級原因 `compat_unknown`；未回答就排入的任務停在需要處理 `chat_compat_unknown`，不會送出）。選擇接續後記在該 PR＋Bot 對應（`compat_ack`，依 SOUL.md 雜湊或 Model／Effort），之後相同條件不再詢問。
+- 送出前確認：需要建立新 Chat 時（接續達上限、Agent／Model／Effort 不相容、SOUL.md 或共用 Skill 變更、審核類型變更、原 Chat 不存在或無法確認屬於 Bot、使用者選擇新建等），在 PR 清單原有的「送出前請確認」區塊顯示「⚠ 本次將建立新的審核 Chat／原因：…／原審核 Chat 與歷程將保留，但本次不沿用原對話上下文。」，按鈕「建立新 Chat 並送審」「取消」；不新增 Modal。首次審核不確認；一般接續不多一步，但區塊因其他原因出現時顯示「本次將接續原審核 Chat（第 N 次接續）」，按鈕依動作改為「接續原 Chat 並送審」。與相同版本重複審核、跨 Bot 複審依據等確認合併在同一個區塊，共用審核 Skill 安裝提醒會帶著確認結果繼續。`dispatch.send` 回傳 `chat`（action、reason、why、count、limit、confirmNew、token），確認時面板帶回 `chatToken`；Worker 重新計算安排，token 不符（安排已變更）就停止並附「送出前確認的審核 Chat 安排已變更…」請使用者重新確認。任務保存確認的安排（`chatExpect`），派送前再核對一次，不符時停在需要處理 `chat_plan_changed`、不送出。PR 忙碌鎖、前次未結案與 STATUS 衝突的處理不受影響。無法接續任何 Chat 的環境（JSON 歷程、PR 識別不完整、Orca 不支援 `bot chats --all`）不要求確認，照舊直接新建並在送出後提示原因。
+- 接續時重新開啟 Chat 頁籤（新設定，預設開啟）：接續直接派送或 Home Chat 主控的審核前，每次都以 `orca bot chats open <Chat ID> --bot <Bot ID>`（不加 `--focus`）用原 Session 重新顯示，不新建 Chat、不切換焦點。實際 ORCA 驗證發現 `agent show` 對頁籤已關閉的 Chat 也會列出位置，不能用來判斷頁籤是否顯示（原本「有位置就不開」導致頁籤沒有出現），因此改為每次呼叫；Orca 對已顯示的 Chat 不會重複開頁籤。需 Orca CLI 支援（功能檢查新增 `bot chats open`）。關閉設定時在背景接續。結果記在任務 `tab`（opened／off／unsupported／failed；舊任務可能有 present），開啟失敗只記錄、照常派送。不使用 UI 自動化。
+- 審核完成後回報 Home Chat（新設定，預設關閉）：只用於 Home Chat 主控（設定標題加上「僅 Home Chat 主控」標籤，下方依目前編輯的 Bot 顯示是否適用；直接派送時以提醒色說明「此設定對它不會作用」），送出時的設定值記在任務。審核完成（含採用第一個結果結案）後，在原任務的 Bot 與當時交辦的 Home Chat 送一則 `[TFSPR-REPORT]` 精簡資料：PR 編號、審核輪次、結論、嚴重／高／中／低數量、前三項重點、審核 Chat ID、Request ID，請 Bot 只根據這些資料用 2–4 行繁體中文向使用者回報（不派送、不審核、不執行工具）。實際 ORCA 驗收時原本的「通知＋只回覆 NO_REPLY」會讓外掛訊息看起來像使用者發言、Bot 回「沒有需要回報的內容」，因此改為由 Bot 親口回報。經 Orca 1.4.311 實測，沒有不觸發 AI 回合的寫入方式（`agent send` 一定開新回合；`orchestration send --type status` 也以使用者訊息出現並讓 Bot 回覆，且 Worker 沒有寄件者身分），因此會產生一次簡短回合，所以預設關閉。只在 Home Chat 閒置（非 working／waiting／blocked、沒有待回答的問題）且同一 Bot 沒有進行中的交辦時送出，最多等 30 分鐘；Bot 的 Home Chat 已不是交辦時那個就略過，不改送其他 Chat；每個請求 ID 最多一次，送出前先寫入狀態，結果無法證明（逾時、重新啟動）記為未知、不重送，只有 Orca 明確表示未套用才有限次重試。回報不含 `[TFSPR-REQ:]`／`[TFSPR-HOME:]` 標記；結果仍直接從審核 Chat 讀取，回報失敗不影響結果、歷程或任務。狀態保存在 Orca storage `homeReports`（保留 7 天），可由 `homeReport.status` 查詢。
+- 接續次數上限：預設由 5 改為 0（不限制）。上限只計算接續次數、不含第一次送審（上限 3 代表同一個 Chat 最多送審 4 次）；達到上限的原因改寫為「此審核 Chat 已送審 N 次（首次 1 次＋接續 M 次），已達接續上限 L 次。」，設定說明一併註明，避免 Chat 中看到 4 則請求、畫面卻顯示 3/3 的誤會。只有曾明確儲存的上限（含 5）會沿用；未儲存過的舊使用者為不限制。歷程仍顯示累積接續次數；達到自訂上限時走上述送出前確認。`chatReuse.set` 改為只更新送來的欄位（上限、重新開啟頁籤、Home Chat 回報），三者互不覆蓋。
+- 新版本檢查（與 v0.8.7 安裝後的更新紀錄提示分開）：讀取 GitHub `linkchain-corp/manmonths` `main` 分支的 `orca-catalog.json`（Orca 外掛管理使用的目錄），只採用 ID 為 `linkchain-corp.tfs-pr-browser`、來源為本 Repository `plugins/tfs-pr-browser` 的項目中含 Commit、版本為 `MAJOR.MINOR.PATCH` 的正式版本，取 Semantic Version 最大者；其他外掛、Repository 版本、開發分支與預發布版本都不採用，版本不寫死。需要較新 Orca（`minimumOrca`）的版本只提示先更新 Orca。Orca 啟動或啟用外掛後約 15 秒檢查，之後依設定（30 分鐘、1、3、6、24 小時，預設 1 小時）；不需開啟面板，同時只有一個請求、只有一個計時器。逾時（15 秒）、HTTP 錯誤、限流（429 或 403 配合 `x-ratelimit-remaining: 0`，依 `retry-after`／`x-ratelimit-reset` 延後）與格式錯誤都不影響 TFS 功能，保留上次成功的結果。只以一般 User-Agent 匿名 GET，不傳送 TFS 網址、帳號、PR、Bot 或其他資料；不下載、安裝或替換外掛。
+- ORCA 通知：發現可安裝的新版本時以 `notifications.show` 通知「TFS PR Browser 有新版本／vX 已發布，目前安裝版本為 vY，請前往 ORCA 外掛管理更新。」每個版本一次（先寫入已通知版本再通知，重新啟動、重新載入、切換專案或重新整理都不重複），更高的版本再通知；開關預設開啟，與新 PR 通知設定無關，通知失敗不影響清單提示。Orca 通知 API 目前沒有點擊事件，未提供點擊動作。
+- 清單提示：PR 清單頂部「全部 PR｜待我審核｜我建立的」右側新增低飽和橘黃色「有新版本」（圖示＋文字，560px 以下只顯示圖示），滑鼠停留顯示目前與最新版本，點擊顯示版本、更新方式、「查看更新資訊」與「版本與更新設定」；沒有新版本時不顯示，不擠壓頁籤、不產生水平捲軸。提示依 Worker 保存的結果顯示，切換專案、分類、重新整理與重新啟動後仍在；更新後自動消失，接著出現原本的 v0.8.7 更新紀錄提示。
+- 設定 →「更新紀錄」新增「外掛版本與更新」：目前安裝版本、最新發布版本、狀態（已是最新版／有新版本／檢查中／檢查失敗）、最後成功與下次檢查時間；自動檢查（預設開）、ORCA 通知（預設開）、檢查頻率（預設 1 小時）；「立即檢查」「查看更新資訊」（GitHub CHANGELOG）、「前往 ORCA 外掛管理」（Plugin API 無法開啟外掛管理，改為顯示操作說明與 GitHub 外掛連結）。三個選項存在個人偏好 `prefs.updateCheck`，隨資料中心、匯出／匯入與恢復預設；檢查結果與已通知版本只存在本機 Orca storage `updateCheck.runtime`，匯入他人的設定不會覆蓋。
+- 「審核 Bot → 派送設定與通訊」新增兩個開關（重新開啟 Chat 頁籤、審核完成後回報 Home Chat），接續上限說明改為「0 代表不限制（預設）」；歷程的新建原因新增「原 Chat 的 Agent 與 Bot 不同」「無法確認 Model／Effort 相容」，舊紀錄的「派送方式已變更」照常顯示。
+- 儲存遮罩：所有儲存設定的操作（Bot 派送設定、接續上限與兩個開關、TFS 連線、全域預設 Bot、首次設定選 Bot、專案／存放庫預設 Bot、Orca 專案與 TFS 存放庫的關聯、關聯／解除關聯 Bot）在送出時以半透明遮罩＋轉圈「儲存中…」蓋住該設定區塊，直到 Worker 回覆（需要重新讀取的會等重新讀取完），期間無法重複操作；至少顯示 350 毫秒避免閃爍，同一區塊同時多個儲存共用一個遮罩，減少動態效果設定時不轉動。個人偏好的自動儲存、資料中心套用、設定匯入與歷程移轉維持原本的進度顯示。
+- 修正：Model／Effort 無法比對時，未回答的送出不會再被直接排入（以前會在任務層才停下）。
+- 測試：新增 `v091.test.ts` 21 項（頁籤重新開啟的開啟／已開啟／關閉／不支援／失敗與 Home Chat 模式、確認後安排變更、`chat_agent` 與相容性詢問、完成回呼、設定預設與遷移、送出前確認的上限／詢問／新建／合併確認／過期 token、設定 API、Home Chat 回報端到端與單元（略過條件、閒置等待、只回報一次、Home Chat 變更、未知不重送、重新啟動）、目錄挑選與 SemVer、通知一次與更高版本再通知、重新啟動保留提示、更新後消失、失敗／限流／逾時保留結果、通知關閉、需要較新 Orca、開發版較新、單一請求與計時器）；`panel-dom.test.ts` 新增 6 項（新建 Chat 確認與取消、接續／新建選擇與接續次數、「有新版本」提示與彈出資訊、版本設定與立即檢查、Bot 設定開關、偏好預設）；`chat-reuse-v090.test.ts`／`dispatch-routes-v090.test.ts` 依新規則更新（切換派送方式改為詢問或接續、預設不限制且自訂上限仍有效、建立新 Chat 需確認 token），並新增四個方向的派送方式切換接續 1 項。測試替身 `fake-orca.ts` 新增 `bot chats open`。
+
+## 0.9.0（2026-12-16）
+
+複審接續原審核 Chat。同一個 PR 由同一個 Bot 再次審核時，以 `orca agent send` 把新的交辦送到上次的審核 Chat（不使用 worker-start），保留前次脈絡；Ledger、防重、追蹤與回報流程不變，每次審核仍是獨立的請求與歷程。未新增權限或外部套件；SQLite 只新增一張資料表，`user_version` 不變。
+
+- 接續規則：以 TFS Collection、Project、Repository、PR ID 與 Bot ID 識別「PR＋Bot」，對應關係保存在審核歷程資料庫 `reviews.sqlite` 的新資料表 `review_chats`（舊版資料庫開啟時自動建立；退回 v0.8.7 仍可開啟）。預設接續原 Chat；PR 詳情可勾選「下次送審建立新 Chat」。以下情況改建新 Chat 並在任務與歷程顯示原因：首次審核、使用者選擇、接續次數達上限、Agent／Model／Effort 或派送方式變更、審核類型變更、共用 Skill 版本或狀態變更、SOUL.md 內容變更、原 Chat 已刪除或不屬於該 Bot、Orca CLI 不支援 `bot chats --all`、資料庫無法使用（JSON 歷程）。
+- 接續上限：「設定 → 審核 Bot → 派送設定與通訊」可設定，預設 5 次，0 代表不限制，所有 Bot 共用（保存在資料中心 `bots.json` 的 `chatReuse`）。
+- 派送前檢查：原 Chat 處於 working、waiting（含等待使用者回答的問題）、blocked，或該 Chat 上前次審核尚未結案時，不接續也不改建新 Chat，任務標示「需要處理」並說明原因（本版不自動排隊）。已關閉的 Chat 以 `bot chats --all` 找回後照常接續。
+- STATUS 結果衝突：同一請求出現多個最終結果時採用第一個有效結果；內容相同的重複結果忽略，不一致時保存第一個結果、保留後續結果於歷程、任務標示「結果不一致，需要確認」，不自動覆蓋。下次接續前會再次檢查前次請求是否有新的不一致結果，有則暫停派送；按「確認採用第一個結果」後才繼續。
+- 兩種派送方式都支援新建與接續：直接派送接續時以 `agent send` 送到原審核 Chat；Home Chat 主控接續時仍經由 Home Chat 交辦（不會改成直接派送），交辦內容指定原審核 Chat ID，Home Chat 以 `agent send` 送到該 Chat 並回報 `[TFSPR-DELEGATED]`，外掛驗證回報的 Chat 與指定的一致、Chat 屬於該 Bot 且含本次交辦內容後才追蹤並更新接續次數；回報其他 Chat 時標示需要處理、不追蹤、不重送。共用 Skill 1.2.0 的「Home Chat 交辦」一節補充「接續原審核 chat」步驟。
+- 送審前發現前次 STATUS 衝突：確認視窗新增「確認採用第一個結果並接續」（預設選項），確認後記錄前次採用第一個結果（前次任務仍待確認時一併結案），重新檢查原 Chat 後接續送出；也可選「建立新 Chat 審核」或取消。
+- 歷程：每次審核仍獨立保存請求 ID、審核 Chat ID、審核時 SHA，另記錄本次為新建或接續（第幾次）、新建原因、接續的前次請求、實際派送路徑（直接派送／Home Chat 主控 × 新建／接續）與結果衝突；審核時間軸、任務診斷與派送設定的任務統計顯示這些資訊。
+- Orca 重新啟動：接續中的任務依原請求恢復追蹤，不重送；AI 回合被併入其他回合（`turn: shared`）而沒有本次結果時，標示需要確認，不視為完成。
+- 共用審核 Skill `tfspr-review` 升級為 1.2.0：新增「接續審核」章節（每次重新讀取 TFS 最新 SHA、異動與討論，前次結果只作比對），禁止使用 AskUserQuestion 等互動式提問（需要決定時回報 needs_confirmation），長時間建置或測試須在前景完成，不得轉背景後先結束回合。1.1.0 仍識別為官方版本並提示更新。新任務的交辦內容同步加入這些要求；升級前已建立的任務沿用原內容。
+- Soul 範本與相容性提醒：六份範本與建議加入 SOUL.md 的段落補充接續審核說明；外掛不修改既有 Bot 的 SOUL.md。若既有 SOUL.md 要求每次建立新 Chat（例如 `--chat new`），派送設定會顯示提醒。
+- 修正：審核歷程收到不含 Bot 快照的事件時（例如只更新結果衝突）不再寫入失敗。
+- 測試：新增 `dispatch-routes-v090.test.ts` 8 項（四種派送組合、Home Chat 回報非指定 Chat 被拒、Home 接續交辦內容、直接派送與 Home Chat 主控的送審前 STATUS 衝突確認流程、前次任務仍待確認時的確認流程、非衝突狀態不接受採用第一個結果、面板派送路徑文字），`panel-dom.test.ts` 新增送審前衝突確認按鈕 1 項。
+- 發布 ZIP 排除 `node_modules`（執行時不需要；只有跑測試要 `npm install`）。
+- 測試：新增 `chat-reuse-v090.test.ts` 11 項（識別與接續規則單元、接續送出與歷程、上限 5／自訂／0 不限、相容性變更原因、忙碌狀態與前次未結案、STATUS 衝突與接續前複查、Codex Bot 與多 Bot、已關閉／已刪除 Chat、Orca 重新啟動恢復、SQLite 升級相容、舊任務與交辦內容不變），更新 `cli-tasks.test.ts` 的重複結果測試為新的衝突規則。完整回歸 602 項全部通過、0 失敗、0 略過。
+
 ## 0.8.7（2026-12-16）
 
 版本更新提示與首次設定的顯示流程。PR 查詢、同步、NEW、通知、Bot 派送、審核歷程、API 與 SQLite 結構都不變；沿用 `prefs.updates` 保存版本紀錄，未新增權限、外部套件或網路呼叫。

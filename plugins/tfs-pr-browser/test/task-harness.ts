@@ -12,7 +12,11 @@ const P = '00000000-0000-4000-8000-000000000001', R = '00000000-0000-4000-8000-0
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 export const FAST = { waitSeconds: 1, pollMs: 1, readFirstMs: 1, readMaxMs: 5, errorBaseMs: 1, errorMaxMs: 5, sendCheckMs: 1, verifyMs: 1, watchMs: 2 }
 
-export function harness(o: { storage?: Map<string, unknown>; orca?: ReturnType<typeof fakeOrca>; dir?: string; timing?: any; skillOf?: TaskDeps['skillOf']; skillBusy?: TaskDeps['skillBusy']; targetDelay?: number; storageDelay?: number } = {}) {
+export function harness(o: { storage?: Map<string, unknown>; orca?: ReturnType<typeof fakeOrca>; dir?: string; timing?: any; skillOf?: TaskDeps['skillOf']; skillBusy?: TaskDeps['skillBusy']; targetDelay?: number; storageDelay?: number
+  /** v0.9.0 chat continuation (absent: the engine behaves as v0.8.7, a new chat every time). */
+  chats?: TaskDeps['chats']; reuseLimit?: TaskDeps['reuseLimit']; soulOf?: TaskDeps['soulOf']
+  /** v0.9.1 reopen a closed review chat's tab before continuing it; a finished review is reported. */
+  reopenTab?: TaskDeps['reopenTab']; onFinished?: TaskDeps['onFinished'] } = {}) {
   const orca = o.orca ?? fakeOrca()
   const store = o.storage ?? new Map<string, unknown>()
   // storageDelay: orca.storage is an IPC round trip in Orca; concurrent steps then interleave like they do there.
@@ -29,7 +33,7 @@ export function harness(o: { storage?: Map<string, unknown>; orca?: ReturnType<t
     history: () => ctl.historyOn ? { ingest: (input: any, source?: string) => { if (ctl.historyFail) { ctl.historyFail--; return false } return real.ingest(input, source) } } : undefined,
     mirror: async t => { mirrored.push(JSON.parse(JSON.stringify(t))) },
     targetOf: async t => { ctl.inTarget++; ctl.maxInTarget = Math.max(ctl.maxInTarget, ctl.inTarget); try { if (o.targetDelay) await sleep(o.targetDelay); if (ctl.targetThrow) { ctl.targetThrow--; throw new Error('target exploded') } return ctl.target ?? { ok: true, snapshot: t.snapshot } } finally { ctl.inTarget-- } },
-    skillOf: o.skillOf, skillBusy: o.skillBusy,
+    skillOf: o.skillOf, skillBusy: o.skillBusy, chats: o.chats, reuseLimit: o.reuseLimit, soulOf: o.soulOf, reopenTab: o.reopenTab, onFinished: o.onFinished,
     prVersion: async () => { if (ctl.versionFail) { ctl.versionFail--; return null } return ctl.version },
   })
   const at = new Date(ctl.clock).toISOString()

@@ -380,7 +380,7 @@ test('v0.8.4 設定儲存：面板的 autoSync 偏好與 Worker 正規化一致�
   assert.match(worker, /orca\.host\.call\('notifications\.show'/)
   const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
   assert.ok(manifest.capabilities.some((c: any) => c.kind === 'notifications:show'))
-  assert.equal(manifest.version, '0.8.7')
+  assert.equal(manifest.version, '0.9.1')
 })
 
 test('v0.8.4 通知內容：依專案（別名優先）統計，多的專案在前；放不下的專案合併成一句，不靠換行，不會截掉總數', () => {

@@ -8,11 +8,18 @@
     <button type="button" data-scope="review" aria-pressed="false"><span>待我審核</span><b id="statReview">—</b></button>
     <button type="button" data-scope="mine" aria-pressed="false"><span>我建立的</span><b id="statMine">—</b></button>
   </nav>
+  <button type="button" id="updateChip" class="updchip" hidden aria-haspopup="dialog" aria-expanded="false" aria-controls="updatePop"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 11.2V5M5.4 7.4 8 4.8l2.6 2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="updchip-text">有新版本</span></button>
+  <div id="updatePop" class="updpop" role="dialog" aria-modal="false" aria-labelledby="updatePopTitle" hidden>
+    <p id="updatePopTitle" class="updpop-title">TFS PR Browser 有新版本</p>
+    <dl class="diag"><dt>目前安裝</dt><dd id="updatePopInstalled">—</dd><dt>最新發布</dt><dd id="updatePopLatest">—</dd></dl>
+    <p class="hint">更新方式：開啟 Orca 的外掛管理，在「人月外掛庫」找到「TFS PR 清單」後更新。外掛不會自行下載或安裝；更新後重新載入外掛，會顯示這次的更新紀錄。</p>
+    <div class="row"><button type="button" id="updatePopInfo" class="btn small primary">查看更新資訊</button><button type="button" id="updatePopSettings" class="btn small">版本與更新設定</button><button type="button" id="updatePopClose" class="btn small">關閉</button></div>
+  </div>
   <div class="topend">
     <div id="sync" class="sync" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="syncText">準備連線</span><span id="lastSync" class="muted"></span></div>
     <button type="button" id="refresh" class="btn icon" aria-label="重新整理" title="向 TFS 查詢最新資料"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     <button type="button" id="botChip" class="chip" aria-controls="botPanel" aria-expanded="false" title="審核 Bot 與派送狀態"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 6h9v6.5h-9zM8 3.2V6M6 9.2v.6M10 9.2v.6M1.8 8.5v2.5M14.2 8.5v2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="chipk" aria-hidden="true">預設</span><span class="sr">全域預設審核 Bot：</span><span id="botSummary">讀取中…</span><span id="botRelaySummary">派送檢查中</span><span id="relayDot" class="relaydot" aria-hidden="true"></span></button>
-    <button type="button" id="settingsBtn" class="btn icon" aria-controls="settingsPanel" aria-expanded="false" aria-label="設定與診斷" title="設定與診斷"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.6a2.4 2.4 0 1 1 0 4.8 2.4 2.4 0 0 1 0-4.8zM8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+    <button type="button" id="settingsBtn" class="btn icon" aria-controls="settingsPanel" aria-expanded="false" aria-label="設定與診斷" title="設定與診斷"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
     <button type="button" id="helpBtn" class="btn icon" aria-label="使用說明與快速入門" title="使用說明與快速入門" aria-expanded="false" aria-controls="helpPanel">?</button>
   </div>
 </header>
@@ -141,6 +148,15 @@
         <p id="commModelHint" class="hint">Model 與 Effort 皆可不選，此時使用 Orca 為這個 Agent 設定的預設值。Effort 需要先選 Model；清單來自 Orca，儲存前會再確認。</p>
         <div class="row"><button type="button" id="commSave" class="btn small primary" disabled>儲存 Bot 設定</button><span id="commSaveStatus" class="muted" role="status"></span></div>
         <section id="commIssue" class="alert warn" hidden role="status"><span id="commIssueText"></span></section>
+        <section id="commSoul" class="alert warn" hidden role="status"><span id="commSoulText"></span></section>
+        <div class="commreuse"><label>接續原審核 Chat 次數上限<input id="reuseLimit" type="number" min="0" max="100" step="1" inputmode="numeric" aria-describedby="reuseHint"></label><button type="button" id="reuseSave" class="btn small" disabled>儲存上限</button><span id="reuseStatus" class="muted" role="status"></span></div>
+        <p id="reuseHint" class="hint">同一個 PR 由同一個 Bot 再次審核時，預設接續上次的審核 Chat（保留前次脈絡，結論仍以 TFS 當下資料為準），切換派送方式也可接續。接續達到上限、Agent／Model／Effort 不相容、審核類型、共用 Skill 或 SOUL.md 變更時，送出前會先請你確認建立新 Chat。上限只計算接續的次數，不含第一次送審（例如上限 3：同一個 Chat 最多送審 4 次）。0 代表不限制（預設）；所有 Bot 共用。</p>
+        <div class="autosync commtoggles">
+          <label class="as-switch"><span class="as-text"><strong>接續審核時重新開啟 Chat 頁籤</strong><small>原審核 Chat 頁籤已關閉時，以原 Chat 重新顯示（不新建、不搶焦點）；關閉則在背景接續</small></span><input type="checkbox" role="switch" id="reuseReopen"><span class="as-track" aria-hidden="true"></span></label>
+          <label class="as-switch"><span class="as-text"><strong>審核完成後回報 Home Chat <span class="scopetag">僅 Home Chat 主控</span></strong><small>只對派送方式為「Home Chat 主控」的 Bot 作用，直接派送的 Bot 不會回報。完成後請 Bot 在原 Home Chat 用 2–4 行向你回報（PR、輪次、結論、各嚴重度數量、重點）；外掛送出的資料會以使用者訊息出現，Bot 會產生一次簡短回合，只在 Home Chat 閒置時送出、每個請求最多一次。所有 Bot 共用此開關</small></span><input type="checkbox" role="switch" id="reuseHomeReport" aria-describedby="homeReportScope"><span class="as-track" aria-hidden="true"></span></label>
+          <p id="homeReportScope" class="homescope" role="status" hidden></p>
+          <p id="reuseToggleStatus" class="muted" role="status"></p>
+        </div>
         <details id="commCli" class="commcli"><summary>Orca CLI 與功能檢查<span id="commCliSummary" class="muted"></span></summary>
           <ul id="commFeatures" class="commfeatures" aria-label="Orca CLI 功能檢查結果"></ul>
           <dl id="commTasks" class="diag"></dl>
@@ -152,7 +168,7 @@
           <div class="botbar"><span id="relayStatus" class="muted" role="status">中繼狀態未知</span><span class="botbtns"><button type="button" id="relayReset" class="btn small" hidden>重設中繼</button><button type="button" id="relayClose" class="btn small" hidden>關閉中繼</button></span></div>
           <section id="relayIssue" class="alert warn" hidden role="status"><span id="relayIssueText"></span><p class="hint">先檢查 Bot 工作區的「TFSPR-Bot-Relay」分頁與 Bot chat，確認是否已收件。可重新檢查；建立結果不明時，先檢查並關閉多餘分頁，再按「重設中繼」。</p><button type="button" id="relayRecheck" class="btn small">重新檢查中繼</button></section>
         </section>
-        <p class="hint">每次審核或複審各開一個獨立的審核 Chat。外掛對 TFS 只讀取；AI 回合結束不代表審核完成，只有收到並驗證結構化結果才標示「審核完成」。關閉面板或切換專案不會中斷追蹤。</p>
+        <p class="hint">首次審核建立獨立的審核 Chat；同一個 PR 由同一個 Bot 複審時預設接續原審核 Chat，可在 PR 詳情勾選「下次送審建立新 Chat」。原 Chat 仍在執行、等待回應或前次審核尚未結案時不會接續派送。外掛對 TFS 只讀取；AI 回合結束不代表審核完成，只有收到並驗證結構化結果才標示「審核完成」。關閉面板或切換專案不會中斷追蹤。</p>
       </div>
     </details>
     <details id="skillCard" class="settingsection card" data-tone="green">
@@ -450,5 +466,19 @@
   <aside id="detail" hidden aria-label="PR 詳情"><div class="detailhead"><strong>PR 詳情</strong><span class="dheadactions"><button type="button" id="detailLayoutBtn" class="btn small"></button><button type="button" id="detailRefresh" class="btn small" title="重新讀取此 PR 的 TFS 資訊、AI 審核狀態與本機歷程">更新</button><button type="button" id="closeDetail" class="btn small">返回清單</button></span></div><div id="detailContent"></div></aside>
 </div>
 <p id="copyStatus" class="sr" role="status" aria-live="polite"></p>
-<section id="whatsNewPanel" hidden aria-label="更新紀錄"><div class="whats-new"><p id="installedVersion"></p><div id="releaseList"></div><p><a id="fullChangelog" href="https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md">查看完整變更紀錄</a></p></div></section></main><script type="module" src="./app.js"></script></body></html>
+<section id="whatsNewPanel" hidden aria-label="更新紀錄"><div class="whats-new"><section id="versionCheck" class="vercheck autosync" aria-labelledby="versionCheckTitle">
+  <h3 id="versionCheckTitle">外掛版本與更新<span id="verState" class="cardstate" data-state="none">—</span></h3>
+  <dl id="verStatus" class="diag"><dt>目前安裝版本</dt><dd id="verInstalled">—</dd><dt>最新發布版本</dt><dd id="verLatest">—</dd><dt>檢查狀態</dt><dd id="verStatusText">—</dd><dt>最後成功檢查</dt><dd id="verLastOk">—</dd><dt>下次檢查</dt><dd id="verNext">—</dd></dl>
+  <section class="as-group">
+    <label class="as-switch"><span class="as-text"><strong>自動檢查新版本</strong><small>Orca 開著就在背景定時檢查正式發布的版本，不需開啟面板</small></span><input type="checkbox" role="switch" id="verEnabled"><span class="as-track" aria-hidden="true"></span></label>
+    <div class="as-sub" id="verSub"><label class="as-row"><span>檢查頻率</span><select id="verInterval"><option value="30">每 30 分鐘</option><option value="60">每 1 小時（預設）</option><option value="180">每 3 小時</option><option value="360">每 6 小時</option><option value="1440">每 24 小時</option></select></label></div>
+  </section>
+  <section class="as-group">
+    <label class="as-switch"><span class="as-text"><strong>有新版本時顯示 ORCA 通知</strong><small>每個新版本只通知一次；與「新 PR 通知」設定無關</small></span><input type="checkbox" role="switch" id="verNotify"><span class="as-track" aria-hidden="true"></span></label>
+  </section>
+  <div class="row"><button type="button" id="verCheckNow" class="btn small">立即檢查</button><button type="button" id="verInfo" class="btn small">查看更新資訊</button><button type="button" id="verManage" class="btn small">前往 ORCA 外掛管理</button></div>
+  <p id="verManageHint" class="hint" hidden>外掛無法直接開啟 Orca 的外掛管理頁面：請在 Orca 開啟外掛管理，於「人月外掛庫」找到「TFS PR 清單」後更新。外掛不會自行下載、安裝或替換。<a id="verRepo" href="https://github.com/linkchain-corp/manmonths/tree/main/plugins/tfs-pr-browser">在 GitHub 查看外掛</a></p>
+  <p id="verMsg" class="muted" role="status" aria-live="polite"></p>
+  <p class="hint">版本資訊來自 GitHub 上的正式外掛目錄（linkchain-corp/manmonths 的 orca-catalog.json），只讀取這個公開檔案，不會傳送 TFS 網址、帳號、PR 或 Bot 等任何資料。</p>
+</section><h3 class="vercheck-releases">更新紀錄</h3><p id="installedVersion"></p><div id="releaseList"></div><p><a id="fullChangelog" href="https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md">查看完整變更紀錄</a></p></div></section></main><script type="module" src="./app.js"></script></body></html>
 

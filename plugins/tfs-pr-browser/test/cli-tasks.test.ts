@@ -244,13 +244,21 @@ test('results: user brief, other requests, wrong PR, broken JSON and duplicates 
     await h.engine.run(t.requestId)
     assert.equal((await h.get(t.requestId))!.task, 'needs_attention')
     chat.entries.push({ kind: 'message', role: 'assistant', text: finalLine(t.requestId, 42, {}, '第一次結果') })
+    // v0.9.0: the same result again (other wording) is a duplicate; a different one is a conflict for a person.
+    chat.entries.push({ kind: 'message', role: 'assistant', text: finalLine(t.requestId, 42, {}, '同一結果，換句話說') })
     chat.entries.push({ kind: 'message', role: 'assistant', text: finalLine(t.requestId, 42, { review: { conclusion: 'passed', sourceSha: null, targetSha: null, reviewedAt: null, issues: [], limitations: [] } }, '重複結果') })
     await h.engine.run(t.requestId)
-    const end = await h.until(t.requestId, x => x.task === 'completed')
+    const end = await h.until(t.requestId, x => x.task === 'needs_attention' && x.taskCode === 'status_conflict')
     assert.equal(end.duplicates, 1); assert.equal(end.foreign, 1)
+    assert.equal(end.statusConflict!.items.length, 1); assert.equal(end.statusConflict!.items[0].conclusion, 'passed')
     const rec = h.record(t.requestId)
-    assert.equal(rec.verdict, 'changes') // the first valid final, not the duplicate
+    assert.equal(rec.verdict, 'changes') // the first valid final, not the later one
+    assert.equal(rec.statusConflict.items.length, 1); assert.equal(rec.statusConflict.resolvedAt, null)
     assert.equal(h.real.query({ prUrl: t.prUrl }).length, 1)
+    const ok = await h.engine.resolveConflict(t.requestId)
+    assert.equal(ok.ok, true)
+    assert.equal((await h.get(t.requestId))!.task, 'completed')
+    assert.equal(h.record(t.requestId).verdict, 'changes'); assert.ok(h.record(t.requestId).statusConflict.resolvedAt)
   } finally { h.done() }
 })
 

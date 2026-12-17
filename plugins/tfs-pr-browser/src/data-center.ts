@@ -54,6 +54,8 @@ export const SETTING_FILES = {
   'botProfiles.v1': { file: 'bots.json', field: 'profiles' },
   /** v0.8.0 the answer to each Bot's first-send Skill reminder (installed / skip), so it is asked once per Bot. */
   'skillPrompts.v1': { file: 'bots.json', field: 'skillPrompts' },
+  /** v0.9.0 how many times one review chat is continued before a new one is created (chat-reuse.ts; 0 = unlimited). */
+  'chatReuse.v1': { file: 'bots.json', field: 'chatReuse' },
 } as const
 export type SettingKey = keyof typeof SETTING_FILES
 /** Keys the panel itself reads and writes through the worker. */

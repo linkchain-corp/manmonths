@@ -29,7 +29,10 @@ export const LEGACY_SKILL = 'tfspr-review-relay'
 export const MANIFEST_FILE = 'tfspr-skill.json'
 export const SKILL_FORMAT = 'orca-tfs-pr-browser.skill'
 /** Official releases (version → content digest): an older installed version is recognised as genuine. */
-export const KNOWN_RELEASES: Record<string, string> = {}
+export const KNOWN_RELEASES: Record<string, string> = {
+  /** v0.8.0–v0.8.7 (tfspr-review 1.1.0): recognised as genuine, offered as an update to the current release. */
+  '1.1.0': 'bbc0492c16057fd545e1eb645f672071017caa4bc0d4cb5f5d8c7ad776838d10',
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/
 const SAFE_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,80}){0,3}$/
@@ -651,4 +654,4 @@ export function skillUseFor(botId: string, homePath: string, pkg: SkillPackage, 
   } catch { return { state: 'fallback', status: 'unknown' } }
 }
 /** The short SOUL.md addition the settings offer to copy (the plugin never writes a SOUL.md). */
-export const SOUL_SNIPPET = '收到 TFS PR Browser 的正式審核任務（第一行是 [TFSPR-REQ:…] 或 [TFSPR-HOME:…]）時，必須遵循 tfspr-review Skill 的審核協議及結果回報格式；審核範圍與判斷標準仍依本 SOUL.md。'
+export const SOUL_SNIPPET = '收到 TFS PR Browser 的正式審核任務（第一行是 [TFSPR-REQ:…] 或 [TFSPR-HOME:…]）時，必須遵循 tfspr-review Skill 的審核協議及結果回報格式；審核範圍與判斷標準仍依本 SOUL.md。同一個 PR 的複審可能接續送到先前的審核 Chat：可參考前次脈絡，但每次都重新從 TFS 讀取最新資料，結論以 TFS 當下狀態為準。'
