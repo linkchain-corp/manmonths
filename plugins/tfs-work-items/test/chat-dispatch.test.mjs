@@ -153,6 +153,23 @@ test('聊天預設保留草稿：新安裝與舊設定都不啟動聊天或送�
   }
 });
 
+test('準備草稿不列入防重複：連續準備草稿都會產生新內容；開啟自動送出後第一次送出不被擋', async () => {
+  resetCli();
+  const w = await boot();
+  const item = itemOf(w);
+  const target = { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' };
+  const a = await w.call('chat.dispatch', { requestId: req(), item, target, task: 'analysis' });
+  const b = await w.call('chat.dispatch', { requestId: req(), item, target, task: 'feature' });
+  assert.equal(typeof a.draft, 'string');
+  assert.equal(typeof b.draft, 'string');
+  assert.notEqual(a.draft, b.draft, '第二次草稿依新任務重新產生');
+  await w.call('chat.settings.set', { autoSubmit: true });
+  const sent = await w.call('chat.dispatch', { requestId: req(), item, target });
+  assert.equal(sent.submitted, true);
+  await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target }), (e) => e.code === 'duplicate', '實際送出後仍防重複');
+  assert.equal(readState().launched, 1);
+});
+
 test('自動送出需明確啟用，保存後生效；關閉後回到草稿，其他設定更新不重設此選項', async () => {
   const w = await boot();
   for (const value of ['true', 1, null, {}]) {

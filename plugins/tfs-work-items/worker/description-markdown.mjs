@@ -80,11 +80,29 @@ export function descriptionMarkdown(html, { baseUrl = '' } = {}) {
   }) };
 }
 
-/** Keep whole Markdown blocks, including a whole table or fenced code block. */
+const TABLE_RULE = /^\|(?:\s*:?-{3,}:?\s*\|)+$/;
+
+/** Keep the header, separator and leading rows of a Markdown table that fit in `room` characters. */
+function partialTable(block, room) {
+  const lines = block.split('\n');
+  if (lines.length < 3 || !TABLE_RULE.test(lines[1].trim()) || !lines.every((l) => l.trimStart().startsWith('|'))) return '';
+  const rows = lines.length - 2;
+  const tail = (kept) => `（表格共 ${rows} 列，僅保留前 ${kept} 列；其餘請見原始工項。）`;
+  let size = lines[0].length + 1 + lines[1].length + 2 + tail(rows).length;
+  let kept = 0;
+  while (kept < rows && size + 1 + lines[kept + 2].length <= room) size += 1 + lines[2 + kept++].length;
+  return kept ? `${lines.slice(0, 2 + kept).join('\n')}\n\n${tail(kept)}` : '';
+}
+
+/**
+ * Keep whole Markdown blocks, including a whole fenced code block. A table that does not fit keeps its
+ * header and the rows that fit; a block that cannot be kept is skipped, and later blocks that fit are kept.
+ */
 export function limitMarkdown(markdown, max) {
   const text = String(markdown || '').trim();
   if (text.length <= max) return text;
-  const note = '（內容過長，後續區塊已省略；完整內容請見原始工項。）';
+  const note = '（內容過長，部分區塊已省略；完整內容請見原始工項。）';
+  const skipped = '（此區塊過長，已省略。）';
   const blocks = [];
   let block = [];
   let fence = '';
@@ -96,11 +114,21 @@ export function limitMarkdown(markdown, max) {
     else block.push(line);
   }
   if (block.length) blocks.push(block.join('\n'));
-  let result = '';
-  for (const part of blocks) {
-    const next = result ? `${result}\n\n${part}` : part;
-    if (next.length + note.length + 2 > max) break;
-    result = next;
-  }
-  return result ? `${result}\n\n${note}` : note;
+  const budget = max - note.length - 2;
+  const parts = [];
+  let used = 0;
+  const cost = (s) => (parts.length ? used + 2 : 0) + s.length;
+  const add = (s) => { used = cost(s); parts.push(s); };
+  const rest = blocks.map((b) => b.length + 2);
+  for (let i = rest.length - 2; i >= 0; i--) rest[i] += rest[i + 1];
+  blocks.forEach((part, i) => {
+    if (cost(part) <= budget) return add(part);
+    // Leave room for the blocks after a long table (up to half of what is left), so trailing text survives.
+    const free = budget - cost('');
+    const after = i + 1 < blocks.length ? Math.min(rest[i + 1], Math.floor(free / 2)) : 0;
+    const table = partialTable(part, free - after);
+    if (table) add(table);
+    else if (cost(skipped) <= budget) add(skipped);
+  });
+  return parts.length ? `${parts.join('\n\n')}\n\n${note}` : note;
 }

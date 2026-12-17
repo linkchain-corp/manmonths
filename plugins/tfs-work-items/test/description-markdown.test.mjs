@@ -63,14 +63,35 @@ test('長描述不再於 3000 字截斷表格；超出上限時保留完整區�
   const message = composeMessage({ item: { id: 1 }, brief: { markdownDesc: table }, template: '請檢查 {id}' });
   assert.ok(message.chat.includes('| package-179 | 通過 |'));
   const cut = limitMarkdown(`前言\n\n${table}\n\n尾段`, 250);
-  assert.match(cut, /^前言\n\n/);
-  assert.match(cut, /後續區塊已省略/);
-  assert.ok(!cut.includes('|'), '整張表格放不下時不留下損壞的半張表');
+  assert.match(cut, /^前言\n\n\| 套件 \| 結果 \|\n\| --- \| --- \|\n\| package-0 \| 通過 \|/, '保留表頭與放得下的列');
+  assert.match(cut, /（表格共 180 列，僅保留前 \d+ 列；其餘請見原始工項。）/);
+  assert.match(cut, /\n\n尾段\n\n/, '表格後面放得下的區塊照樣保留');
+  assert.match(cut, /部分區塊已省略/);
+  assert.ok(!cut.includes('package-179'));
   assert.ok(cut.length <= 250);
+});
+
+test('大表格超過整則上限：保留表頭與前面的列、註明省略列數，後面的段落不會消失', () => {
+  const rows = Array.from({ length: 700 }, (_, i) => `| 項目-${String(i).padStart(3, '0')} | 說明文字說明文字說明文字說明文字說明文字 | 通過 |`);
+  const table = `| 項目 | 說明 | 結果 |\n| --- | --- | --- |\n${rows.join('\n')}`;
+  assert.ok(table.length > 24000);
+  const cut = limitMarkdown(`前言段落\n\n${table}\n\n結尾段落`, 24000);
+  assert.ok(cut.length <= 24000);
+  assert.match(cut, /^前言段落\n\n\| 項目 \| 說明 \| 結果 \|\n\| --- \| --- \| --- \|\n\| 項目-000 /);
+  const kept = Number(/僅保留前 (\d+) 列/.exec(cut)?.[1]);
+  assert.ok(kept > 400 && kept < 700, `保留 ${kept} 列`);
+  assert.ok(cut.includes(rows[kept - 1]) && !cut.includes(rows[kept]), '保留的列數與說明一致，且列不被切斷');
+  assert.match(cut, /\n\n結尾段落\n\n（內容過長/);
+});
+
+test('放不下的非表格區塊以提示取代，後面放得下的區塊照樣保留', () => {
+  const cut = limitMarkdown(`前言\n\n${'長'.repeat(400)}\n\n尾段`, 250);
+  assert.equal(cut, '前言\n\n（此區塊過長，已省略。）\n\n尾段\n\n（內容過長，部分區塊已省略；完整內容請見原始工項。）');
 });
 
 test('程式區塊內有空白行，省略時也不會切斷 fence', () => {
   const code = '```js\n第一段\n\n' + 'x'.repeat(300) + '\n```';
   const cut = limitMarkdown(`前言\n\n${code}`, 250);
   assert.ok(!cut.includes('```'));
+  assert.ok(!cut.includes('第一段'));
 });

@@ -564,7 +564,8 @@ export function createChatDispatch(orca, deps) {
     if (last && now() - last.at < DEDUPE_MS) return Promise.reject(err('剛剛已傳送過相同內容到這個對象；若要再傳一次，請稍候幾秒。', 'duplicate', { data: { previous: last.result } }));
     busyKeys.set(key, requestId);
     const p = run(input)
-      .then((r) => { recent.set(key, { at: now(), result: r }); return r; })
+      // 準備草稿沒有送出任何內容，不列入「剛剛已傳送過」的判斷
+      .then((r) => { if (typeof r.draft !== 'string') recent.set(key, { at: now(), result: r }); return r; })
       .finally(() => {
         busyKeys.delete(key);
         setTimeout(() => inflight.delete(requestId), 60000);
