@@ -61,6 +61,15 @@ export function autoSyncPrefsOf(raw){
   const p=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{},sec=Number(p.intervalSec)
   return {enabled:typeof p.enabled==='boolean'?p.enabled:true,intervalSec:Number.isInteger(sec)&&sec>=AUTO_SYNC_MIN&&sec<=AUTO_SYNC_MAX?sec:300,notify:typeof p.notify==='boolean'?p.notify:true,notifyScope:p.notifyScope==='review'?'review':'all'}
 }
+/**
+ * v0.9.1 the new-release check (the worker reads the same field with updatePrefsOf in update-check.ts): check on, every
+ * hour (30 minutes, 1, 3, 6 or 24 hours), an Orca notification on. What was found and notified stays on this computer.
+ */
+export const UPDATE_CHECK_INTERVALS=Object.freeze([30,60,180,360,1440])
+export function updateCheckPrefsOf(raw){
+  const p=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{},n=Number(p.intervalMin)
+  return {enabled:typeof p.enabled==='boolean'?p.enabled:true,notify:typeof p.notify==='boolean'?p.notify:true,intervalMin:UPDATE_CHECK_INTERVALS.includes(n)?n:60}
+}
 /** 「5 分鐘」「1 分 30 秒」「45 秒」. */
 export function intervalLabel(sec){const m=Math.floor(sec/60),s=sec%60;return !m?s+' 秒':!s?m+' 分鐘':m+' 分 '+s+' 秒'}
 /** A custom interval typed as minutes and seconds: whole numbers, at least 30 seconds, at most 24 hours. */
@@ -99,6 +108,7 @@ export function normalizePrefs(raw){
     repoByProject,
     favorites:Array.isArray(p.favorites)?[...new Set(p.favorites.map(String).filter(x=>GUID.test(x)).map(x=>x.toLowerCase()))].slice(0,50):[],
     autoSync:autoSyncPrefsOf(p.autoSync),
+    updateCheck:updateCheckPrefsOf(p.updateCheck),
     collapsed:Array.isArray(p.collapsed)?[...new Set(p.collapsed.map(String).filter(x=>GROUP_KEY.test(x)).map(x=>x.toLowerCase()))].slice(-MAX_COLLAPSED):[],
   })
 }
@@ -221,11 +231,34 @@ export function taskLabel(entry){
 }
 /** 接續追蹤 (same chat and request) is offered only for a task confirmed sent; 取消 only before anything reached Orca. */
 export function taskActions(entry){
-  if(!isCliTask(entry)||entry.task==='completed'||entry.task==='failed')return {resume:false,cancel:false,confirmSend:false}
+  if(!isCliTask(entry)||entry.task==='completed'||entry.task==='failed')return {resume:false,cancel:false,confirmSend:false,resolveConflict:false}
   const stuck=entry.task==='needs_attention'&&!entry.watch||entry.task==='awaiting_result'||entry.task==='needs_confirmation'
   // send_unknown: only a person who looked at the Bot chat decides (sent → track by reading; not sent → end the task).
   const unsure=entry.task==='needs_attention'&&entry.taskCode==='send_unknown'
-  return {resume:stuck&&entry.sendState==='sent'&&!!entry.chatId,cancel:entry.task==='queued'||entry.task==='needs_attention'&&!entry.launchState&&!entry.sendState&&!(entry.attempts&&entry.attempts.send),confirmSend:unsure}
+  // v0.9.0 a status conflict (this request, or the review a continuation would follow): the person keeps the first result.
+  const conflict=entry.task==='needs_attention'&&(entry.taskCode==='status_conflict'||entry.taskCode==='previous_conflict')
+  return {resume:stuck&&entry.sendState==='sent'&&!!entry.chatId&&!conflict,cancel:entry.task==='queued'||entry.task==='needs_attention'&&!entry.launchState&&!entry.sendState&&!(entry.attempts&&entry.attempts.send),confirmSend:unsure,resolveConflict:conflict}
+}
+/**
+ * v0.9.0 the review chat of a task: continued (which continuation of how many) or new (and why). '' when the task was
+ * queued by an earlier version (nothing recorded).
+ */
+export const NEW_CHAT_REASONS={first:'第一次審核',user_new:'你選擇建立新 Chat',limit_reached:'達到接續次數上限',agent_changed:'Agent／Model／Effort 已變更',mode_changed:'派送方式已變更（v0.9.0）',chat_agent:'原 Chat 的 Agent 與 Bot 不同',compat_unknown:'無法確認 Model／Effort 相容',scope_changed:'審核類型已變更',skill_changed:'共用 Skill 已變更',soul_changed:'SOUL.md 已修改',chat_missing:'原 Chat 已不存在',chat_foreign:'原 Chat 無法確認屬於此 Bot',chat_fenced:'原 Chat 的對話已被替換',no_store:'沒有可用的 SQLite 歷程',store_error:'無法讀取 Chat 對應',identity_incomplete:'PR 識別不完整',cli_no_all:'Orca CLI 不支援 --all'}
+/**
+ * v0.9.0 how a review actually reached its chat: the dispatch mode plus new or continued chat (task entry, or a history
+ * view with dispatchMode / dispatchRoute). Only the mode for an entry of an earlier version (no chat decision kept).
+ */
+export const ROUTE_TEXT={direct_new:'直接派送 · 新建審核 Chat',direct_reuse:'直接派送 · 接續原審核 Chat',home_new:'Home Chat 主控 · 新建審核 Chat',home_reuse:'Home Chat 主控 · 接續原審核 Chat（指定 Chat ID）'}
+export function routeText(v){
+  if(!v)return ''
+  const mode=v.mode||v.dispatchMode,route=v.dispatchRoute||(v.chatReuse==='new'||v.chatReuse==='reused'?(mode==='home'?'home_':'direct_')+(v.chatReuse==='reused'?'reuse':'new'):'')
+  return ROUTE_TEXT[route]||(mode==='home'?'Home Chat 主控':mode?'直接派送':'')
+}
+export function chatInfo(entry){
+  if(!entry||!entry.chatReuse)return ''
+  if(entry.chatReuse==='reused')return (entry.mode==='home'?'經 Home Chat 接續原審核 Chat':'接續原審核 Chat')+'（第 '+(entry.reuseCount||1)+' 次接續'+(entry.reuseLimitAt>0?'，上限 '+entry.reuseLimitAt+' 次':'，不限次數')+'）'+(entry.previousRequestId?'；前次請求 '+entry.previousRequestId:'')
+  if(!entry.newChatReason||entry.newChatReason==='first')return '建立新的審核 Chat（這個 PR 由此 Bot 第一次審核）'
+  return '建立新的審核 Chat：'+(entry.newChatNote||NEW_CHAT_REASONS[entry.newChatReason]||entry.newChatReason)
 }
 export function shouldPollBot(entry,now=Date.now()){
   // CLI tasks: the worker tracks them; the panel only reads the state while the task is not finished.

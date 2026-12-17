@@ -8,6 +8,8 @@ import { createTaskEngine, prBlock, PRE_SEND, TERMINAL, ATTENTION_TEXT, type Cli
 import type { ReviewKind } from './review-protocol'
 import { PROFILES_KEY, PROFILE_LIMIT, profilesOf, migrateProfiles, profileView, typeLabel, isReviewType, scopeMatch, refCount, MODEL_RE, EFFORT_RE, REVIEW_TYPES, type ProfilesDoc, type BotProfile, type BotRefs } from './bot-profiles'
 import { isCompletedReview } from './review-history'
+import { REUSE_SETTING, REUSE_DEFAULT_LIMIT, REUSE_MAX_LIMIT, REOPEN_DEFAULT, HOME_REPORT_DEFAULT, reuseSettingsOf, reuseSettingsPatch, soulHashOf, soulTextOf, soulCompat, planToken, type ChatPolicy } from './chat-reuse'
+import { createHomeReporter, reportText, type HomeReporter } from './home-report'
 import { join } from 'node:path'
 
 const LEDGER = 'dispatchLedger', BOT_LEDGER = 'dispatchBotLedger', BOT = 'dispatchBot'
@@ -109,7 +111,11 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
    * v0.8.0 first-send Skill reminder: the Bot's Skill state as its home has it now, and the plugin's own install (the
    * v0.7.3 manager: Bot lock, backup, journal, refuses while the Bot has running reviews). Absent: no reminder.
    */
-  skillGate?: SkillGate } = {}) {
+  skillGate?: SkillGate
+  /** v0.9.0 sha256 of a Bot's SOUL.md (tests replace the disk read). */
+  soulOf?: TaskDeps['soulOf']
+  /** v0.9.1 Home Chat completion report timing (tests). */
+  reportTiming?: Parameters<typeof createHomeReporter>[0]['timing'] } = {}) {
   const d = options.dispatcher ?? createDispatcher()
   const cli = options.cli ?? createOrcaCli()
   const settings = options.settings ?? orca.storage
@@ -278,14 +284,37 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   const engine = createTaskEngine({
     cli, storage: orca.storage, history: () => d.history, log: options.log ?? (m => { try { orca.log?.(m) } catch {} }), now, timing: options.taskTiming,
     briefDir: options.briefDir ?? join(cliWorkDir(), 'briefs'), paused, skillOf: options.skillOf, skillBusy: options.skillBusy,
+    // v0.9.0 chat continuation: the bindings live in the data center's SQLite history (none with a JSON history).
+    chats: () => { const h: any = d.history; return h && h.engine === 'sqlite' && !h.closed && h.chats ? h.chats : undefined },
+    reuseLimit: async () => reuseSettingsOf(await settings.get(REUSE_SETTING)).limit,
+    soulOf: options.soulOf ?? soulHashOf,
+    // v0.9.1 a continued chat's tab is shown again (no focus) while the setting is on.
+    reopenTab: async () => reuseSettingsOf(await settings.get(REUSE_SETTING)).reopenTab,
+    // v0.9.1 a closed Home Chat review: the optional summary to its own Home Chat (decided and sent by the reporter).
+    onFinished: t => { void queueReport(t).catch(() => {}) },
     mirror: async t => { await historyReady; return save(t as unknown as LedgerEntry) },
     // A setting or list that cannot be read right now is "unknown" (a person checks); anything else means the target moved.
     // A one-off choice stays the task's own: re-checked as that same Bot, never re-resolved to a default.
     targetOf: async t => { const r = await targetNow({ projectId: t.projectId, repoId: t.repositoryId }, t.snapshot?.routeSource === 'manual' ? t.botId : undefined); return r.ok ? { ok: true, snapshot: r.snapshot } : { ok: false, code: UNREADABLE.includes(r.code) ? 'target_unknown' : 'target_changed', message: r.message } },
     prVersion: async t => { const row = deps.findRow(t.prKey); if (!row) return null; const pr = await deps.fetchFresh(row); return pr.web === t.prUrl ? { sourceSha: pr.sourceCommit || '', targetSha: pr.targetCommit || '' } : null },
   })
+  // ---- v0.9.1 Home Chat completion report (home-report.ts) -------------------------------------------------------------
+  const reporter: HomeReporter = createHomeReporter({
+    cli, storage: orca.storage, now, timing: options.reportTiming, log: options.log ?? (m => { try { orca.log?.(m) } catch {} }),
+    enabled: async () => reuseSettingsOf(await settings.get(REUSE_SETTING)).homeReport,
+    // Another hand-over of the same Bot through its Home Chat is on its way: the report waits (never interleaved with a brief).
+    handing: async botId => (await engine.active()).some(x => lc(x.botId) === lc(botId) && x.mode === 'home' && ['queued', 'sending', 'delegating'].includes(x.task)),
+  })
+  /** The round of this review: this Bot's completed reviews of the PR in the history, this one included (null when unknown). */
+  const roundOfTask = (t: CliTask): number | null => { try { const list: any[] = d.history?.query({ prUrl: t.prUrl }) ?? []; const n = list.filter(r => lc(r.botId) === lc(t.botId) && isCompletedReview(r)).length; return n || null } catch { return null } }
+  async function queueReport(t: CliTask) {
+    if (t.mode !== 'home') return
+    const r = t.reports?.[0]
+    await reporter.queue(t, reportText(t, r ? { phase: r.phase, review: r.review, failureReason: r.failureReason } : undefined, roundOfTask(t)))
+  }
   // Unfinished tasks continue as soon as the worker starts (a statusBarItems plugin's worker runs while enabled).
   if (options.autoStart !== false) void historyReady.then(() => engine.resume()).then(n => { if (n) try { orca.log?.('[TFSPR] 接續追蹤 ' + n + ' 個審核任務') } catch {} }).catch(() => {})
+  if (options.autoStart !== false) void reporter.resume().catch(() => {})
   /** A Bot's open chats and opening one, through the one CLI module (the old dispatcher's own CLI caller serves only the legacy relay start). */
   const chatsOf = async (bot: { id: string; name?: string; paused?: boolean }): Promise<{ id: string; title: string; home?: boolean; at?: number }[]> => (await cli.botChats(bot.id)).chats.filter(c => !c.closed).map(c => ({ id: c.id, title: c.title, home: c.home, at: c.at }))
   const openChatOf = async (bot: { id: string }, chatId: string) => { if (!UUID.test(chatId)) throw new CliError('Chat ID 不正確。', 'bad_chat'); return cli.openChat(bot.id, chatId) }
@@ -630,6 +659,34 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
   /** 「接續追蹤」: the same chat and request, nothing launched or sent again. */
   handle('dispatch.resume', async (input: any) => { const id = await taskOf(input); return id ? engine.resumeTask(id) : { ok: false, message: '找不到可接續的審核任務。' } })
   handle('dispatch.cancel', async (input: any) => { const id = await taskOf(input); return id ? engine.cancel(id) : { ok: false, message: '找不到可取消的審核任務。' } })
+  /** v0.9.0 a status conflict: the person keeps the first final result (the later ones stay recorded beside it). */
+  handle('dispatch.resolveConflict', async (input: any) => { const id = await taskOf(input); return id ? engine.resolveConflict(id) : { ok: false, message: '找不到需要確認的審核任務。' } })
+  /** v0.9.0 continuations of one review chat before a new one is created (0 = unlimited). */
+  // v0.9.1 also the two switches 接續時重新開啟 Chat 頁籤 (reopenTab) and 審核完成後回報 Home Chat (homeReport); each save
+  // changes only the field it names (a limit never saved stays unsaved, so it follows the default).
+  const defaults = { defaultLimit: REUSE_DEFAULT_LIMIT, max: REUSE_MAX_LIMIT, defaultReopenTab: REOPEN_DEFAULT, defaultHomeReport: HOME_REPORT_DEFAULT }
+  handle('chatReuse.get', async () => { try { return { ok: true, ...reuseSettingsOf(await settings.get(REUSE_SETTING)), ...defaults } } catch (e) { return { ok: false, ...reuseSettingsOf(null), ...defaults, error: errorOf(e) } } })
+  const reuseSaveLock = createLock()
+  handle('chatReuse.set', async (input: any) => {
+    const patch: { limit?: number; reopenTab?: boolean; homeReport?: boolean } = {}
+    if (input?.limit !== undefined) {
+      const n = Number(input.limit)
+      if (!Number.isInteger(n) || n < 0 || n > REUSE_MAX_LIMIT) return { ok: false, error: { code: 'invalid_params', message: '接續次數上限請填 0–' + REUSE_MAX_LIMIT + ' 的整數（0 代表不限制）。' } }
+      patch.limit = n
+    }
+    for (const k of ['reopenTab', 'homeReport'] as const) if (input?.[k] !== undefined) { if (typeof input[k] !== 'boolean') return { ok: false, error: { code: 'invalid_params', message: '設定值不正確。' } }; patch[k] = input[k] }
+    if (!Object.keys(patch).length) return { ok: false, error: { code: 'invalid_params', message: '沒有要儲存的設定。' } }
+    return reuseSaveLock(async () => {
+      try { const v = reuseSettingsPatch(await settings.get(REUSE_SETTING), patch, new Date(now()).toISOString()); await settings.set(REUSE_SETTING, v); return { ok: true, ...reuseSettingsOf(v) } } catch (e) { return { ok: false, error: errorOf(e) } }
+    })
+  })
+  handle('homeReport.status', async (input: any) => { const id = lc(input?.requestId); try { return { ok: true, report: UUID.test(id) ? await reporter.get(id) : null, summary: await reporter.diagnostics() } } catch (e) { return { ok: false, error: errorOf(e) } } })
+  /** v0.9.0 the Bot's SOUL.md read for the compatibility reminder only (never written by the plugin). */
+  handle('bot.soul', async (input: any) => {
+    const id = lc(input?.botId)
+    if (!UUID.test(id)) return { ok: false, warning: '', error: { code: 'invalid_params', message: 'Bot ID 格式不正確。' } }
+    try { const target = await resolveBotTarget(cli, id), text = soulTextOf(target.homePath); return { ok: true, found: !!text, warning: soulCompat(text) } } catch (e) { return { ok: false, warning: '', error: errorOf(e) } }
+  })
   handle('dispatch.confirmSend', async (input: any) => { const id = await taskOf(input); if (!id) return { ok: false, message: '找不到需要確認的審核任務。' }; const d = input?.decision; return d === 'sent' || d === 'not_sent' ? engine.confirmSend(id, d) : { ok: false, message: '確認選項不正確。' } })
   // v0.7.2: the CLI channel's feature check (the old relay's check is used only to start it for old requests).
   handle('bot.orca', async () => { try { const c = await cli.capabilities(); return { version: c.version, ok: c.ok, tested: !c.belowRecommended, min: c.recommended, missing: c.missing, message: c.message } } catch (e) { return { version: '', ok: false, tested: false, min: '', missing: [], message: errorOf(e).message } } })
@@ -759,7 +816,57 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       if (unsureReason) reasons.push(unsureReason)
       if (pr.draft) reasons.push('此 PR 目前是草稿；Bot 依審核規則會停止並回報，不會進行審核。')
       if (chatWarning) reasons.push(chatWarning)
-      if (reasons.length && input?.confirm !== true) return { state: 'confirm', reasons, entry: previous ?? null, sha: pr.sourceCommit, mode: snap.mode, ...(choices ? { choices } : {}), bot: { id: bot.id, name: bot.name, label: snap.reviewLabel || '' } }
+      // v0.9.0 the review chat: by default this PR + Bot's last review chat is continued; the person may ask for a new one.
+      // A chat that is busy, or whose previous review has not ended (or whose result is in conflict), is never sent to:
+      // the person chooses a new chat or waits (no automatic queue in this version).
+      // 'keep_first': the previous review's results conflict and the person keeps its first result, then this send continues the chat.
+      // v0.9.1 'reuse': the person continues a chat whose Model / Effort could not be proven to match (asked below).
+      const chatPolicy: ChatPolicy = input?.chat === 'new' ? 'new' : input?.chat === 'reuse' ? 'reuse' : 'auto'
+      const probe = { comm: 2, requestId: '', prKey: pr.key, prId: pr.id, prUrl: pr.web, collection: getBase(), projectId: pr.projectId, repositoryId: pr.repoId, botId: bot.id, botName: bot.name, mode: snap.mode, snapshot: { ...snap, botName: bot.name }, chatPolicy } as unknown as CliTask
+      let chat: any = null, kept: any = null
+      try { chat = await engine.previewChat(probe) } catch {}
+      if (chat?.block === 'previous_conflict' && input?.chat === 'keep_first') {
+        try { kept = await engine.acceptPrevious(probe) } catch (e) { kept = { ok: false, message: errorOf(e).message } }
+        if (!kept?.ok) return refuse('conflict_unresolved', '無法確認前次審核的結果衝突：' + (kept?.message || '未知錯誤') + '。未送出。')
+        // Checked again: the chat must still be idle and the previous review closed before anything is queued.
+        chat = null
+        try { chat = await engine.previewChat(probe) } catch {}
+      }
+      const confirmView = (extra: string[] = []) => ({ state: 'confirm', reasons: [...extra, ...(input?.confirm === true ? [] : reasons)], entry: previous ?? null, sha: pr.sourceCommit, mode: snap.mode, ...(choices && input?.confirm !== true ? { choices } : {}), bot: { id: bot.id, name: bot.name, label: snap.reviewLabel || '' } })
+      if (chat?.block) {
+        const chatChoices = [
+          ...(chat.block === 'previous_conflict' ? [{ chat: 'keep_first', label: '確認採用第一個結果並接續', hint: '你已在審核 Chat 看過前次審核（請求 ' + (chat.previousRequestId || '') + '）的不一致結果：採用它的第一個最終結果（後續結果保留在歷程），再接續原審核 Chat 送出這次審核' }] : []),
+          { chat: 'new', label: '建立新 Chat 並送審', hint: '不接續原審核 Chat，另外建立新的審核 Chat；原 Chat 與其紀錄保留不變', token: planToken({ kind: 'new', reason: 'user_new' }) },
+        ]
+        return { ...confirmView([chat.note]), chat: { action: 'block', ...chat }, chatChoices }
+      }
+      // v0.9.1 pre-send confirmation of the review chat (merged with every other question above, one block, one answer):
+      // - a new chat for any reason but the first review of this PR by this Bot: shown with its reason, confirmed first;
+      // - a chat whose Model / Effort cannot be proven: the person chooses 接續原 Chat or 建立新 Chat;
+      // - a continuation needs no question of its own (it is only named when the block is shown anyway).
+      // The answer carries the plan's token: a plan that changed since (another chat, another reason) is asked again,
+      // and the task keeps the plan as `chatExpect`, checked once more right before the first side effect.
+      const action: 'reuse' | 'new' | 'ask' | '' = !chat ? '' : chat.ask ? 'ask' : chat.reuse ? 'reuse' : 'new'
+      const hadReview = !!previous || reviewedBefore || !!basis
+      // Reasons that do not by themselves mean an earlier chat exists ask only when this Bot reviewed the PR before. An
+      // environment that cannot continue any chat (a JSON history, a PR without full identity, an Orca without
+      // `bot chats --all`) creates a new chat every time, as v0.8.7 did: never asked on every review, only named.
+      const SYSTEMIC = ['no_store', 'identity_incomplete', 'cli_no_all'], needsPrior = ['user_new', 'store_error'].includes(chat?.reason)
+      const confirmNew = action === 'new' && chat.reason !== 'first' && !SYSTEMIC.includes(chat.reason) && (!needsPrior || !!chat.hadChat || hadReview)
+      const token = action === 'reuse' ? planToken({ kind: 'reuse', chatId: chat.chatId }) : action === 'new' ? planToken({ kind: 'new', reason: chat.reason }) : ''
+      const chatView = !action ? null : { action, reason: chat.reason || '', why: chat.why || chat.note || '', note: chat.note || '', count: chat.count ?? 0, limit: chat.limit ?? 0, chatId: chat.chatId || '', confirmNew, token,
+        ...(action === 'ask' ? { reuseToken: planToken({ kind: 'reuse', chatId: chat.chatId }), newToken: planToken({ kind: 'new', reason: 'user_new' }) } : {}) }
+      const answered = typeof input?.chatToken === 'string' && input.chatToken !== '' ? String(input.chatToken) : ''
+      const stale = !!answered && answered !== token
+      const needChat = action === 'ask' || confirmNew || chatPolicy === 'reuse'
+      // 'ask' has no plan of its own until the person answers (the answer comes back as policy 'reuse' or 'new'): always asked.
+      if ((reasons.length && input?.confirm !== true) || action === 'ask' || (needChat && answered !== token) || stale) {
+        const changed = stale ? ['送出前確認的審核 Chat 安排已變更（' + (action === 'reuse' ? '現在會接續原審核 Chat（第 ' + chatView!.count + ' 次）' : action === 'new' ? '現在需要建立新 Chat' : '需要重新選擇') + '），原確認不沿用，請重新確認。'] : []
+        return { ...confirmView(changed), ...(chatView ? { chat: chatView } : {}), ...(action === 'ask' ? { chatChoices: [
+          { chat: 'reuse', label: '接續原 Chat 並送審', hint: '沿用原審核 Chat 的對話脈絡與它的 Model／Effort', token: chatView!.reuseToken },
+          { chat: 'new', label: '建立新 Chat 並送審', hint: '依目前設定建立新的審核 Chat；原 Chat 與歷程保留', token: chatView!.newToken },
+        ] } : {}) }
+      }
       if (choices) return refuse('basis_required', '請先選擇要接續複審或建立新審核。未送出。')
       // v0.8.0 the Skill reminder comes after every other question: what the person answers here is the last step before the task is queued.
       const gate = await skillStep(bot, snap.reviewLabel || '', input?.skill)
@@ -772,6 +879,8 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       const task: CliTask = { comm: 2, requestId: randomUUID(), prKey: pr.key, prId: pr.id, prUrl: pr.web, sha: pr.sourceCommit, ...(pr.targetCommit ? { targetSha: pr.targetCommit } : {}),
         collection: getBase(), ...(UUID.test(pr.collection) ? { collectionId: pr.collection } : {}), projectId: pr.projectId, repositoryId: pr.repoId,
         botId: bot.id, botName: bot.name, mode: snap.mode, snapshot: { ...snap, botName: bot.name }, reviewKind, reviewCheck, ...(basis && reviewKind !== 'initial' ? { basis } : {}),
+        chatPolicy, briefRev: 2,...(action === 'reuse' ? { chatExpect: { kind: 'reuse', chatId: chat.chatId } } : action === 'new' ? { chatExpect: { kind: 'new', reason: chat.reason } } : {}),
+        ...(snap.mode === 'home' ? { homeReport: await homeReportOn() } : {}),
         state: 'queued', task: 'queued', seq: 0, at, updatedAt: at, chatMode: 'review', attempts: { launch: 0, send: 0, errors: 0, reads: 0, sendChecks: 0 } }
       let entry: any
       try { entry = await engine.enqueue(task, { allowConfirmed: input?.confirm === true && reasons.length > 0 }) }
@@ -783,12 +892,13 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
         if (!entry || !PRE_SEND.includes(entry.task)) break
         await sleep(500)
       }
-      return { state: entry.state, entry: (await ledger())[pr.key]?.requestId === entry.requestId ? (await ledger())[pr.key] : entry, sha: pr.sourceCommit, ...(gate.note ? { skillNote: gate.note } : {}) }
+      return { state: entry.state, entry: (await ledger())[pr.key]?.requestId === entry.requestId ? (await ledger())[pr.key] : entry, sha: pr.sourceCommit, ...(gate.note ? { skillNote: gate.note } : {}), ...(chat ? { chat } : {}), ...(kept?.changed ? { keptFirst: kept.previousRequestId } : {}) }
     } catch (e: any) {
       return { state: 'error', error: e?.dispatchError ?? errorOf(e) }
     } finally { sendingKeys.delete(key) }
   })
 
+  const homeReportOn = async () => { try { return reuseSettingsOf(await settings.get(REUSE_SETTING)).homeReport } catch { return false } }
   // ---- v0.8.0 first-send Skill reminder -------------------------------------------------------------------------------
   const readSkillPrompts = async () => { try { return skillPromptsOf(await settings.get(SKILL_PROMPTS)) } catch { return skillPromptsOf(null) } }
   /** One answer per Bot, kept: the reminder is never shown again for that Bot (the Skill can still be installed in the settings). */

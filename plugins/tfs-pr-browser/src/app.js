@@ -1,4 +1,4 @@
-import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,groupSortOf,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo,REVIEW_TYPES,skillGuideOf,SKILL_PURPOSE,AUTO_SYNC_PRESETS,intervalLabel,customInterval} from './ui-helpers.js'
+import {activityTitle,activityStatus,createQueryClock,manualCopy,normalizePrefs,groupSortOf,mirrorLegacy,normalizeStatuses,idSet,repoSet,choiceSummary,sameSet,sortOptions,reconcile,relTime,fullTime,prState,botState,shouldPollBot,taskLabel,taskActions,chatInfo,routeText,NEW_CHAT_REASONS,isCliTask,statText,MAX_COLLAPSED,popupPosition,repoShades,dealRepoColors,displayRepoColors,normalizeRepoColors,mergeRepoColors,reviewSummary,reviewLagging,SEVERITIES,renderMarkdown,safeLink,orderByLayout,moveItem,dropIndex,dropOrder,setupComplete,resolveRoute,routeInfo,REVIEW_TYPES,skillGuideOf,SKILL_PURPOSE,AUTO_SYNC_PRESETS,intervalLabel,customInterval,updateCheckPrefsOf} from './ui-helpers.js'
 const $=id=>document.getElementById(id), bridge=orca.plugin
 // v0.6.0: the panel's own settings (prefs, colours, onboarding) live in the data center; the worker reads and writes them.
 const store={get:async key=>{const r=await bridge.request('store.get',{key});return r&&r.value!==undefined?r.value:null},set:(key,value)=>bridge.request('store.set',{key,value})}
@@ -9,6 +9,28 @@ const ALL={id:'',name:'全部建立者',account:''}
 const SCOPE_LABEL={all:'全部 PR',review:'待我審核',mine:'我建立的'},STATUS_LABEL={active:'作用中',completed:'已完成',abandoned:'已放棄',all:'全部狀態'}
 const GROUP_LABEL={tree:'專案 → 存放庫',project:'僅依專案',none:'混合清單'}
 const node=(tag,text,cls)=>{const el=document.createElement(tag);if(text!==undefined&&text!==null)el.textContent=text;if(cls)el.className=cls;return el}
+
+// v0.9.1 every save covers its own section with a "saving" mask until the Worker answers (and the section is read again):
+// nothing in it can be pressed twice, and it stays at least 350 ms so a fast save does not just flicker. Saves in the same
+// section share one mask.
+const SAVE_MASK_MIN=350
+async function withSaveMask(anchor,run,text='儲存中…'){
+  const host=anchor&&anchor.closest?anchor.closest('[data-savehost],details,form,dialog,section')||anchor.parentElement:null
+  if(!host)return run()
+  let mask=host.querySelector(':scope>.savemask')
+  if(!mask){mask=node('div',undefined,'savemask');mask.setAttribute('role','status');mask.append(node('span',undefined,'savespin'),node('span',text,'savetext'));host.append(mask)}
+  mask.querySelector('.savetext').textContent=text
+  host.dataset.saving=String((Number(host.dataset.saving)||0)+1);host.classList.add('saving');host.setAttribute('aria-busy','true')
+  const t0=Date.now()
+  try{return await run()}
+  finally{
+    setTimeout(()=>{
+      const n=(Number(host.dataset.saving)||1)-1
+      if(n>0){host.dataset.saving=String(n);return}
+      delete host.dataset.saving;host.classList.remove('saving');host.removeAttribute('aria-busy');mask.remove()
+    },Math.max(0,SAVE_MASK_MIN-(Date.now()-t0)))
+  }
+}
 const btn=(text,cls,title)=>{const b=node('button',text,'btn '+(cls||''));b.type='button';if(title)b.title=title;return b}
 const reviewText=row=>row.web+' 請審核'
 const shortSha=sha=>sha?sha.slice(0,8):'—'
@@ -105,7 +127,7 @@ function applyPrefsToControls(){
   $('sort').value=prefs.sort;$('groupSort').value=prefs.groupSort;$('pageSize').value=String(prefs.pageSize);$('cacheMode').value=prefs.cacheMode
   collapsed=new Set(prefs.collapsed)
   for(const b of $('viewMode').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.view===prefs.viewMode))
-  paintGroupMenu();paintGroupSort();paintAutoSync()
+  paintGroupMenu();paintGroupSort();paintAutoSync();paintVersionPrefs()
   // Chosen projects and repositories not loaded yet show as "loading" items, so the restored choice is kept.
   fillStatus();fillContext();fillRepos();updateFavorite();updateFilterState()
 }
@@ -200,7 +222,7 @@ async function loadLinks(force=false){
       const fill=()=>{repo.replaceChildren(new Option('選擇 Repository',''));for(const r of rs.repos||[]){if(r.projectId!==project.value)continue;const label=r.name+(row.candidates?.includes(r.id)?'（Remote 候選）':row.suggested?.includes(r.id)?'（同名建議）':'');repo.append(new Option(label,r.id))}}
       project.value=row.link?.tfsProjectId||'';fill();repo.value=row.link?.repoId||'';project.onchange=fill
       const save=btn('儲存關聯','small'),remove=btn('解除','small');remove.disabled=row.state==='unlinked'
-      const change=async(unlink)=>{save.disabled=true;remove.disabled=true;try{await bridge.request('links.set',{projectId:row.id,hostId:row.hostId,tfsProjectId:project.value,repoId:unlink?'':repo.value});await loadLinks()}catch(e){$('linksStatus').textContent='關聯更新失敗：'+e.message}finally{save.disabled=false;remove.disabled=false}}
+      const change=async(unlink)=>{save.disabled=true;remove.disabled=true;try{await withSaveMask(save,async()=>{await bridge.request('links.set',{projectId:row.id,hostId:row.hostId,tfsProjectId:project.value,repoId:unlink?'':repo.value});await loadLinks()})}catch(e){$('linksStatus').textContent='關聯更新失敗：'+e.message}finally{save.disabled=false;remove.disabled=false}}
       save.onclick=()=>{if(!repo.value){$('linksStatus').textContent='請先選擇專案及存放庫。';return}change(false)};remove.onclick=()=>change(true)
       const p=ps.projects?.find(p=>p.id===row.link?.tfsProjectId),r=rs.repos?.find(r=>r.id===row.link?.repoId)
       box.append(node('p',row.link?(p?.name||row.link.tfsProjectId)+' / '+(r?.name||row.link.repoId):'尚未關聯 TFS 存放庫','linksummary ix i-repo'+(row.link?'':' none')))
@@ -289,7 +311,7 @@ async function saveConnectionFrom(k){
   if(connectionConfigured&&base===savedBase)return true
   setConnStatus(k,'busy','正在儲存…')
   try{
-    const r=await bridge.request('connection.save',{base})
+    const r=await withSaveMask($(CONN_FORMS[k].url),()=>bridge.request('connection.save',{base}))
     if(r.configured!==true)throw new Error('請填入有效的 TFS Collection 網址。')
     connectionConfigured=true;savedBase=r.base||base;connectionPending=true
     fillConnection('intro',savedBase);fillConnection('conn',savedBase);$('connectionNotice').hidden=true
@@ -454,7 +476,7 @@ $('wzReloadBots').onclick=async()=>{$('wzReloadBots').disabled=true;try{await lo
 async function finishWizard(withBot){
   const id=withBot?$('wzBot').value:''
   if(id&&id!==botId){
-    try{await bridge.request('bot.select',{botId:id});botId=id;$('bot').value=id;routeRevision++;const b=bots.find(x=>x.id===id);$('botSummary').textContent=b?b.name:'設定 Bot';paintBotState();paintSendButtons();loadComm()}
+    try{await withSaveMask($('wzBot'),()=>bridge.request('bot.select',{botId:id}));botId=id;$('bot').value=id;routeRevision++;const b=bots.find(x=>x.id===id);$('botSummary').textContent=b?b.name:'設定 Bot';paintBotState();paintSendButtons();loadComm()}
     catch(e){$('wzBotStatus').dataset.state='bad';$('wzBotStatus').textContent='未設定 Bot：'+(e.message||'未知錯誤')+'。可再試一次，或按「稍後設定」。';return}
   }
   await completeSetup('wizard');$('search').focus()
@@ -1358,28 +1380,34 @@ function cliTaskLine(row,entry,box,head,bot,hint){
   head.append(node('span','目前任務','aitask-label'),node('span',t.label+'（'+entry.botName+'）','aitask-state rvt-'+TASK_TONE[t.key]),node('span',fullTime(entry.at),'aitask-time'))
   box.append(head)
   const snap=entry.snapshot||{}
-  hint(modeText(entry.mode)+' · '+(entry.reviewKind==='initial'?'審核':'複審')+' · Agent '+(snap.agent||'—')+(entry.mode==='home'?'':' · Model '+(snap.model||'Orca 預設')+(snap.effort?' · Effort '+snap.effort:'')))
+  hint((routeText(entry)||modeText(entry.mode))+' · '+(entry.reviewKind==='initial'?'審核':'複審')+' · Agent '+(snap.agent||'—')+(entry.mode==='home'?'':' · Model '+(snap.model||'Orca 預設')+(snap.effort?' · Effort '+snap.effort:'')))
+  // v0.9.0: continued or new review chat, and why a new one was made (compatibility, the limit, or the person's choice).
+  const ci=chatInfo(entry);if(ci)box.append(node('p',ci,'aitask-hint aitask-chat'+(entry.chatReuse==='new'&&entry.newChatReason&&!['first','user_new'].includes(entry.newChatReason)?' warn':'')))
   if(entry.taskNote)hint(entry.taskNote)
   else if(TASK_HINT[t.key])hint(TASK_HINT[t.key])
   if(t.key==='failed'&&entry.sendState!=='sent')hint('審核內容沒有送出，可再按「送 Bot 審核」。')
   if(bot.newCommit)hint('送出之後 PR 有新的 Commit，需要時可再送一次複審。')
   const acts=taskActions(entry)
-  if(acts.resume||acts.cancel||acts.confirmSend){
+  if(acts.resume||acts.cancel||acts.confirmSend||acts.resolveConflict){
     const bar=node('div',undefined,'row aitask-acts')
     if(acts.confirmSend){
       const y=btn('已送達，接續追蹤','small','你已在 Bot chat 看到這次的審核內容：改以讀取該 Chat 追蹤結果；不會重送');y.onclick=()=>taskAction(row,'dispatch.confirmSend',y,{decision:'sent'})
       const n=btn('確認未送出','small','你已確認 Bot chat 沒有這次的審核內容：結束這個任務，之後可重新送審');n.onclick=()=>taskAction(row,'dispatch.confirmSend',n,{decision:'not_sent'})
       bar.append(y,n)
     }
+    if(acts.resolveConflict){const b=btn(entry.taskCode==='previous_conflict'?'確認採用第一個結果並接續':'確認採用第一個結果','small',entry.taskCode==='previous_conflict'?'你已在審核 Chat 看過前次審核的不一致結果：採用前次的第一個結果（後續結果保留在歷程），再接續原 Chat 送出這次審核':'你已在審核 Chat 看過不一致的結果：採用第一個最終結果，後續結果保留在歷程，不覆蓋');b.onclick=()=>taskAction(row,'dispatch.resolveConflict',b);bar.append(b)}
     if(acts.resume){const b=btn('接續追蹤','small','繼續追蹤同一個審核 Chat 與請求；不會重新建立 Chat 或重送');b.onclick=()=>taskAction(row,'dispatch.resume',b);bar.append(b)}
     if(acts.cancel){const b=btn('取消','small','取消這個尚未送出的請求；之後可再送審（會使用目前設定）');b.onclick=()=>taskAction(row,'dispatch.cancel',b);bar.append(b)}
     box.append(bar)
   }
   const diag=node('details',undefined,'aitask-diag');diag.append(node('summary','診斷資訊'))
   const dl=node('dl',undefined,'diag'),add=(k,v)=>{if(v===undefined||v===null||v==='')return;dl.append(node('dt',k),node('dd',String(v)))}
-  add('外掛請求 ID',entry.requestId);add('狀態',entry.task+(entry.taskCode?'（'+entry.taskCode+'）':''));add('派送方式',modeText(entry.mode))
+  add('外掛請求 ID',entry.requestId);add('狀態',entry.task+(entry.taskCode?'（'+entry.taskCode+'）':''));add('派送方式',routeText(entry)||modeText(entry.mode))
   add('Bot ID',entry.botId);add('Home 工作區',entry.homeWorktreeId);add('建立 Chat 防重編號',entry.operationId);add('審核 Chat',entry.chatId);add('Orca 請求 ID',entry.orcaRequestId)
   add('Home Chat',entry.homeChatId);add('Home Chat 請求 ID',entry.homeRequestId);add('送出狀態',entry.sendState);add('設定版本',snap.rev)
+  if(entry.chatReuse)add('審核 Chat 來源',entry.chatReuse==='reused'?'接續（第 '+(entry.reuseCount||1)+' 次）':'新建'+(entry.newChatReason?'（'+(NEW_CHAT_REASONS[entry.newChatReason]||entry.newChatReason)+'）':''))
+  add('前次請求 ID',entry.previousRequestId);add('指定審核 Chat',entry.continueChatId)
+  if(entry.statusConflict)add('結果衝突','後續不一致結果 '+entry.statusConflict.items.length+' 則'+(entry.statusConflict.resolvedAt?'（已確認採用第一個結果）':'（待確認）'))
   // v0.7.3: the shared Skill as found when the task left the queue (files present ≠ loaded by the AI), and what the Bot reported.
   if(entry.skill)add('共用 Skill',entry.skill.state==='installed'?'已安裝 '+(entry.skill.version||'')+'，Agent 可讀取'+(entry.skill.agents?'（'+entry.skill.agents+'）':'')+'；精簡審核內容（是否實際載入以 Bot 回報為準）':'完整審核內容（'+(entry.skill.reason||{agent_unreachable:'Agent 讀不到 Skill',agent_unknown:'Agent 未確認'}[entry.skill.status]||entry.skill.status||'無法確認')+'）')
   add('Bot 回報',[entry.skillReported,entry.reviewType&&'審核類型 '+entry.reviewType].filter(Boolean).join(' · '))
@@ -1395,7 +1423,7 @@ function cliTaskLine(row,entry,box,head,bot,hint){
 }
 async function taskAction(row,name,el,extra){
   el.disabled=true
-  try{const r=await bridge.request(name,{key:row.key,...(extra||{})});if(!r||!r.ok)toast(r?.message||'無法執行');else toast(name==='dispatch.resume'?'已接續追蹤同一個審核 Chat。':name==='dispatch.confirmSend'?(extra&&extra.decision==='sent'?'已改以讀取 Chat 追蹤，不會重送。':'已結束這個任務，可重新送審。'):'已取消，未送出。')}
+  try{const r=await bridge.request(name,{key:row.key,...(extra||{})});if(!r||!r.ok)toast(r?.message||'無法執行');else toast(name==='dispatch.resolveConflict'?(r.task&&r.task.task==='queued'?'已確認前次結果，這次審核重新排隊並接續原 Chat。':'已確認採用第一個結果；後續結果保留在歷程。'):name==='dispatch.resume'?'已接續追蹤同一個審核 Chat。':name==='dispatch.confirmSend'?(extra&&extra.decision==='sent'?'已改以讀取 Chat 追蹤，不會重送。':'已結束這個任務，可重新送審。'):'已取消，未送出。')}
   catch(e){toast(e.message)}
   el.disabled=false;loadDispatch(lastPage?lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key):[row.key],true)
 }
@@ -1513,7 +1541,7 @@ function detailSections(){
   const {replies:_r,...entrySig}=entry||{}
   const route=routeOfRow(row)
   const target=sendTarget(row)
-  add('ai',[route,target.botId,target.manual,profiles.length,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
+  add('ai',[route,target.botId,target.manual,newChatPicks.has(row.key),profiles.length,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
     const card=node('div',undefined,'aicard rv-result ai-'+sum.key)
     card.append(...reviewResultView(sum,{expanded:ui.issues.has('current'),limit:10,focusKey:'issues-current',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'current','issues-current')}))
     if(prevSum){
@@ -1538,6 +1566,8 @@ function detailSections(){
       const back=btn('恢復預設','small link');back.onclick=()=>setPick(row,'');l2.append(back)
       rl.append(l2)
     }
+    // v0.9.0: by default a re-review continues the review chat this Bot used for this PR; this asks for a new one once.
+    if(row.status==='active'&&target.botId){const l4=node('label',undefined,'drline newchat'),cb=document.createElement('input');cb.type='checkbox';cb.checked=newChatPicks.has(row.key);cb.onchange=()=>{if(cb.checked)newChatPicks.add(row.key);else newChatPicks.delete(row.key);renderDetail()};l4.title='預設接續這個 PR 由同一個 Bot 審核的原審核 Chat（保留前次脈絡）；勾選後，下一次送審改為建立新的審核 Chat。';l4.append(cb,node('span','下次送審建立新 Chat（不接續原審核 Chat）'));rl.append(l4)}
     if(entry&&taskRunning(entry)){const l3=node('p',undefined,'drline');l3.append(icon('clock'),node('span','執行中：','droutek'),node('strong',entry.botName||'Bot','droutename'));const sp=entry.snapshot;if(sp?.reviewLabel)l3.append(node('span',sp.reviewLabel,'bptag t'));if(entry.mode)l3.append(node('span',modeText(entry.mode)+(sp?.routeSource==='manual'?' · 本次指定':''),'droutesrc'));rl.append(l3)}
     rl.title=route.title+'\n「預設審核 Bot」來自目前設定；上方的審核結果與歷程顯示實際審核的 Bot。';card.append(rl)
     const box=dispatchBox(row,false,true,true);if(box)card.append(box)
@@ -1710,8 +1740,11 @@ function historyEntry(v,row){
     // v0.8.0: what the worker recorded for the task (configured values); older records show what is known only.
     fact(dl,'審核 Bot',(v.botKnown?(v.botName||'（名稱未記錄）'):'未知 Bot')+(v.botId?'（'+String(v.botId).slice(0,8)+'…）':''))
     fact(dl,'審核類型',v.scopeLabel||(v.legacy?'舊版歷程（未分類）':'未分類'));fact(dl,'審核／複審',v.reviewKind?({initial:'首次審核',rereview:'複審',repeat:'重新審核相同版本'}[v.reviewKind]||v.reviewKind):'未記錄')
-    if(v.comm===2){fact(dl,'派送方式',modeText(v.dispatchMode));fact(dl,'Agent',v.agent||'未記錄');fact(dl,'Model',v.dispatchMode==='home'?'由 Home Chat 決定':v.model||'Orca 預設');fact(dl,'Effort',v.dispatchMode==='home'?'由 Home Chat 決定':v.effort||'Orca 預設');fact(dl,'Bot 來源',{manual:'本次指定',repo:'存放庫預設',project:'專案預設',global:'全域預設'}[v.routeSource]||'未記錄')}
+    if(v.comm===2){const kept=v.dispatchMode==='home'?(v.chatReuse==='reused'?'沿用原審核 Chat 的設定':'由 Home Chat 決定'):'';fact(dl,'派送方式',routeText(v)||modeText(v.dispatchMode));fact(dl,'Agent',v.agent||'未記錄');fact(dl,'Model',kept||v.model||'Orca 預設');fact(dl,'Effort',kept||v.effort||'Orca 預設');fact(dl,'Bot 來源',{manual:'本次指定',repo:'存放庫預設',project:'專案預設',global:'全域預設'}[v.routeSource]||'未記錄')}
     if(v.basisRequestId)fact(dl,'複審依據','請求 '+v.basisRequestId)
+    // v0.9.0: every review keeps its own request, chat and the SHA it reviewed; whether the chat was new or continued.
+    if(v.comm===2){fact(dl,'外掛請求 ID',v.requestId);if(v.chatId)fact(dl,'審核 Chat ID',v.chatId);if(v.chatReuse)fact(dl,'審核 Chat',v.chatReuse==='reused'?'接續原 Chat（第 '+(v.reuseCount||1)+' 次）'+(v.previousRequestId?'，前次請求 '+v.previousRequestId:''):'新建'+(v.newChatReason&&v.newChatReason!=='first'?'（'+(NEW_CHAT_REASONS[v.newChatReason]||v.newChatReason)+'）':''));fact(dl,'審核時 SHA',(v.reviewedSourceSha?'Source '+String(v.reviewedSourceSha).slice(0,10):'Source 未回報')+' · '+(v.reviewedTargetSha?'Target '+String(v.reviewedTargetSha).slice(0,10):'Target 未回報'))}
+    if(v.statusConflict)fact(dl,'結果衝突','收到 '+v.statusConflict.items.length+' 則與第一個結果不一致的最終結果'+(v.statusConflict.resolvedAt?'；已確認採用第一個結果（'+fullTime(v.statusConflict.resolvedAt)+'）':'；需要確認')+'：'+v.statusConflict.items.map(x=>x.phase==='failed'?'無法完成':x.conclusion==='passed'?'通過':'需要修正'+(Number.isInteger(x.issueTotal)?' '+x.issueTotal+' 項':'')).join('、'))
     fact(dl,'完成時間',v.completedAt?fullTime(v.completedAt):v.resultReceivedAt?fullTime(v.resultReceivedAt)+'（收到結果）':'—')
     body.append(dl)
     box.append(body)
@@ -2616,6 +2649,8 @@ let dispatchCfg=null,commCaps=null,commLegacy=null,commTasksInfo=null,commModels
 /** v0.8.0 the associated Bots (worker bot.list), the saved global choice, one-off Bot choices per PR, the Bot being edited. */
 let profiles=[],savedGlobal='',commBotId=''
 const sendPicks=new Map()
+/** v0.9.0 PRs whose next send asks for a new review chat (detail checkbox; never saved, cleared after a send). */
+const newChatPicks=new Set()
 /** v0.8.0 the chosen Bot's own last request of its PR (key -> entry), read with the list records; none when it has none. */
 const pickInfo=new Map()
 const lowId=v=>String(v||'').toLowerCase()
@@ -2649,7 +2684,57 @@ async function loadComm(force=false){
     dispatchCfg=s&&s.ok?s:null;commError=s&&!s.ok?(s.error?.message||'無法讀取派送設定'):''
     commCaps=c?.caps||null;commLegacy=c?.legacy||null;commTasksInfo=c?.tasks||null
   }catch(e){commError='無法讀取派送設定或 Orca CLI 狀態：'+(e.message||'未知錯誤')}
-  paintComm();loadModels();loadSkills()
+  paintComm();loadModels();loadSkills();loadReuse();loadSoulCompat()
+}
+// ---- v0.9.0 chat continuation: the limit (all Bots) and the SOUL.md reminder of the Bot being edited --------------------
+let reuseCfg=null
+async function loadReuse(){try{reuseCfg=await bridge.request('chatReuse.get')}catch{reuseCfg=null}paintReuse()}
+function paintReuse(){
+  const el=$('reuseLimit');if(!el)return
+  if(!el.dataset.touched)el.value=reuseCfg&&Number.isInteger(reuseCfg.limit)?String(reuseCfg.limit):''
+  el.disabled=!reuseCfg||reuseCfg.ok===false
+  const v=el.value.trim(),n=Number(v),valid=v!==''&&Number.isInteger(n)&&n>=0&&n<=(reuseCfg?.max||100)
+  $('reuseSave').disabled=!reuseCfg||!valid||n===reuseCfg.limit
+  if(!valid&&v!=='')$('reuseStatus').textContent='請填 0–'+(reuseCfg?.max||100)+' 的整數（0 代表不限制）'
+  else if($('reuseStatus').dataset.kind!=='saved')$('reuseStatus').textContent=reuseCfg&&reuseCfg.ok===false?'無法讀取設定':reuseCfg?(reuseCfg.limit===0?'目前：不限制':'目前：'+reuseCfg.limit+' 次'):''
+  // v0.9.1 reopen the tab of a continued chat (on by default) and the Home Chat completion report (off by default).
+  const off=!reuseCfg||reuseCfg.ok===false
+  $('reuseReopen').checked=reuseCfg?reuseCfg.reopenTab!==false:true;$('reuseReopen').disabled=off
+  $('reuseHomeReport').checked=!!(reuseCfg&&reuseCfg.homeReport);$('reuseHomeReport').disabled=off
+  paintHomeScope()
+}
+// v0.9.1 the Home Chat report works only for Bots dispatched through Home Chat: say whether it applies to the Bot being edited.
+function paintHomeScope(){
+  const el=$('homeReportScope');if(!el)return
+  if(!commBotId||!dispatchCfg){el.hidden=true;el.textContent='';return}
+  const name='「'+botName(commBotId)+'」',saved=dispatchCfg.mode==='home'?'home':'direct',picked=commChoice().mode,pending=picked!==saved
+  const home=picked==='home',on=!!(reuseCfg&&reuseCfg.homeReport)
+  el.hidden=false;el.classList.toggle('warn',!home)
+  el.textContent=home
+    ?(pending?name+'改為 Home Chat 主控尚未儲存；儲存後'+(on?'審核完成會回報它的 Home Chat。':'開啟此設定才會回報它的 Home Chat。'):name+'為 Home Chat 主控：'+(on?'審核完成後會回報它的 Home Chat。':'開啟此設定後，審核完成會回報它的 Home Chat。'))
+    :(pending?name+'改為直接派送尚未儲存；儲存後此設定對它不會作用。':name+'目前為直接派送，此設定對它不會作用；改為 Home Chat 主控並儲存後才會回報。')
+}
+async function saveReuseToggle(field,el,on,offText){
+  el.disabled=true
+  try{const r=await withSaveMask(el,()=>bridge.request('chatReuse.set',{[field]:el.checked}));if(r&&r.ok){reuseCfg={...reuseCfg,...r,ok:true};$('reuseToggleStatus').textContent=el.checked?on:offText}else{el.checked=!el.checked;$('reuseToggleStatus').textContent=r?.error?.message||'未儲存'}}
+  catch(e){el.checked=!el.checked;$('reuseToggleStatus').textContent='未儲存：'+e.message}
+  paintReuse()
+}
+$('reuseReopen').onchange=()=>saveReuseToggle('reopenTab',$('reuseReopen'),'已開啟：接續審核時會重新顯示原審核 Chat 頁籤（不搶焦點）。','已關閉：接續審核在背景進行，不開啟頁籤。')
+$('reuseHomeReport').onchange=()=>saveReuseToggle('homeReport',$('reuseHomeReport'),'已開啟：之後送出的 Home Chat 主控審核，完成後會回報原 Home Chat。','已關閉：不再回報 Home Chat。')
+$('reuseLimit').oninput=()=>{$('reuseLimit').dataset.touched='1';delete $('reuseStatus').dataset.kind;paintReuse()}
+$('reuseSave').onclick=async()=>{
+  const n=Number($('reuseLimit').value.trim());$('reuseSave').disabled=true
+  try{const r=await withSaveMask($('reuseSave'),()=>bridge.request('chatReuse.set',{limit:n}));if(r&&r.ok){reuseCfg={...reuseCfg,limit:r.limit,ok:true};delete $('reuseLimit').dataset.touched;$('reuseStatus').dataset.kind='saved';$('reuseStatus').textContent='已儲存：'+(r.limit===0?'不限制':r.limit+' 次')}else $('reuseStatus').textContent=r?.error?.message||'未儲存'}
+  catch(e){$('reuseStatus').textContent='未儲存：'+e.message}
+  paintReuse()
+}
+/** The reminder when the Bot's SOUL.md still asks for a new chat every time (the plugin never edits SOUL.md). */
+async function loadSoulCompat(){
+  const id=commBotId;if(!id){$('commSoul').hidden=true;return}
+  let r=null;try{r=await bridge.request('bot.soul',{botId:id})}catch{}
+  if(id!==commBotId)return
+  $('commSoul').hidden=!(r&&r.warning);$('commSoulText').textContent=r&&r.warning?r.warning:''
 }
 async function loadModels(){
   if(!commBotId){commModels=null;paintComm();return}
@@ -2679,7 +2764,7 @@ function fillModelSelects(){
 function paintComm(){
   const caps=commCaps,ok=!!caps?.ok,cfg=dispatchCfg
   if(!commBusy){for(const r of document.querySelectorAll('input[name=dispatchMode]'))r.checked=!!cfg&&r.value===(document.querySelector('input[name=dispatchMode]').dataset.touched?commChoice().mode:cfg.mode)}
-  const mode=commChoice().mode
+  const mode=commChoice().mode;paintHomeScope()
   fillModelSelects()
   $('commModelRow').hidden=mode!=='direct';$('commModelHint').hidden=mode!=='direct'
   try{paintCommSkill()}catch{}  // the Skill part of the script may not be initialised yet on the first paint
@@ -2702,7 +2787,7 @@ function paintComm(){
   const dl=$('commTasks');dl.replaceChildren()
   const add=(k,v)=>dl.append(node('dt',k),node('dd',v))
   if(caps)add('Orca CLI',caps.cli?'已找到'+(caps.checkedAt?' · 檢查於 '+fullTime(caps.checkedAt):''):'找不到')
-  if(commTasksInfo){const by=commTasksInfo.byState||{};add('審核任務',commTasksInfo.tasks+' 筆'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':''));add('CLI 呼叫',(commTasksInfo.cli?.calls??0)+' 次 · 失敗 '+(commTasksInfo.cli?.failures??0)+' · 逾時 '+(commTasksInfo.cli?.timeouts??0)+(commTasksInfo.cli?.lastError?' · 最後錯誤 '+commTasksInfo.cli.lastError.code:''))}
+  if(commTasksInfo){const by=commTasksInfo.byState||{};add('審核任務',commTasksInfo.tasks+' 筆'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':''));const rt=commTasksInfo.byRoute||{};if(Object.keys(rt).length)add('派送路徑',Object.entries(rt).map(([k,n])=>(routeText({dispatchRoute:k,dispatchMode:k==='home'?'home':k==='direct'?'direct':''})||k)+' '+n).join('、'));add('CLI 呼叫',(commTasksInfo.cli?.calls??0)+' 次 · 失敗 '+(commTasksInfo.cli?.failures??0)+' · 逾時 '+(commTasksInfo.cli?.timeouts??0)+(commTasksInfo.cli?.lastError?' · 最後錯誤 '+commTasksInfo.cli.lastError.code:''))}
   // The old relay appears only while its own requests still wait.
   const legacy=commLegacy&&commLegacy.pending>0
   $('legacyRelay').hidden=!legacy
@@ -2727,8 +2812,8 @@ $('commSave').onclick=async()=>{
   commBusy=true;paintComm();$('commSaveStatus').textContent='儲存中…'
   const c=commChoice()
   try{
-    const r=await bridge.request('bot.update',{botId:commBotId,rev:dispatchCfg.rev,...c})
-    if(r&&r.ok){$('commSaveStatus').textContent='已儲存。這個 Bot 之後的送審使用新設定；已送出的審核不受影響。';loadBots()}
+    const r=await withSaveMask($('commSave'),async()=>{const r=await bridge.request('bot.update',{botId:commBotId,rev:dispatchCfg.rev,...c});if(r&&r.ok)await loadBots();return r})
+    if(r&&r.ok){$('commSaveStatus').textContent='已儲存。這個 Bot 之後的送審使用新設定；已送出的審核不受影響。'}
     else{$('commSaveStatus').textContent='未儲存：'+(r?.error?.message||'未知錯誤');if(r?.error?.code==='settings_stale')loadComm()}
   }catch(e){$('commSaveStatus').textContent='未儲存：'+(e.message||'未知錯誤')}
   for(const el of [document.querySelector('input[name=dispatchMode]'),$('commModel'),$('commEffort'),$('commType')])delete el.dataset.touched
@@ -2925,8 +3010,10 @@ $('bot').onchange=()=>selectGlobal($('bot').value)
 async function selectGlobal(id){
   if(!id)return
   dispatchNotes.clear()
-  try{const r=await bridge.request('bot.select',{botId:id});if(r&&r.ok===false)toast(r.error?.message||'未變更全域預設 Bot')}catch(e){toast('未變更全域預設 Bot：'+(e.message||'未知錯誤'))}
-  await loadBots()
+  await withSaveMask($('bot'),async()=>{
+    try{const r=await bridge.request('bot.select',{botId:id});if(r&&r.ok===false)toast(r.error?.message||'未變更全域預設 Bot')}catch(e){toast('未變更全域預設 Bot：'+(e.message||'未知錯誤'))}
+    await loadBots()
+  })
   if(lastPage)loadDispatch(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key),true)
 }
 $('relayClose').onclick=async()=>{try{await bridge.request('relay.close')}catch(e){toast('關閉中繼失敗：'+e.message)}refreshRelay()}
@@ -2942,8 +3029,20 @@ function dispatchBox(row,full,noChat=false,notesOnly=false){
     box.classList.add('ask');line('送出前請確認'+(note.bot?'（Bot「'+note.bot.name+'」'+(note.bot.label?' · '+note.bot.label:'')+'）':'')+'：');const ul=node('ul');for(const r of note.reasons)ul.append(node('li',r));box.append(ul)
     const bar=node('div',undefined,'row'),no=btn('取消','small');no.onclick=()=>{dispatchNotes.delete(row.key);repaint(row.key)}
     // v0.8.0 re-review basis: continuing a review of another Bot or another scope is the person's choice (never for a different scope; a legacy record's scope is the person's call, a new review recommended).
-    if(note.choices&&note.choices.length){for(const c of note.choices){const b=btn(c.label,'small'+((c.primary!==undefined?c.primary:c.basis!=='none')?' primary':''),c.hint);b.onclick=()=>sendToBot(row,true,c.basis);bar.append(b)}}
-    else{const yes=btn('仍要送出','small');yes.onclick=()=>sendToBot(row,true);bar.append(yes)}
+    // v0.9.1 the review chat this send would use, in the same block (one confirmation for everything).
+    const ch=note.chat,keep='原審核 Chat 與歷程將保留，但本次不沿用原對話上下文。'
+    const warn=(head,lines)=>{const w=node('div',undefined,'chatwarn');w.setAttribute('role','note');w.append(node('p','⚠ '+head,'chatwarn-head'));for(const l of lines)if(l)w.append(node('p',l));box.append(w)}
+    if(ch&&ch.action==='new'&&ch.confirmNew)warn('本次將建立新的審核 Chat',['原因：'+(ch.why||ch.note||NEW_CHAT_REASONS[ch.reason]||ch.reason),keep])
+    else if(ch&&ch.action==='ask')warn('無法確認能否接續原審核 Chat',['原因：'+(ch.why||ch.note),'請選擇接續原 Chat（沿用原對話與其 Model／Effort），或建立新 Chat（'+keep.replace('。','')+'）。'])
+    else if(ch&&ch.action==='block')warn('原審核 Chat 目前無法接續',[ch.note,'如選擇建立新 Chat：'+keep])
+    else if(ch&&ch.action==='reuse')line('本次將接續原審核 Chat（第 '+(ch.count||1)+' 次接續'+(ch.limit?'，上限 '+ch.limit+' 次':'')+'）。','hint')
+    else if(ch&&ch.action==='new'&&ch.reason&&ch.reason!=='first')line('本次將建立新的審核 Chat（'+(NEW_CHAT_REASONS[ch.reason]||ch.reason)+'）。','hint')
+    const again=()=>sendToBot(row,true,note.basis,undefined,note.chatPick,ch&&ch.token?ch.token:undefined)
+    if(note.choices&&note.choices.length){for(const c of note.choices){const b=btn(c.label,'small'+((c.primary!==undefined?c.primary:c.basis!=='none')?' primary':''),c.hint);b.onclick=()=>sendToBot(row,true,c.basis,undefined,note.chatPick);bar.append(b)}}
+    // v0.9.0 the existing review chat cannot take this review now: a new chat, or wait (nothing is queued).
+    // v0.9.1 also 接續原 Chat / 建立新 Chat when Model / Effort cannot be proven; each choice carries its plan's token.
+    else if(note.chatChoices&&note.chatChoices.length){for(const [i,c] of note.chatChoices.entries()){const b=btn(c.label,'small'+(i===0?' primary':''),c.hint);b.onclick=()=>sendToBot(row,true,note.basis,undefined,c.chat,c.token);bar.append(b)}}
+    else{const yes=btn(ch&&ch.action==='new'&&ch.confirmNew?'建立新 Chat 並送審':ch&&ch.action==='reuse'?'接續原 Chat 並送審':'仍要送出','small primary');yes.onclick=()=>again();bar.append(yes)}
     bar.append(no);box.append(bar);return box
   }
   if(note&&note.kind==='error'){box.classList.add('bad');line('未送出：'+note.message)}
@@ -3000,7 +3099,7 @@ async function loadDispatch(keys,force=false){
   const waiting=[...dispatchInfo.values(),...pickInfo.values()].some(e=>keys.includes(e.prKey)&&(shouldPollBot(e)||reviewLagging(e,reviewInfo.get(e.prKey),rowOf(e.prKey))))
   if(waiting)dispatchTimer=setTimeout(()=>loadDispatch(keys,true),20000)
 }
-async function sendToBot(row,confirm=false,basis,skill){
+async function sendToBot(row,confirm=false,basis,skill,chat,chatToken){
   if(sending.has(row.key))return
   closeSendMenu(false)
   // v0.8.0: the one-off choice or the PR's default Bot; the worker checks it again (association, availability, settings).
@@ -3009,19 +3108,27 @@ async function sendToBot(row,confirm=false,basis,skill){
   if(!t.ok){dispatchNotes.set(row.key,{kind:'error',message:t.problem});repaint(row.key);return}
   sending.add(row.key);dispatchNotes.set(row.key,{kind:'busy'});repaint(row.key)
   let r
-  try{r=await bridge.request('dispatch.send',{key:row.key,botId:t.botId,manual:t.manual,confirm,...(basis?{basis}:{}),...(skill?{skill}:{}),...(t.profile?{settingsRev:t.profile.rev}:{})},{timeoutMs:skill==='install'?900000:240000})}
+  // v0.9.0 `chat`: 'new' = a new review chat (otherwise the PR + Bot's last review chat is continued when it can be).
+  if(!chat&&newChatPicks.has(row.key))chat='new'
+  try{r=await bridge.request('dispatch.send',{key:row.key,botId:t.botId,manual:t.manual,confirm,...(basis?{basis}:{}),...(skill?{skill}:{}),...(chat?{chat}:{}),...(chatToken?{chatToken}:{}),...(t.profile?{settingsRev:t.profile.rev}:{})},{timeoutMs:skill==='install'?900000:240000})}
   catch(e){r={state:'error',error:{message:'沒有收到結果（'+e.message+'）；可能仍在送出，請稍後重新整理或到 Bot chat 確認，不要立即重送。'}}}
   sending.delete(row.key)
   // v0.8.0 the Bot's first send without the Skill: nothing was queued; the person chooses in the reminder (install and
   // continue, the complete brief, or cancel). The same request continues with that choice (one send, never two).
-  if(r&&r.state==='skill'){dispatchNotes.delete(row.key);repaint(row.key);openSkillAsk({row,confirm,basis,bot:r.bot,skill:r.skill,busy:false,failed:r.failed||null,botBusy:r.busy||0});return}
+  if(r&&r.state==='skill'){dispatchNotes.delete(row.key);repaint(row.key);openSkillAsk({row,confirm,basis,chat,chatToken,bot:r.bot,skill:r.skill,busy:false,failed:r.failed||null,botBusy:r.busy||0});return}
   if(skillAsk&&skillAsk.row.key===row.key)closeSkillAsk(false)
   if(r&&r.skillNote)skillNoteToast(t.name,t.botId,r.skillNote)
   if(r&&r.entry)dispatchInfo.set(row.key,r.entry)
   const sent=!!r&&(r.state==='accepted'||r.state==='queued'||r.state==='sending')
   // Sent: the one-off choice ends here (the next request uses the default again). Not sent: kept, to check and retry.
   if(sent&&sendPicks.get(row.key)===t.botId)sendPicks.delete(row.key)
-  if(r&&r.state==='confirm')dispatchNotes.set(row.key,{kind:'confirm',reasons:r.reasons||[],choices:Array.isArray(r.choices)?r.choices:null,bot:r.bot||null})
+  if(sent)newChatPicks.delete(row.key)
+  if(sent&&r.keptFirst)toast('已確認採用前次審核（請求 '+r.keptFirst+'）的第一個結果，這次審核接續原審核 Chat。')
+  // v0.9.1 a new chat is confirmed before sending; only one that needed no confirmation (this environment cannot
+  // continue chats at all: no SQLite history, an incomplete PR identity, an older Orca CLI) is still said at once.
+  if(sent&&r.chat&&r.chat.action==='new'&&!r.chat.confirmNew&&r.chat.reason&&!['first','user_new'].includes(r.chat.reason))toast(r.chat.note||NEW_CHAT_REASONS[r.chat.reason]||r.chat.reason)
+  // The confirmation keeps what this send asked for (the basis and the chat choice), so answering it sends the same request.
+  if(r&&r.state==='confirm')dispatchNotes.set(row.key,{kind:'confirm',reasons:r.reasons||[],choices:Array.isArray(r.choices)?r.choices:null,chatChoices:Array.isArray(r.chatChoices)?r.chatChoices:null,bot:r.bot||null,chat:r.chat&&typeof r.chat==='object'?r.chat:null,basis:basis||undefined,chatPick:chat||undefined})
   else if(r&&(r.state==='error'||r.state==='busy'&&r.error))dispatchNotes.set(row.key,{kind:'error',message:(r.error&&r.error.message)||'未知錯誤'})
   else dispatchNotes.delete(row.key)
   repaint(row.key);refreshRelay()
@@ -3161,7 +3268,7 @@ function closeSkillAsk(restore=true){
 async function answerSkillAsk(choice){
   const a=skillAsk;if(!a||a.busy)return
   a.busy=choice;paintSkillAsk()
-  await sendToBot(a.row,a.confirm,a.basis,choice)
+  await sendToBot(a.row,a.confirm,a.basis,choice,a.chat,a.chatToken)
   // Still this reminder: the send stopped before reaching the worker (its reason is in the PR's note) → show it.
   if(skillAsk===a)closeSkillAsk()
 }
@@ -3217,7 +3324,7 @@ $('linkGo').onclick=async()=>{
   const id=$('linkBot').value;if(!id)return
   $('linkGo').disabled=true;$('linkStatus').textContent='關聯中…'
   try{
-    const r=await bridge.request('bot.link',{botId:id,reviewType:$('linkType').value,customType:$('linkCustom').value.trim(),mode:$('linkMode').value})
+    const r=await withSaveMask($('linkGo'),()=>bridge.request('bot.link',{botId:id,reviewType:$('linkType').value,customType:$('linkCustom').value.trim(),mode:$('linkMode').value}))
     $('linkStatus').textContent=r&&r.ok?'已關聯「'+(r.profile.currentName||r.profile.name)+'」'+(r.global?'，並設為全域預設（目前沒有全域預設）':'')+'。可在下方「派送設定」調整 Model 與 Effort。':'未關聯：'+(r?.error?.message||'未知錯誤')
     if(r&&r.ok){$('linkCustom').value='';await loadBots();mountSkillGuide($('linkSkill'),id,'link')}
   }catch(e){$('linkStatus').textContent='未關聯：'+(e.message||'未知錯誤')}
@@ -3234,7 +3341,7 @@ async function unlinkBot(id,o={}){
   if(!o.resolution&&unlinkArmed!==id){unlinkArmed=id;unlinkPlan=null;renderProfiles();setTimeout(()=>{if(unlinkArmed===id){unlinkArmed='';renderProfiles()}},6000);return}
   unlinkArmed=''
   try{
-    const r=await bridge.request('bot.unlink',{botId:id,...o})
+    const r=await withSaveMask($('linkGo'),()=>bridge.request('bot.unlink',{botId:id,...o}),'解除關聯中…')
     if(r&&r.ok){unlinkPlan=null;$('linkStatus').textContent='';toast('已解除關聯；Orca 的 Bot 與審核歷程都保留。'+(r.moved?'原本使用它的 '+r.moved+' 個地方已'+(r.to?'改指定其他 Bot。':'改為繼承上一層。'):''));await loadBots();loadRouting();return}
     if(r?.error?.code==='bot_in_use'){unlinkPlan={botId:id,refs:r.refs,count:r.count,message:r.error.message};renderProfiles();return}
     unlinkPlan=null;toast('未解除關聯：'+(r?.error?.message||'未知錯誤'))
@@ -3615,7 +3722,7 @@ function routeSelect(level,projectId,repoId,current,inheritText,label){
 }
 async function saveRoute(level,projectId,repoId,value,sel,previous){
   sel.disabled=true;$('routingStatus').textContent='正在儲存…'
-  try{setRouting(await bridge.request('botRouting.set',{level,projectId,repoId,botId:value||null}));$('routingStatus').textContent=value?'已儲存。':'已恢復繼承。'}
+  try{setRouting(await withSaveMask(sel,()=>bridge.request('botRouting.set',{level,projectId,repoId,botId:value||null})));$('routingStatus').textContent=value?'已儲存。':'已恢復繼承。'}
   catch(e){sel.value=previous||'';$('routingStatus').textContent='未儲存：'+(e.message||'未知錯誤')}
   finally{sel.disabled=!botsKnown()}
 }
@@ -3807,4 +3914,76 @@ async function start(){
   schedule(true)
   if(connectionConfigured&&(prefs.projects.length||prefs.repos.length))loadRepos()
 }
+// ---- v0.9.1 published-update check: the list's 「有新版本」 hint and 設定 → 更新紀錄 → 外掛版本與更新 --------------------
+// The worker checks in the background (update-check.ts) and posts each change; the panel only shows it. Choices are
+// personal preferences (prefs.updateCheck); what was found and notified stays in the worker's local storage.
+var verView=null
+const verTime=ms=>ms>0?fullTime(new Date(ms).toISOString()):'—'
+function verStatusLine(v){
+  if(!v)return '讀取中…'
+  if(v.checking)return '檢查中…'
+  if(v.hasUpdate)return '有新版本'+(v.lastFailed?'（最近一次檢查失敗：'+(v.lastError?.message||'')+'；顯示上次成功的結果）':'')
+  if(v.needsOrca)return 'v'+v.latest+' 已發布，但需要 Orca '+v.minimumOrca+' 以上（目前 '+(v.orcaVersion||'未知')+'），請先更新 Orca'
+  if(v.lastFailed)return '檢查失敗：'+(v.lastError?.message||'未知原因')+(v.latest?'（顯示上次成功的結果）':'')
+  if(v.ahead)return '已是最新版（目前安裝版本比正式發布的 v'+v.latest+' 新）'
+  return v.statusText||'—'
+}
+function paintVersion(){
+  const v=verView,chip=$('updateChip')
+  chip.hidden=!(v&&v.hasUpdate)
+  if(v&&v.hasUpdate){const tip='有新版本：v'+v.latest+'（目前安裝 v'+v.installed+'）';chip.title=tip;chip.setAttribute('aria-label',tip);$('updatePopInstalled').textContent='v'+v.installed;$('updatePopLatest').textContent='v'+v.latest}
+  else closeUpdatePop(false)
+  $('verInstalled').textContent=v?'v'+v.installed:'—'
+  $('verLatest').textContent=v&&v.latest?'v'+v.latest:'—'
+  $('verStatusText').textContent=verStatusLine(v)
+  $('verLastOk').textContent=v?verTime(v.lastSuccessAt):'—'
+  $('verNext').textContent=!v?'—':!v.prefs?.enabled?'已關閉自動檢查':v.checking?'檢查中…':verTime(v.nextAt)
+  const state=!v?'none':v.checking?'busy':v.hasUpdate?'warn':v.lastFailed?'bad':v.latest?'ok':'none'
+  setCardState('verState',state,!v?'—':v.checking?'檢查中':v.hasUpdate?'有新版本':v.lastFailed?'檢查失敗':v.latest?'已是最新版':v.statusText||'尚未檢查')
+  $('verCheckNow').disabled=!!(v&&v.checking)
+  if(v&&v.notifyUnavailable&&prefs.updateCheck?.notify)$('verMsg').textContent='無法顯示 ORCA 通知（'+v.notifyUnavailable+'）；清單上的「有新版本」提示照常顯示。'
+}
+function paintVersionPrefs(){
+  const u=updateCheckPrefsOf(prefs.updateCheck)
+  $('verEnabled').checked=u.enabled;$('verNotify').checked=u.notify;$('verInterval').value=String(u.intervalMin)
+  $('verInterval').disabled=!u.enabled;$('verSub').classList.toggle('off',!u.enabled)
+}
+function saveVersionPrefs(patch,msg){prefs.updateCheck={...updateCheckPrefsOf(prefs.updateCheck),...patch};savePrefs();paintVersionPrefs();$('verMsg').textContent=msg;setTimeout(loadVersion,900)}
+async function loadVersion(){try{const v=await bridge.request('updateCheck.status');if(v&&v.installed)verView=v}catch{}paintVersion()}
+bridge.on('updateCheck.changed',v=>{if(v&&v.installed){verView=v;paintVersion()}})
+$('verEnabled').onchange=()=>saveVersionPrefs({enabled:$('verEnabled').checked},$('verEnabled').checked?'已開啟自動檢查新版本。':'已關閉自動檢查；仍可按「立即檢查」。')
+$('verNotify').onchange=()=>saveVersionPrefs({notify:$('verNotify').checked},$('verNotify').checked?'已開啟新版本通知（每個版本只通知一次）。':'已關閉新版本通知；清單上的提示照常顯示。')
+$('verInterval').onchange=()=>saveVersionPrefs({intervalMin:Number($('verInterval').value)},'已儲存檢查頻率。')
+$('verCheckNow').onclick=async()=>{
+  $('verCheckNow').disabled=true;$('verMsg').textContent='檢查中…';if(verView)verView={...verView,checking:true};paintVersion()
+  try{const v=await bridge.request('updateCheck.now',undefined,{timeoutMs:60000});if(!v||!v.installed)throw new Error('沒有收到結果');verView=v;$('verMsg').textContent=verView.lastFailed&&verView.lastAttemptAt>=verView.lastSuccessAt?'檢查失敗：'+(verView.lastError?.message||'未知原因'):verView.hasUpdate?'有新版本 v'+verView.latest+'。':'檢查完成：'+verStatusLine(verView)}
+  catch(e){$('verMsg').textContent='檢查失敗：'+e.message;loadVersion()}
+  paintVersion()
+}
+const verChangelog=()=>openUrl(verView?.changelog||$('fullChangelog').href,'更新資訊')
+$('verInfo').onclick=verChangelog
+$('verManage').onclick=()=>{$('verManageHint').hidden=false;$('verManageHint').scrollIntoView({block:'nearest'})}
+$('verRepo').onclick=e=>{e.preventDefault();openUrl(verView?.pluginUrl||$('verRepo').href,'外掛頁面')}
+let updatePopFocus=null
+function openUpdatePop(){
+  const pop=$('updatePop'),chip=$('updateChip');if(chip.hidden)return
+  updatePopFocus=document.activeElement;pop.hidden=false;chip.setAttribute('aria-expanded','true')
+  const top=chip.closest('.top'),w=pop.offsetWidth,max=Math.max(0,top.clientWidth-w-4)
+  pop.style.left=Math.min(Math.max(0,chip.offsetLeft+chip.offsetWidth-w),max)+'px';pop.style.top=(chip.offsetTop+chip.offsetHeight+4)+'px'
+  $('updatePopInfo').focus()
+}
+function closeUpdatePop(restore=true){
+  const pop=$('updatePop');if(pop.hidden)return
+  pop.hidden=true;$('updateChip').setAttribute('aria-expanded','false')
+  if(restore&&updatePopFocus&&document.contains(updatePopFocus))updatePopFocus.focus()
+  updatePopFocus=null
+}
+$('updateChip').onclick=e=>{e.stopPropagation();if($('updatePop').hidden)openUpdatePop();else closeUpdatePop()}
+$('updatePop').onclick=e=>e.stopPropagation()
+$('updatePop').addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();closeUpdatePop()}})
+document.addEventListener('click',()=>closeUpdatePop(false))
+$('updatePopClose').onclick=()=>closeUpdatePop()
+$('updatePopInfo').onclick=()=>{closeUpdatePop(false);verChangelog()}
+$('updatePopSettings').onclick=()=>{closeUpdatePop(false);showManagement('whatsNewPanel');$('versionCheck').scrollIntoView({block:'nearest'})}
+paintVersionPrefs();loadVersion()
 start()

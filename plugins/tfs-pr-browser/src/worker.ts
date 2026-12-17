@@ -1,4 +1,5 @@
 import { createWhatsNew } from './whats-new'
+import { createUpdateChecker, updatePrefsOf, UPDATE_DEFAULTS, type UpdatePrefs } from './update-check'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { writeClipboard, writeSettingsExport, writeSoulTemplate, writeSkillSnippet } from './clipboard'
 import { registerBotDispatch } from './bot-dispatch'
@@ -25,7 +26,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.8.7'
+export const VERSION = '0.9.1'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -33,6 +34,7 @@ const timers: ReturnType<typeof setInterval>[] = []
 let stopReviewCounter: (() => void) | undefined
 let stopTasks: (() => void) | undefined
 let stopAutoSync: (() => void) | undefined
+let stopUpdates: (() => void) | undefined
 /** v0.8.4: the auto sync's last success and the status-bar counts (no PR data), kept in Orca storage across restarts. */
 export const AUTO_RUNTIME_KEY = 'autoSync.runtime'
 
@@ -140,7 +142,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   timers.push(setInterval(() => { void reviewCounter.rotate() }, 4000))
   // v0.8.4: the auto sync settings are part of the personal preferences (saved, exported and imported with them).
-  const loadPrefs = async () => { try { const p: any = await store.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)); autoPrefs = autoSyncOf(p?.autoSync); autoSync.configure(autoPrefs) } catch {} }
+  // v0.9.1 new release check (update-check.ts): its three choices are personal preferences (prefs.updateCheck).
+  let updatePrefs: UpdatePrefs = { ...UPDATE_DEFAULTS }
+  const updates = createUpdateChecker({
+    installed: VERSION, storage: orca.storage, prefs: () => updatePrefs, log: m => orca.log(m),
+    orcaVersion: async () => { try { return (await orcaCli.capabilities()).version || '' } catch { return '' } },
+    notify: async (title, body) => await orca.host.call('notifications.show', { title, body }) as { delivered: boolean },
+    notifyUnavailable: () => notifyUnavailable() ? UNAVAILABLE_TEXT[notifyUnavailable()] : '',
+    changed: view => { try { orca.panels.post('updateCheck.changed', JSON.parse(JSON.stringify(view))) } catch {} },
+  })
+  stopUpdates = () => updates.stop()
+  const loadPrefs = async () => {
+    try {
+      const p: any = await store.get(PREFS); engine.setMode(cacheModeOf(p?.cacheMode)); autoPrefs = autoSyncOf(p?.autoSync); autoSync.configure(autoPrefs)
+      const prev = updatePrefs; updatePrefs = updatePrefsOf(p?.updateCheck); updates.configure(prev)
+    } catch {}
+  }
   void loadPrefs()
   void (async () => {
     await ready; await loadPrefs()
@@ -151,6 +168,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (lastSuccessAt && saved.counts) { restoredAt = lastSuccessAt; reviewCounter.restore(saved.counts) }
     autoSync.start({ lastSuccessAt, firstDelayMs: 1500 })
     reviewCounter.repaint()
+    // Orca start or the plugin enabled: one check soon, then every interval (no panel needed).
+    void updates.start()
   })()
   store.onDidChange(({ key }) => { if (key === PREFS) void loadPrefs(); else if (key === LAYOUT_KEY && !layout.ready) void layout.load() })
   void (async () => { for (const key of LEGACY_KEYS) try { if (await orca.storage.get(key) !== null) await orca.storage.delete(key) } catch {} })()
@@ -449,6 +468,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('updates.open', async () => whatsNew.open())
   orca.panels.handle('updates.present', async () => whatsNew.present())
   orca.panels.handle('updates.dismiss', async () => whatsNew.dismiss())
+  // v0.9.1 the new release check (before an update; the notice above is after one).
+  orca.panels.handle('updateCheck.status', async () => JSON.parse(JSON.stringify(await updates.status())))
+  orca.panels.handle('updateCheck.now', async () => JSON.parse(JSON.stringify(await updates.checkNow())))
   orca.panels.handle('store.get', async (input: any) => ({ value: await store.get(panelKey(input)) }))
   orca.panels.handle('store.set', async (input: any) => { const key = panelKey(input); if (key === PREFS) await whatsNew.savePrefs(input?.value); else await store.set(key, input?.value ?? null); return { ok: true } })
   /** Why the data center may not switch now (''): every writer of the review history must be stopped. */
@@ -557,4 +579,4 @@ export default function activate(orca: OrcaWorkerApi): void {
   const first = setTimeout(cleanup, 30000)
   for (const t of [...timers, first]) (t as any).unref?.()
 }
-export function deactivate() { stopAutoSync?.(); stopAutoSync = undefined; stopReviewCounter?.(); stopReviewCounter = undefined; stopTasks?.(); stopTasks = undefined; for (const t of timers.splice(0)) clearInterval(t) }
+export function deactivate() { stopUpdates?.(); stopUpdates = undefined; stopAutoSync?.(); stopAutoSync = undefined; stopReviewCounter?.(); stopReviewCounter = undefined; stopTasks?.(); stopTasks = undefined; for (const t of timers.splice(0)) clearInterval(t) }

@@ -9,7 +9,7 @@ export const HOME_B = 'folder:e541dd01-0000-4000-8000-000000000001'
 let seq = 0
 const uuid = () => { seq++; const h = seq.toString(16).padStart(12, '0'); return 'aaaa' + h.slice(0, 4) + '-0000-4000-8000-' + h }
 
-type Chat = { id: string; botId: string; worktreeId: string; home: boolean; title: string; entries: { kind: string; role: string; text: string }[]; state: 'done' | 'working'; closed: boolean; agent: string; model?: string; effort?: string
+type Chat = { id: string; botId: string; worktreeId: string; home: boolean; title: string; entries: { kind: string; role: string; text: string; pending?: boolean }[]; state: 'done' | 'working' | 'waiting' | 'blocked'; closed: boolean; agent: string; model?: string; effort?: string
   /** Entries Orca accepted but `agent read` does not show yet, each with the reads left before it shows (-1 = never). */
   hidden?: { entry: { kind: string; role: string; text: string }; reads: number; at: number }[] }
 type Req = { id: string; sessionId: string; text: string; status: 'running' | 'done'; outcome: 'success' | 'failure'; forgotten?: boolean }
@@ -34,7 +34,11 @@ export function fakeOrca() {
     showThrow: 0, readNoState: false,
     /** `agent wait` answers without orcaSessionId (Orca gives no request ↔ chat link). */
     waitNoSession: false,
+    /** v0.9.0 `agent wait` reports this turn kind ('shared': merged into another request's turn, e.g. after a restart). */
+    waitTurn: '' as string,
     capabilities: null as Partial<Capabilities> | null,
+    /** v0.9.1 `bot chats open` (without --focus) throws this many times. */
+    openThrow: 0,
   }
   /** Called with each brief that reaches a review chat; tests reply through it (default: nothing). */
   let onBrief: ((chat: Chat, req: Req) => void) | null = null
@@ -48,7 +52,8 @@ export function fakeOrca() {
     capabilities: async () => ({ ok: opVerified !== false, cli: true, version: '1.4.305', recommended: '1.4.305', belowRecommended: false, features: {} as any, missing: [], checkedAt: '', message: opVerified === false ? 'op' : '', operationIdVerified: opVerified, ...(faults.capabilities || {}) }) as Capabilities,
     verifyOperationId: (a: string, b: string) => { const ok = a === b; if (opVerified !== false) opVerified = ok; return ok },
     bots: async () => { calls.push({ cmd: 'bot list', args: null }); if (faults.botsThrow) throw new CliError('Orca CLI 逾時：bot list', 'timeout'); return bots.map(b => ({ ...b })) },
-    botChats: async (botId: string) => { calls.push({ cmd: 'bot chats', args: botId }); const b = bots.find(x => x.id === botId); if (!b) throw new CliError('No bot named ' + botId, 'invalid_argument'); return { bot: b.name, chats: [...chats.values()].filter(c => c.botId === botId && !c.closed).map(c => ({ id: c.id, title: c.title, home: c.home, closed: c.closed, at: 0 })) } },
+    // v0.9.0: closed chats only with `all` (bot chats --all), as Orca 1.4.311 does.
+    botChats: async (botId: string, all = false) => { calls.push({ cmd: 'bot chats', args: botId, ...(all ? { all: true } : {}) } as any); const b = bots.find(x => x.id === botId); if (!b) throw new CliError('No bot named ' + botId, 'invalid_argument'); return { bot: b.name, chats: [...chats.values()].filter(c => c.botId === botId && (all || !c.closed)).map(c => ({ id: c.id, title: c.title, home: c.home, closed: c.closed, at: 0 })) } },
     worktrees: async () => ({ list: homes.map(h => ({ ...h })), truncated: false }),
     launch: async (o: any) => {
       calls.push({ cmd: 'launch', args: o })
@@ -72,7 +77,8 @@ export function fakeOrca() {
       if (faults.sendLostBefore) { faults.sendLostBefore--; throw new CliError('Orca CLI 逾時：agent send', 'timeout') }
       if (faults.sendRefused) { faults.sendRefused--; return { ok: false, error: { code: faults.sendRefusedCode, message: 'not taken', data: { effectsApplied: false } } } }
       const r: Req = { id: uuid(), sessionId, text, status: 'running', outcome: 'success' }
-      reqs.set(r.id, r); c.state = 'working'
+      // Sending to a closed chat reopens it (PoC 10b).
+      reqs.set(r.id, r); c.state = 'working'; c.closed = false
       if (faults.sendHiddenReads) { (c.hidden ||= []).push({ entry: { kind: 'message', role: 'user', text }, reads: faults.sendHiddenReads, at: c.entries.length }); faults.sendHiddenReads = 0 } else c.entries.push({ kind: 'message', role: 'user', text })
       onBrief?.(c, r)
       if (faults.sendLost) { faults.sendLost--; throw new CliError('Orca CLI 逾時：agent send', 'timeout') }
@@ -84,7 +90,7 @@ export function fakeOrca() {
       const r = reqs.get(requestId)
       if (!r || r.forgotten || faults.waitUnproven) return { ok: true, status: 'unproven', outcome: '', turn: '', reason: 'receipt_unavailable', sessionId: '' }
       const sid = faults.waitNoSession ? '' : r.sessionId
-      return r.status === 'running' ? { ok: true, status: 'timed_out', outcome: '', turn: '', reason: 'turn_running', sessionId: sid } : { ok: true, status: 'done', outcome: r.outcome, turn: 'own', reason: '', sessionId: sid }
+      return r.status === 'running' ? { ok: true, status: 'timed_out', outcome: '', turn: '', reason: 'turn_running', sessionId: sid } : { ok: true, status: 'done', outcome: r.outcome, turn: faults.waitTurn || 'own', reason: '', sessionId: sid }
     },
     read: async (sessionId: string, limit = 20) => {
       calls.push({ cmd: 'read', args: { sessionId, limit } })
@@ -101,6 +107,8 @@ export function fakeOrca() {
     models: async (agent: string) => agent === 'claude' ? [{ id: 'claude-opus-5-5', label: 'Opus', isDefault: true, efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' }, { id: 'claude-sonnet-5-5', label: 'Sonnet', isDefault: false, efforts: ['low', 'medium'], defaultEffort: 'medium' }] : [{ id: 'gpt-6', label: 'GPT', isDefault: true, efforts: [], defaultEffort: '' }],
     rename: async (sessionId: string, name: string) => { const c = chats.get(sessionId); if (c) c.title = name; return !!c },
     openChat: async () => ({}),
+    // v0.9.1 `bot chats open <id> --bot <bot>` without --focus: shows a closed chat again in its own tab, never focused.
+    openChatQuiet: async (botId: string, chatId: string) => { calls.push({ cmd: 'open', args: { botId, chatId } }); if (faults.openThrow) { faults.openThrow--; throw new CliError('Orca CLI 逾時：bot chats open', 'timeout') } const c = chats.get(chatId); if (!c) throw new CliError('No chat ' + chatId, 'invalid_argument'); c.closed = false; return { sessionId: chatId, focused: false } },
   } as unknown as OrcaCli
   /** The Bot finishes the turn of this request, optionally answering with `text` first. */
   const answer = (req: Req | string, text?: string, outcome: 'success' | 'failure' = 'success') => {
@@ -109,15 +117,29 @@ export function fakeOrca() {
     if (outcome === 'failure') c.entries.push({ kind: 'error', role: '', text: 'Claude couldn\'t use the model.' })
     r.status = 'done'; r.outcome = outcome; c.state = 'done'
   }
-  /** Home Chat (mode A) launching and briefing a child chat the way the PoC showed, then reporting both IDs. */
-  const delegate = async (homeReq: Req, o: { report?: 'ok' | 'none' | 'error' | 'foreign' | 'noschema' | 'conflict' | 'quoted'; childWorktree?: string; alterBrief?: boolean; requestOf?: 'own' | 'other' | 'unknown'; filler?: number } = {}) => {
+  /**
+   * Home Chat (mode A) launching and briefing a child chat the way the PoC showed, then reporting both IDs. v0.9.0: a
+   * Home brief that names a review chat (a continuation) is sent to that chat with `agent send` instead; `ignoreNamed`
+   * makes Home Chat launch a new chat anyway (a Home Chat that does not follow the brief).
+   */
+  const delegate = async (homeReq: Req, o: { report?: 'ok' | 'none' | 'error' | 'foreign' | 'noschema' | 'conflict' | 'quoted'; childWorktree?: string; alterBrief?: boolean; requestOf?: 'own' | 'other' | 'unknown'; filler?: number; ignoreNamed?: boolean } = {}) => {
     const home = chats.get(homeReq.sessionId)!
     const id = /\[TFSPR-HOME:([0-9a-f-]{36})\]/.exec(homeReq.text)![1]
     const file = /交辦檔「([^」]+)」/.exec(homeReq.text)![1]
     const { readFileSync } = await import('node:fs')
     const brief = readFileSync(file, 'utf8').replace(/^\uFEFF/, '') + (o.alterBrief ? '\n另外請順便修正程式碼。' : '')
-    const child: Chat = { id: uuid(), botId: o.childWorktree ? 'none' : home.botId, worktreeId: o.childWorktree || home.worktreeId, home: false, title: 'child', entries: [{ kind: 'message', role: 'user', text: brief }], state: 'working', closed: false, agent: home.agent }
-    chats.set(child.id, child)
+    const named = /指定審核 chat：orca_session_id:([0-9a-f-]{36})/.exec(homeReq.text)?.[1]
+    let child: Chat
+    if (named && !o.ignoreNamed) {
+      calls.push({ cmd: 'home send', args: { sessionId: named } })
+      child = chats.get(named)!
+      if (!child) { answer(homeReq, 'PR 交辦失敗\n[TFSPR-DELEGATED] ' + JSON.stringify({ schemaVersion: 2, requestId: id, error: 'agent_unknown' })); return { child: null as any, childReq: null as any } }
+      child.entries.push({ kind: 'message', role: 'user', text: brief }); child.state = 'working'; child.closed = false
+    } else {
+      calls.push({ cmd: 'home launch', args: { worktreeId: o.childWorktree || home.worktreeId } })
+      child = { id: uuid(), botId: o.childWorktree ? 'none' : home.botId, worktreeId: o.childWorktree || home.worktreeId, home: false, title: 'child', entries: [{ kind: 'message', role: 'user', text: brief }], state: 'working', closed: false, agent: home.agent }
+      chats.set(child.id, child)
+    }
     // The child request: its own (Orca links it to the child), one of another chat, or one Orca does not know.
     const cr: Req = { id: uuid(), sessionId: o.requestOf === 'other' ? home.id : child.id, text: brief, status: 'running', outcome: 'success', forgotten: o.requestOf === 'unknown' }
     reqs.set(cr.id, cr)

@@ -18,6 +18,11 @@ import { reviewModel } from './review-history'
  *   on Windows and blocks the worker's event loop). A write that still cannot commit goes to a durable outbox, applied
  *   by the next writer (idempotent: the event ID is in appliedEvents); normal writes never use the outbox.
  *
+ * v0.9.0 adds table `review_chats` (PR + Bot ↔ review chat, chat-reuse.ts) without changing PRAGMA user_version: it is
+ * created with IF NOT EXISTS whenever a writer opens the file, so a database of v0.6.1–v0.8.7 gains it on open, and
+ * v0.8.7 (which knows nothing of it) still opens a v0.9.0 database (downgrade keeps the review history). `meta` records
+ * `chatsSchema`.
+ *
  * The worker, the relay and the migration share this code. sqliteHistoryStore and codecKit are serialized into
  * relay.cjs with Function.prototype.toString(): keep them self-contained (no outer names, built-ins via deps).
  */
@@ -141,9 +146,39 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
         db.exec('COMMIT')
       } catch (e) { try { db.exec('ROLLBACK') } catch {} throw e }
     }
+    // v0.9.0: the chat bindings (independent of user_version; see the header). Read-only opens never get here.
+    // Checked with a read first: an existing table needs no write lock (many writers open the file at once).
+    const hasChats = () => !!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'review_chats'").get()
+    if (!hasChats()) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (!hasChats()) {
+          db.exec(`CREATE TABLE IF NOT EXISTS review_chats (
+  binding_key TEXT PRIMARY KEY, collection TEXT NOT NULL, project_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_id INTEGER NOT NULL, bot_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL, mode TEXT NOT NULL, scope_type TEXT NOT NULL, scope_label TEXT NOT NULL,
+  skill TEXT NOT NULL, soul_hash TEXT NOT NULL, reuse_count INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  created_request_id TEXT NOT NULL, last_request_id TEXT NOT NULL, previous_chat_id TEXT, replaced_reason TEXT,
+  resolved_request_id TEXT, resolved_conflicts INTEGER) STRICT;
+CREATE INDEX IF NOT EXISTS review_chats_chat ON review_chats(chat_id);`)
+          db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('chatsSchema', '1')
+        }
+        db.exec('COMMIT')
+      } catch (e) { try { db.exec('ROLLBACK') } catch {} throw e }
+    }
+    // v0.9.1: one nullable column (the Model / Effort setting a person confirmed continuing a chat with). Added in place:
+    // v0.9.0 names its columns on insert and reads with SELECT *, so it keeps working on this file (downgrade safe).
+    const hasAck = () => (db.prepare('PRAGMA table_info(review_chats)').all() as any[]).some(c => c.name === 'compat_ack')
+    if (!hasAck()) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (!hasAck()) { db.exec('ALTER TABLE review_chats ADD COLUMN compat_ack TEXT'); db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('chatsSchema', '2') }
+        db.exec('COMMIT')
+      } catch (e) { try { db.exec('ROLLBACK') } catch {} throw e }
+    }
     db.exec('PRAGMA busy_timeout = 0')
   } catch (e) { try { db.close() } catch {} throw e }
 
+  const CHAT_COLS = ['binding_key', 'collection', 'project_id', 'repository_id', 'pr_id', 'bot_id', 'chat_id', 'agent', 'model', 'effort', 'mode', 'scope_type', 'scope_label', 'skill', 'soul_hash', 'reuse_count', 'created_at', 'updated_at', 'created_request_id', 'last_request_id', 'previous_chat_id', 'replaced_reason', 'resolved_request_id', 'resolved_conflicts', 'compat_ack']
   const COLS = ['request_id', 'pr_url', 'pr_key', 'bot_id', 'source_sha', 'target_sha', 'sent_at', 'completed_at', 'updated_at', 'bot_state', 'verdict', 'issue_total', 'critical', 'high', 'medium', 'low', 'record_schema', 'codec', 'raw_size', 'raw_crc32', 'body', 'written_by', 'written_at']
   const BODY = 'request_id, codec, raw_size, raw_crc32, body'
   const q = {
@@ -157,6 +192,9 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
     stampUrl: db.prepare('SELECT request_id, raw_size, raw_crc32, written_at FROM reviews WHERE pr_url = ? ORDER BY request_id'),
     stampKey: db.prepare('SELECT request_id, raw_size, raw_crc32, written_at FROM reviews WHERE pr_key = ? ORDER BY request_id'),
     totals: db.prepare('SELECT count(*) AS records, coalesce(sum(raw_size), 0) AS raw, coalesce(sum(length(body)), 0) AS stored, coalesce(sum(codec = 1), 0) AS gzip, coalesce(sum(codec = 0), 0) AS plain FROM reviews'),
+    chatGet: db.prepare('SELECT * FROM review_chats WHERE binding_key = ?'),
+    chatPut: db.prepare('INSERT INTO review_chats (' + CHAT_COLS.join(',') + ') VALUES (' + CHAT_COLS.map(c => ':' + c).join(',') + ') ON CONFLICT(binding_key) DO UPDATE SET ' + CHAT_COLS.filter(c => c !== 'binding_key').map(c => c + '=excluded.' + c).join(',')),
+    chatList: db.prepare('SELECT * FROM review_chats ORDER BY updated_at DESC LIMIT ?'),
   }
 
   /** The record of a stored row: decoded, size and CRC checked, shape checked. Throws a coded error when damaged. */
@@ -361,6 +399,32 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
       return rows.length ? rows.map((r: any) => r.request_id + ':' + r.raw_size + ':' + r.raw_crc32 + ':' + r.written_at).join(',') : 'none'
     } catch { return null }
   }
+  // ---- v0.9.0 chat bindings (PR + Bot → review chat). Rows are small and written one statement at a time. -----------
+  const str = (v: any) => typeof v === 'string' ? v : ''
+  const chatOf = (row: any) => row ? {
+    key: row.binding_key, collection: row.collection, projectId: row.project_id, repositoryId: row.repository_id, prId: Number(row.pr_id), botId: row.bot_id, chatId: row.chat_id,
+    agent: row.agent, model: row.model, effort: row.effort, mode: row.mode, scopeType: row.scope_type, scopeLabel: row.scope_label, skill: row.skill, soulHash: row.soul_hash,
+    reuseCount: Number(row.reuse_count) || 0, createdAt: row.created_at, updatedAt: row.updated_at, createdRequestId: row.created_request_id, lastRequestId: row.last_request_id,
+    ...(row.previous_chat_id ? { previousChatId: row.previous_chat_id } : {}), ...(row.replaced_reason ? { replacedReason: row.replaced_reason } : {}),
+    ...(row.resolved_request_id ? { resolvedRequestId: row.resolved_request_id, resolvedConflicts: Number(row.resolved_conflicts) || 0 } : {}),
+    ...(row.compat_ack ? { compatAck: row.compat_ack } : {}),
+  } : null
+  const chats = {
+    get: (key: string) => chatOf(locked(() => q.chatGet.get(String(key)))),
+    /** Insert or replace one binding; false when it could not be written (locked or invalid): the review still goes on. */
+    put: (b: any) => {
+      if (!b || typeof b.key !== 'string' || !b.key || !m.UUID.test(String(b.chatId)) || !m.UUID.test(String(b.botId)) || !Number.isSafeInteger(b.prId)) return false
+      try {
+        locked(() => q.chatPut.run({ binding_key: b.key, collection: str(b.collection), project_id: str(b.projectId), repository_id: str(b.repositoryId), pr_id: b.prId, bot_id: String(b.botId).toLowerCase(), chat_id: String(b.chatId).toLowerCase(),
+          agent: str(b.agent), model: str(b.model), effort: str(b.effort), mode: str(b.mode), scope_type: str(b.scopeType), scope_label: str(b.scopeLabel), skill: str(b.skill), soul_hash: str(b.soulHash),
+          reuse_count: Number.isSafeInteger(b.reuseCount) && b.reuseCount >= 0 ? b.reuseCount : 0, created_at: str(b.createdAt) || new Date().toISOString(), updated_at: str(b.updatedAt) || new Date().toISOString(),
+          created_request_id: str(b.createdRequestId), last_request_id: str(b.lastRequestId), previous_chat_id: b.previousChatId ? String(b.previousChatId) : null, replaced_reason: b.replacedReason ? String(b.replacedReason).slice(0, 40) : null,
+          resolved_request_id: b.resolvedRequestId ? String(b.resolvedRequestId) : null, resolved_conflicts: Number.isSafeInteger(b.resolvedConflicts) ? b.resolvedConflicts : null, compat_ack: b.compatAck ? String(b.compatAck).slice(0, 200) : null }), spinMs, worker ? 2 : retries)
+        return true
+      } catch (x: any) { error('chat_binding', x); return false }
+    },
+    list: (limit = 200) => (locked(() => q.chatList.all(Math.max(1, Math.min(5000, limit | 0)))) as any[]).map(chatOf),
+  }
   const migrations: Record<string, any> = {}
   const migrateRelay = (dir: string) => {
     let imported = 0, unassociated = 0
@@ -414,7 +478,7 @@ CREATE INDEX IF NOT EXISTS reviews_key_time ON reviews(pr_key, sent_at DESC) WHE
     try { db.close() } catch {}
   }
   const diagnostics = () => ({ root, engine: 'sqlite', file, pending: held.size + outboxFiles().length, unsaved: held.size, outbox: outboxFiles().length, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, lastError, migrations, stats: { ...stats } })
-  return { root, file, engine: 'sqlite' as const, db, ingest, retry, drainOutbox, migrateRelay, coverage, query, stamp, load, listIds, importRecords, stats: stats_, checkpoint, integrity, close, diagnostics, get closed() { return closed } }
+  return { root, file, engine: 'sqlite' as const, db, chats, ingest, retry, drainOutbox, migrateRelay, coverage, query, stamp, load, listIds, importRecords, stats: stats_, checkpoint, integrity, close, diagnostics, get closed() { return closed } }
 }
 
 /** Node built-ins without `require` (the plugin worker has none): process.getBuiltinModule, Node ≥ 22.3. */

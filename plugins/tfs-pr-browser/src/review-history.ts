@@ -101,9 +101,9 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     homeChatId: UUID.test(String(input.homeChatId)) ? String(input.homeChatId).toLowerCase() : null,
     homeRequestId: UUID.test(String(input.homeRequestId)) ? String(input.homeRequestId).toLowerCase() : null,
     homeWorktreeId: typeof input.homeWorktreeId === 'string' && /^[a-z]+:[^\s]{1,200}$/i.test(input.homeWorktreeId) ? input.homeWorktreeId : null,
-    agent: /^[a-z0-9._-]{1,40}$/i.test(String(input.snapshot?.agent)) ? input.snapshot.agent : null,
-    model: /^[A-Za-z0-9._:\/-]{1,100}$/.test(String(input.snapshot?.model)) ? input.snapshot.model : null,
-    effort: /^[a-z]{1,20}$/i.test(String(input.snapshot?.effort)) ? input.snapshot.effort : null,
+    agent: /^[a-z0-9._-]{1,40}$/i.test(String(input.snapshot?.agent ?? '')) ? input.snapshot.agent : null,
+    model: /^[A-Za-z0-9._:\/-]{1,100}$/.test(String(input.snapshot?.model ?? '')) ? input.snapshot.model : null,
+    effort: /^[a-z]{1,20}$/i.test(String(input.snapshot?.effort ?? '')) ? input.snapshot.effort : null,
     reviewKind: ['initial', 'rereview', 'repeat'].includes(input.reviewKind) ? input.reviewKind : null,
     settingsRev: Number.isSafeInteger(input.snapshot?.rev) ? input.snapshot.rev : null,
     failureCode: input.code && code(String(input.code)) ? 'cli_' + input.code : null,
@@ -122,6 +122,25 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     scopeType: ['comprehensive', 'security', 'logic', 'performance', 'architecture', 'testing', 'custom'].includes(input.snapshot?.reviewType) ? input.snapshot.reviewType : null,
     scopeLabel: typeof input.snapshot?.reviewLabel === 'string' && input.snapshot.reviewLabel.trim() && input.snapshot.reviewLabel.length <= 40 ? input.snapshot.reviewLabel.trim() : null,
     basisRequestId: UUID.test(String(input.basis?.requestId)) ? String(input.basis.requestId).toLowerCase() : null,
+    // v0.9.0: whether this review created its chat or continued the chat of an earlier review (and which continuation
+    // it was), why a new chat was created, the request it continued from, and a status conflict (later final results of
+    // this request that differ from the first, kept beside it, never replacing it).
+    chatReuse: ['new', 'reused'].includes(input.chatReuse) ? input.chatReuse : null,
+    // How the review actually reached its chat (review-tasks dispatchRoute): Home Chat or direct, new or continued.
+    dispatchRoute: ['direct_new', 'direct_reuse', 'home_new', 'home_reuse'].includes(input.dispatchRoute) ? input.dispatchRoute : null,
+    reuseCount: Number.isSafeInteger(input.reuseCount) && input.reuseCount >= 0 && input.reuseCount <= 10000 ? input.reuseCount : null,
+    newChatReason: typeof input.newChatReason === 'string' && /^[a-z_]{1,40}$/.test(input.newChatReason) ? input.newChatReason : null,
+    previousRequestId: UUID.test(String(input.previousRequestId)) ? String(input.previousRequestId).toLowerCase() : null,
+    statusConflict: conflictOf(input.statusConflict),
+  }
+  /** A status conflict as kept in the record: counts, times and each later result's summary (bounded, no raw Bot text beyond 2000 characters each). */
+  const conflictOf = (v: any) => {
+    if (!v || typeof v !== 'object' || !Array.isArray(v.items) || !v.items.length) return null
+    const items = v.items.slice(0, 10).map((x: any) => ({ replyId: text(x?.replyId), phase: ['completed', 'failed'].includes(x?.phase) ? x.phase : null, conclusion: ['passed', 'changes_required'].includes(x?.conclusion) ? x.conclusion : null,
+      sourceSha: sha(x?.sourceSha), targetSha: sha(x?.targetSha), issueTotal: Number.isSafeInteger(x?.issueTotal) ? x.issueTotal : null, failureReason: typeof x?.failureReason === 'string' ? x.failureReason.slice(0, 300) : null,
+      text: typeof x?.text === 'string' ? x.text.slice(0, 2000) : null, at: date(x?.at) })).filter((x: any) => x.replyId)
+    if (!items.length) return null
+    return { firstReplyId: text(v.firstReplyId), detectedAt: date(v.detectedAt), items, resolvedAt: date(v.resolvedAt), resolution: v.resolution === 'keep_first' ? 'keep_first' : null }
   }
   const empty = (id: string) => ({ schemaVersion: 1, requestId: id, serverUrl: null, collectionId: null, collection: null, projectId: null, repositoryId: null, prId: null, prKey: null, prUrl: null, botId: null, botName: null,
     sentAt: null, updatedAt: null, dispatchState: null, botState: 'unknown', agentState: null, chatId: null, messageId: null,
@@ -148,9 +167,19 @@ export function reviewModel(crypto: any, fs?: any, path?: any) {
     if (s.timedOutAt && !r.timedOutAt) r.timedOutAt = s.timedOutAt
     // v0.7.2 CLI task facts: identifiers are kept once known; the task state follows the newest event.
     if (s.comm === 2) {
-      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck', 'skillState', 'skillVersion', 'skillReported', 'reviewType', 'routeSource', 'scopeType', 'scopeLabel', 'basisRequestId']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
+      for (const k of ['comm', 'dispatchMode', 'operationId', 'orcaRequestId', 'homeChatId', 'homeRequestId', 'homeWorktreeId', 'agent', 'model', 'effort', 'reviewKind', 'settingsRev', 'delegationCheck', 'skillState', 'skillVersion', 'skillReported', 'reviewType', 'routeSource', 'scopeType', 'scopeLabel', 'basisRequestId', 'chatReuse', 'dispatchRoute', 'reuseCount', 'newChatReason', 'previousRequestId']) if ((r[k] === null || r[k] === undefined) && s[k] !== null && s[k] !== undefined) r[k] = s[k]
       if (s.taskState && (newer || !r.taskState)) r.taskState = s.taskState
       if (s.shaCheck) r.shaCheck = s.shaCheck
+      // A conflict only grows (more later results) or gets resolved; a resolution is never undone by an older event.
+      if (s.statusConflict) {
+        const a = r.statusConflict, b = s.statusConflict
+        if (!a) r.statusConflict = b
+        else {
+          const items = [...a.items]; for (const x of b.items) if (!items.some((y: any) => y.replyId === x.replyId)) items.push(x)
+          r.statusConflict = { ...a, items: items.slice(0, 10), resolvedAt: a.resolvedAt || b.resolvedAt, resolution: a.resolution || b.resolution }
+          if (items.length > a.items.length && a.resolvedAt && !b.resolvedAt) { r.statusConflict.resolvedAt = null; r.statusConflict.resolution = null }
+        }
+      }
     }
     for (const reply of s.replies) {
       const known = r.legacyReplies.find((x: any) => x.id === reply.id)
@@ -557,6 +586,9 @@ export function reviewView(record: any, latest: { sourceSha?: string | null; tar
     round: record.reviewKind ? (record.reviewKind === 'initial' ? 'review' : 'rereview') : null, reviewKind: record.reviewKind ?? null,
     dispatchMode: record.dispatchMode ?? null, agent: record.agent ?? null, model: record.comm === 2 ? record.model ?? '' : null, effort: record.comm === 2 ? record.effort ?? '' : null,
     shaCheck: record.shaCheck ?? null, taskState: record.taskState ?? null, basisRequestId: record.basisRequestId ?? null, reportedType: record.reviewType ?? null,
+    // v0.9.0: the chat of this review (new or continued, which continuation), why a new one was made, and a status conflict.
+    chatId: record.chatId ?? null, chatReuse: record.chatReuse ?? null, dispatchRoute: record.dispatchRoute ?? null, reuseCount: Number.isInteger(record.reuseCount) ? record.reuseCount : null, newChatReason: record.newChatReason ?? null,
+    previousRequestId: record.previousRequestId ?? null, statusConflict: record.statusConflict ?? null,
   }
 }
 export type ReviewView = NonNullable<ReturnType<typeof reviewView>>

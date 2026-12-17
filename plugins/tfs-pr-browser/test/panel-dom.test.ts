@@ -136,6 +136,10 @@ async function setup(opts:Opts={}){
       if(name==='autoSync.testNotify'){if(state.testNotifyFails)throw new Error('Orca 拒絕');return {ok:true,delivered:true,message:'已送出測試通知。'}}
       if(name==='clipboard.write'||name==='clipboard.writeSoulTemplate')return clipboard
       if(name==='dispatch.send')return sendReplies.shift()
+      // v0.9.1 the review-chat toggles and the published-update check (the worker's answers, per test).
+      if(name==='chatReuse.get')return state.reuse??{}
+      if(name==='chatReuse.set'){state.reuse={...(state.reuse||{}),...input,ok:true};return state.reuse}
+      if(name==='updateCheck.status'||name==='updateCheck.now')return state.updateView??{}
       if(name==='dispatch.status')return statusHook?await statusHook(input):dispatch
       if(name==='reviewHistory.digests')return typeof reviews==='function'?reviews(input):reviews
       if(name==='dispatch.botStatus')return botStatus
@@ -790,6 +794,32 @@ test('DOM send to Bot: confirmation, Bot state apart from TFS state, delivered i
   assert.equal(/審核完成/.test(text),false)
   t.by('rows').querySelector('.title').click();await t.tick(0)
   assert.equal(t.by('detailContent').textContent.includes('不代表審核已完成'),true)
+ }finally{t.close()}
+})
+test('DOM v0.9.0 send-time STATUS conflict: keep the first result and continue (primary) or a new chat; the choice is sent as chat',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key,prev='00000000-0000-4000-8000-0000000000aa'
+  const confirm=()=>({state:'confirm',reasons:['原審核 Chat 的前次審核（請求 '+prev+'）出現不一致的最終結果，需要確認；確認前不會接續派送。請到審核 Chat 查看後選擇「確認採用第一個結果並接續」（後續結果保留在歷程），或選擇建立新 Chat。'],entry:null,chat:{reuse:false,block:'previous_conflict',previousRequestId:prev},
+   chatChoices:[{chat:'keep_first',label:'確認採用第一個結果並接續',hint:'採用第一個結果再接續'},{chat:'new',label:'建立新 Chat 審核',hint:'另外建立新的審核 Chat'}]})
+  const ok={state:'accepted',keptFirst:prev,chat:{reuse:true,chatId:'c1',count:2,limit:5},entry:{prKey:key,state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',chatId:'c1',sha:'b'.repeat(40),replies:[]}}
+  t.sendReplies.push(confirm(),ok)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.equal(t.by('rows').textContent.includes('確認採用第一個結果並接續'),true)
+  const keep=t.buttons(t.by('rows'),'確認採用第一個結果並接續')[0],fresh=t.buttons(t.by('rows'),'建立新 Chat 審核')[0]
+  assert.ok(keep&&fresh,'both choices offered');assert.equal(keep.classList.contains('primary'),true);assert.equal(fresh.classList.contains('primary'),false)
+  assert.equal(t.buttons(t.by('rows'),'仍要送出').length,0,'no plain resend that would skip the decision')
+  assert.equal(t.buttons(t.by('rows'),'取消').length>0,true)
+  keep.click();await t.tick(0)
+  const sent=t.callsOf('dispatch.send')[1].input
+  assert.equal(sent.chat,'keep_first');assert.equal(sent.confirm,true)
+  assert.equal(t.by('rows').textContent.includes('確認採用第一個結果並接續'),false,'the question is gone once sent')
+  // The other choice: a new chat.
+  t.sendReplies.push(confirm(),{...ok,keptFirst:undefined,chat:{reuse:false,reason:'user_new'}})
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  const again=t.buttons(t.by('rows'),'建立新 Chat 審核')[0]
+  assert.ok(again,'new-chat choice offered again');again.click();await t.tick(0);assert.equal(t.callsOf('dispatch.send').at(-1).input.chat,'new')
  }finally{t.close()}
 })
 test('DOM Home progress keeps polling after acknowledgement and shows the later final reply',async()=>{
@@ -3462,8 +3492,10 @@ test('v0.8.7 單版本升級：更新前 → 目前版本、版本數、各版�
   assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false);assert.equal(t.by('whatsNewPanel').tagName,'SECTION')
   assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
   assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.7')
-  const entries=[...t.by('releaseList').children] as any[]
-  assert.equal(entries.length,35);assert.equal(entries[0].open,true);assert.equal(entries.slice(1).every(e=>!e.open),true,'the versions of this update are open')
+  // This panel runs as v0.8.7 (createWhatsNew above); the bundled list also has the newer v0.9.2, v0.9.1 and v0.9.0 first.
+  const all=[...t.by('releaseList').children] as any[],entries=all.slice(3)
+  assert.equal(all.length,38);assert.ok(all[0].textContent.includes('v0.9.2'));assert.ok(all[1].textContent.includes('v0.9.1'));assert.ok(all[2].textContent.includes('v0.9.0'));assert.equal(all[0].open,false);assert.equal(all[1].open,false);assert.equal(all[2].open,false)
+  assert.equal(entries[0].open,true);assert.equal(entries.slice(1).every(e=>!e.open),true,'the versions of this update are open')
   assert.equal(entries[0].querySelector('.release-current').textContent,'目前安裝')
   entries[1].open=true;assert.equal(entries[0].open,true)
   assert.ok(entries[3].querySelector('.release-notice').textContent.includes('重新核准'))
@@ -3555,7 +3587,7 @@ test('v0.8.7 未確認即關閉：同一次 Orca 重新載入面板不重複，�
  try{await t4.complete();assert.equal(t4.by('updateBanner').hidden,true)}finally{t4.close()}
 })
 test('v0.8.7 相同版本、降級與資料來自較新版本：不顯示',async()=>{
- for(const storedPrefs of [{updates:{lastUsedVersion:'0.8.7',acknowledgedVersion:'0.8.7'}},{updates:{lastUsedVersion:'0.9.0'}},{updates:{lastUsedVersion:'0.8.7',dismissedVersion:'0.8.7'}}]){
+ for(const storedPrefs of [{updates:{lastUsedVersion:'0.9.1',acknowledgedVersion:'0.9.1'}},{updates:{lastUsedVersion:'0.10.0'}},{updates:{lastUsedVersion:'0.8.7',dismissedVersion:'0.8.7'}}]){
   const t=await setup({storedPrefs});try{await t.complete();assert.equal(t.by('updateBanner').hidden,true,JSON.stringify(storedPrefs))}finally{t.close()}
  }
 })
@@ -3575,7 +3607,7 @@ test('v0.8.7 偏好無法讀寫時仍可查看內附更新紀錄，不消耗也�
  try{
   await t.complete();assert.equal(t.by('updateBanner').hidden,true)
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
-  assert.equal(t.by('releaseList').children.length,35)
+  assert.equal(t.by('releaseList').children.length,38)
   assert.deepEqual(t.storage.get('prefs').updates,{lastUsedVersion:'0.8.4'})
  }finally{t.close()}
 })
@@ -3712,4 +3744,124 @@ test('v0.8.6 styles: shared section tokens for both themes, mixed from the tone 
  assert.match(root,/--sec-a-hue:color-mix\(in srgb,var\(--t-slate\)[^;]*var\(--t-blue\)\)/);assert.match(root,/--sec-b-hue:color-mix\(in srgb,var\(--t-slate\)[^;]*var\(--t-green\)\)/)
  assert.ok(!/overflow-x:\s*(auto|scroll)/.test(block),'no horizontal scrolling')
  assert.ok(!/#rows|\.group\b|\.pr\b|--s-active|--ok:|--warn:|--bad:/.test(block),'the PR list and semantic colour tokens are not redefined')
+})
+
+// ---- v0.9.1 ------------------------------------------------------------------------------------------------------------
+test('DOM v0.9.1 pre-send: a new chat is stated in the same confirm block with its reason; the button carries the plan token; 取消 sends nothing',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key
+  const confirm={state:'confirm',reasons:[],entry:null,chat:{action:'new',reason:'limit_reached',why:'此審核 Chat 已送審 6 次（首次 1 次＋接續 5 次），已達接續上限 5 次。',note:'',count:0,limit:5,chatId:'',confirmNew:true,token:'tok-new'}}
+  const ok={state:'accepted',chat:{action:'new',reason:'limit_reached',confirmNew:true},entry:{prKey:key,state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',chatId:'c2',sha:'a'.repeat(40),replies:[]}}
+  t.sendReplies.push(confirm)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  const text=t.by('rows').textContent
+  assert.ok(text.includes('⚠ 本次將建立新的審核 Chat'));assert.ok(text.includes('原因：此審核 Chat 已送審 6 次（首次 1 次＋接續 5 次），已達接續上限 5 次。'))
+  assert.ok(text.includes('原審核 Chat 與歷程將保留，但本次不沿用原對話上下文。'))
+  assert.equal(t.buttons(t.by('rows'),'仍要送出').length,0)
+  t.buttons(t.by('rows'),'取消')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('dispatch.send').length,1,'取消: nothing more sent');assert.equal(t.by('rows').textContent.includes('本次將建立新的審核 Chat'),false)
+  t.sendReplies.push(confirm,ok)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  const go=t.buttons(t.by('rows'),'建立新 Chat 並送審')[0];assert.ok(go);go.click();await t.tick(0)
+  const sent=t.callsOf('dispatch.send').at(-1).input
+  assert.equal(sent.confirm,true);assert.equal(sent.chatToken,'tok-new')
+  assert.equal(t.by('rows').textContent.includes('本次將建立新的審核 Chat'),false)
+ }finally{t.close()}
+})
+test('DOM v0.9.1 pre-send: Model/Effort unknown → 接續原 Chat / 建立新 Chat, each with its token; a shown continuation names its count',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  const key=t.state.rows[0].key,ok={state:'accepted',chat:{action:'reuse',count:2},entry:{prKey:key,state:'accepted',botName:'PR 審核',at:'2026-12-04T10:00:00Z',chatId:'c1',sha:'a'.repeat(40),replies:[]}}
+  t.sendReplies.push({state:'confirm',reasons:[],entry:null,chat:{action:'ask',reason:'compat_unknown',why:'外掛無法確認原 Chat 實際使用的 Model／Effort。',chatId:'c1',count:2,confirmNew:false,token:''},chatChoices:[{chat:'reuse',label:'接續原 Chat 並送審',hint:'h',token:'tok-r'},{chat:'new',label:'建立新 Chat 並送審',hint:'h',token:'tok-n'}]},ok)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.ok(t.by('rows').textContent.includes('⚠ 無法確認能否接續原審核 Chat'))
+  t.buttons(t.by('rows'),'接續原 Chat 並送審')[0].click();await t.tick(0)
+  let sent=t.callsOf('dispatch.send').at(-1).input
+  assert.equal(sent.chat,'reuse');assert.equal(sent.chatToken,'tok-r')
+  // The same-version question shows the block anyway: the continuation is named, the button says what happens.
+  t.sendReplies.push({state:'confirm',reasons:['已完成此 PR 相同版本的審核。是否重新審核？'],entry:null,chat:{action:'reuse',reason:'',count:3,limit:0,chatId:'c1',confirmNew:false,token:'tok-r3'}},ok)
+  t.buttons(t.by('rows'),'送審')[0].click();await t.tick(0)
+  assert.ok(t.by('rows').textContent.includes('本次將接續原審核 Chat（第 3 次接續）'))
+  t.buttons(t.by('rows'),'接續原 Chat 並送審')[0].click();await t.tick(0)
+  sent=t.callsOf('dispatch.send').at(-1).input
+  assert.equal(sent.confirm,true);assert.equal(sent.chatToken,'tok-r3')
+ }finally{t.close()}
+})
+test('DOM v0.9.1 「有新版本」: hidden without an update; icon + text after the list tabs; tooltip; popover with versions; gone after update',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  const chip=t.by('updateChip')
+  assert.equal(chip.hidden,true,'no update: nothing shown')
+  assert.equal(chip.previousElementSibling.id,'stats','right after 全部 PR／待我審核／我建立的')
+  const view={installed:'0.9.1',latest:'0.9.2',hasUpdate:true,status:'available',statusText:'有新版本',checking:false,lastFailed:false,lastSuccessAt:Date.parse('2026-12-17T10:00:00Z'),nextAt:Date.parse('2026-12-17T11:00:00Z'),prefs:{enabled:true,notify:true,intervalMin:60},notifyUnavailable:'',changelog:'https://github.com/linkchain-corp/manmonths/blob/main/plugins/tfs-pr-browser/CHANGELOG.md',pluginUrl:'https://github.com/linkchain-corp/manmonths/tree/main/plugins/tfs-pr-browser'}
+  await t.emit('updateCheck.changed',view)
+  assert.equal(chip.hidden,false);assert.ok(chip.textContent.includes('有新版本'));assert.ok(chip.querySelector('svg'))
+  assert.equal(chip.title,'有新版本：v0.9.2（目前安裝 v0.9.1）')
+  chip.click();await t.tick(0)
+  assert.equal(t.by('updatePop').hidden,false);assert.equal(t.by('updatePopLatest').textContent,'v0.9.2');assert.equal(t.by('updatePopInstalled').textContent,'v0.9.1')
+  t.by('updatePopInfo').click();await t.tick(0)
+  assert.equal(t.callsOf('shell.openExternal').at(-1).input.url,view.changelog);assert.equal(t.by('updatePop').hidden,true)
+  // Settings section shows the same state.
+  assert.equal(t.by('verLatest').textContent,'v0.9.2');assert.equal(t.by('verState').dataset.state,'warn')
+  // Updated: the hint goes away.
+  await t.emit('updateCheck.changed',{...view,installed:'0.9.2',hasUpdate:false,status:'latest',statusText:'已是最新版'})
+  assert.equal(chip.hidden,true);assert.equal(t.by('verStatusText').textContent,'已是最新版')
+ }finally{t.close()}
+})
+test('DOM v0.9.1 外掛版本與更新: toggles and interval saved as preferences; 立即檢查; 前往 ORCA 外掛管理 explains (no API to open it)',async()=>{
+ const t=await setup()
+ try{
+  await t.complete()
+  t.state.updateView={installed:'0.9.1',latest:'0.9.1',hasUpdate:false,status:'latest',statusText:'已是最新版',checking:false,lastFailed:false,lastSuccessAt:1,nextAt:2,prefs:{enabled:true,notify:true,intervalMin:60},notifyUnavailable:''}
+  t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
+  assert.equal(t.by('versionCheck').hidden,false)
+  assert.equal(t.by('verEnabled').checked,true);assert.equal(t.by('verNotify').checked,true);assert.equal(t.by('verInterval').value,'60')
+  t.by('verInterval').value='180';t.by('verInterval').dispatchEvent(new t.win.Event('change'))
+  t.by('verNotify').checked=false;t.by('verNotify').dispatchEvent(new t.win.Event('change'))
+  await t.tick(400);await new Promise(r=>setTimeout(r,400));await t.tick(0)
+  const saved=t.callsOf('store.set').filter(c=>c.input.key==='prefs').at(-1)?.input.value
+  assert.equal(JSON.stringify(saved?.updateCheck),JSON.stringify({enabled:true,notify:false,intervalMin:180}))
+  t.by('verCheckNow').click();await t.tick(0)
+  assert.equal(t.callsOf('updateCheck.now').length,1);assert.ok(t.by('verMsg').textContent.startsWith('檢查完成'))
+  assert.equal(t.by('verManageHint').hidden,true);t.by('verManage').click();assert.equal(t.by('verManageHint').hidden,false)
+ }finally{t.close()}
+})
+test('DOM v0.9.1 審核 Bot settings: reopen tab (default on) and Home Chat report (default off) are saved at once; limit hint says 不限制',async()=>{
+ const t=await setup()
+ try{
+  t.state.reuse={ok:true,limit:0,limitSet:false,reopenTab:true,homeReport:false,max:100,defaultLimit:0}
+  await t.complete()
+  t.by('botChip').click();await t.tick(0);await t.tick(0)
+  assert.equal(t.by('reuseReopen').checked,true);assert.equal(t.by('reuseHomeReport').checked,false)
+  assert.ok(t.by('reuseHint').textContent.includes('0 代表不限制（預設）'))
+  t.by('reuseHomeReport').checked=true;t.by('reuseHomeReport').dispatchEvent(new t.win.Event('change'))
+  // v0.9.1 a save covers its section with a mask at once, and takes it away (after at least 350 ms) when the Worker answers.
+  const card=t.by('commCard'),mask=()=>card.querySelector(':scope>.savemask')
+  assert.ok(mask(),'mask shown while saving');assert.equal(mask().textContent,'儲存中…');assert.equal(card.getAttribute('aria-busy'),'true')
+  await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('chatReuse.set').at(-1).input),'{"homeReport":true}')
+  await new Promise(r=>setTimeout(r,400))
+  assert.equal(mask(),null,'mask removed after the save');assert.equal(card.hasAttribute('aria-busy'),false);assert.equal(card.classList.contains('saving'),false)
+  t.by('reuseReopen').checked=false;t.by('reuseReopen').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.equal(JSON.stringify(t.callsOf('chatReuse.set').at(-1).input),'{"reopenTab":false}')
+  assert.ok(t.by('reuseToggleStatus').textContent.includes('已關閉'))
+  // Home Chat report: marked 僅 Home Chat 主控, and the note says whether it applies to the Bot being edited.
+  assert.ok(t.win.document.querySelector('label:has(#reuseHomeReport) .scopetag').textContent==='僅 Home Chat 主控')
+  const scope=t.by('homeReportScope'),radio=(v:string)=>t.win.document.querySelector('input[name=dispatchMode][value='+v+']')
+  assert.equal(scope.hidden,false);assert.equal(scope.classList.contains('warn'),true)
+  assert.equal(scope.textContent,'「PR 審核」目前為直接派送，此設定對它不會作用；改為 Home Chat 主控並儲存後才會回報。')
+  radio('home').checked=true;radio('home').dispatchEvent(new t.win.Event('change'))
+  assert.equal(scope.classList.contains('warn'),false)
+  assert.equal(scope.textContent,'「PR 審核」改為 Home Chat 主控尚未儲存；儲存後審核完成會回報它的 Home Chat。')
+ }finally{t.close()}
+})
+test('DOM v0.9.1 normalizePrefs: updateCheck defaults (on, notify on, 1 hour); only offered intervals',()=>{
+ const {normalizePrefs,updateCheckPrefsOf}=helpers
+ assert.deepEqual(normalizePrefs(null).updateCheck,{enabled:true,notify:true,intervalMin:60})
+ assert.deepEqual(updateCheckPrefsOf({enabled:false,notify:false,intervalMin:1440}),{enabled:false,notify:false,intervalMin:1440})
+ assert.equal(updateCheckPrefsOf({intervalMin:5}).intervalMin,60)
 })

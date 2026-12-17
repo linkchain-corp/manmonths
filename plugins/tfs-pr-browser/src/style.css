@@ -1039,6 +1039,13 @@ html.light{--t-blue:#0969da;--t-teal:#0f7b75;--t-violet:#8250df;--t-amber:#9a670
 .commmodel[hidden]{display:none}
 .commmodel label{display:grid;gap:3px;font-size:12px;color:var(--sub);min-width:0;flex:1 1 170px}
 .commmodel select{width:100%;min-width:0;max-width:100%}
+/* v0.9.0 chat continuation: the limit (all Bots), the new-chat choice of a PR, and why a new chat was made */
+.commreuse{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px 10px;margin:10px 0 2px}
+.commreuse label{display:grid;gap:3px;font-size:12px;color:var(--sub)}
+.commreuse input{width:96px}
+.drline.newchat{cursor:pointer;font-size:12px;color:var(--sub)}
+.drline.newchat input{margin:0}
+.aitask .aitask-chat.warn{color:var(--warn)}
 .commcli{margin:8px 0 4px}
 .commcli>summary{cursor:pointer;font-size:12.5px;padding:3px 0}
 .commfeatures{list-style:none;margin:6px 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:2px 12px;font-size:12px}
@@ -1452,3 +1459,35 @@ html.light{--sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 6%,var(--card));--sec-b
   #updateBanner .updfoot>.btn{flex:1 1 auto}
 }
 @media (forced-colors:active){.updrel{border-color:CanvasText}}
+/* v0.9.1 pre-send review chat notice: a new chat (or a choice) is stated before sending, inside the existing confirm block. */
+.dispatch .chatwarn{margin:5px 0;padding:5px 8px;border-left:3px solid var(--warn);border-radius:var(--r-sm);background:color-mix(in srgb,var(--warn) 9%,transparent)}
+.dispatch .chatwarn p{margin:1px 0}.dispatch .chatwarn .chatwarn-head{font-weight:600;color:var(--fg)}
+/* v0.9.1 「有新版本」: right after the list tabs, low-saturation amber; only the icon when narrow (the label stays in the tooltip). */
+.top{position:relative}
+.updchip{--upd:color-mix(in srgb,var(--warn) 72%,var(--muted));display:inline-flex;align-items:center;gap:5px;flex:none;min-height:28px;padding:2px 10px;border:1px solid color-mix(in srgb,var(--upd) 50%,transparent);border-radius:var(--radius);background:color-mix(in srgb,var(--upd) 10%,var(--card));color:var(--upd);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer}
+.updchip[hidden]{display:none}
+.updchip svg{width:15px;height:15px;flex:none}
+.updchip:hover{background:color-mix(in srgb,var(--upd) 18%,var(--card))}
+.updchip[aria-expanded=true]{box-shadow:inset 0 -2px 0 var(--upd)}
+.updpop{position:absolute;z-index:40;width:min(340px,calc(100% - 8px));padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--pop);color:var(--pop-fg);box-shadow:0 8px 22px color-mix(in srgb,black 33%,transparent);font-size:12px}
+.updpop .updpop-title{margin:0 0 4px;font-weight:650;font-size:13px}
+.updpop .hint{margin:6px 0;line-height:1.55}
+.updpop .row{display:flex;flex-wrap:wrap;gap:6px}
+@media(max-width:820px){.updchip{padding:2px 7px}}
+@media(max-width:560px){#app>.top:has(>.updchip:not([hidden])) .stats{width:auto;flex:1 1 calc(100% - 44px)}.updchip{padding:0;width:28px;justify-content:center}.updchip .updchip-text{display:none}}
+/* v0.9.1 設定 → 更新紀錄 → 外掛版本與更新 (above the release history). */
+.vercheck{margin:0 0 18px;padding:12px;border:1px solid var(--line);border-radius:var(--radius);background:color-mix(in srgb,var(--fg) 2%,transparent)}
+.vercheck h3{display:flex;align-items:center;gap:10px;margin:0 0 6px;font-size:14px}.vercheck h3 .cardstate{margin-left:auto}
+.vercheck .row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.vercheck .as-sub.off{opacity:.5}
+.vercheck-releases{margin:0 0 4px;font-size:14px}
+.commtoggles{margin:8px 0}.commtoggles .as-switch{border:1px solid var(--line);border-radius:var(--radius);margin:0 0 6px}
+@media (forced-colors:active){.updchip,.updpop,.dispatch .chatwarn{border:1px solid CanvasText}}
+.scopetag{display:inline-block;margin-left:6px;padding:0 6px;border:1px solid color-mix(in srgb,var(--b-send) 45%,transparent);border-radius:999px;background:color-mix(in srgb,var(--b-send) 12%,transparent);color:var(--b-send);font-size:10.5px;font-weight:600;line-height:16px;vertical-align:1px;white-space:nowrap}
+.homescope{margin:-2px 0 6px;padding:5px 10px;border-left:3px solid var(--b-send);border-radius:var(--radius);background:color-mix(in srgb,var(--b-send) 8%,transparent);font-size:11.5px;color:var(--sub,var(--muted))}
+.homescope.warn{border-left-color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);color:var(--fg)}
+/* v0.9.1 saving mask: covers the section being saved until the Worker answers. */
+.saving{position:relative}
+.savemask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;gap:8px;border-radius:inherit;background:color-mix(in srgb,var(--card,var(--bg)) 72%,transparent);backdrop-filter:blur(1px);color:var(--fg);font-size:12px;font-weight:600;cursor:progress}
+.savemask .savespin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--ring);animation:spin .8s linear infinite}
+@media(prefers-reduced-motion:reduce){.savemask .savespin{animation:none;border-top-color:var(--line);border-color:var(--ring)}}

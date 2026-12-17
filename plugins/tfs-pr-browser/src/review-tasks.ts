@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync, renameSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { CliError, newOperationId, resolveBotTarget, UUID, READ_LIMIT_MAX, type OrcaCli } from './orca-cli'
-import { reviewBrief, homeBrief, findResult, findDelegation, briefState, holdsBrief, homeMark, chatTitle, roundOf, BRIEF_MAX, type ReviewKind, type Entry, type SkillUse } from './review-protocol'
+import { CliError, newOperationId, resolveBotTarget, UUID, READ_LIMIT_MAX, type OrcaCli, type BotTarget } from './orca-cli'
+import { reviewBrief, homeBrief, findResult, findDelegation, briefState, holdsBrief, homeMark, chatTitle, roundOf, BRIEF_MAX, type ReviewKind, type Entry, type SkillUse, type FinalResult } from './review-protocol'
+import { bindingKey, collectionKey, planChat, chatBusy, skillTag, blockNote, fill, modelKey, NEW_CHAT_TEXT, CONFIRM_TEXT, REUSE_DEFAULT_LIMIT, type ChatStore, type ChatBinding, type Fingerprint, type ChatPolicy } from './chat-reuse'
 
 /**
  * v0.7.2 review task engine: Worker → Orca CLI → Bot chat → tracking and validation → SQLite.
@@ -49,6 +50,8 @@ export type Attempts = {
 export type SendAttempt = { n: number; at: string; outcome: 'pending' | 'accepted' | 'refused' | 'lost' | 'error'; code?: string }
 /** How the reported Source/Target SHA pair was checked (kept with the saved result). */
 export type ShaCheck = 'sent' | 'current' | 'source_only' | 'missing'
+/** v0.9.0 later final results of one request that differ from the first (kept beside it, never replacing it). */
+export type StatusConflict = { firstReplyId: string; detectedAt: string; items: { replyId: string; phase: string; conclusion?: string; sourceSha?: string | null; targetSha?: string | null; issueTotal?: number | null; failureReason?: string; text: string; at: string }[]; resolvedAt?: string; resolution?: 'keep_first' }
 export type CliTask = {
   comm: 2; requestId: string; prKey: string; prId: number; prUrl: string; sha: string; targetSha?: string; collection?: string; collectionId?: string; projectId?: string; repositoryId?: string
   botId: string; botName: string; mode: 'direct' | 'home'; snapshot: Snapshot; reviewKind: ReviewKind; reviewCheck?: 'none' | 'unavailable'; basis?: Basis
@@ -66,13 +69,38 @@ export type CliTask = {
   skill?: SkillUse
   /** v0.7.3 optional status fields the Bot reported (recorded only, never trusted for validation). */
   skillReported?: string; reviewType?: string
-  lastWait?: { at: string; status: string; outcome?: string }; lastError?: { at: string; code: string; message: string }
+  lastWait?: { at: string; status: string; outcome?: string; turn?: string }; lastError?: { at: string; code: string; message: string }
   attempts: Attempts
   turnDoneAt?: string; deliveredAt?: string; trackFrom?: string; nextAt?: string; watch?: boolean; recovering?: boolean; duplicates?: number; foreign?: number
   /** needs_attention: when it started; cli_unavailable: the phase that continues once the CLI answers again. */
   attentionAt?: string; pausedFrom?: TaskState
   replies?: any[]; reports?: any[]; savedAt?: string; replyId?: string
   refreshedFor?: string; refreshError?: string; refreshTriedAt?: string; code?: string; reason?: string
+  /**
+   * v0.9.0 chat continuation (chat-reuse.ts). `chatPolicy`: the person's choice when sending ('new' = always a new chat).
+   * `chatReuse`: whether this review continued the chat of an earlier one or created its chat; `reuseCount`: which
+   * continuation it is (0 for a new chat); `newChatReason` / `newChatNote`: why a new chat was created; `bindingKey`:
+   * the PR + Bot binding; `previousRequestId`: the review whose chat it continued; `soulHash`: the Bot's SOUL.md then.
+   */
+  chatPolicy?: ChatPolicy; chatReuse?: 'new' | 'reused';
+  /** v0.9.0 Home Chat mode continuing a chat: the review chat the plugin told Home Chat to send to (verified against its report). */
+  continueChatId?: string; reuseCount?: number; reuseLimitAt?: number; newChatReason?: string; newChatNote?: string; bindingKey?: string; previousRequestId?: string; soulHash?: string
+  /** v0.9.0 brief revision (review-protocol BriefTask.briefRev); absent for tasks queued by an earlier version. */
+  briefRev?: number
+  /** v0.9.0 later final results of this request that differ from the first; `previousConflict`: those of the continued review. */
+  statusConflict?: StatusConflict; previousConflict?: StatusConflict
+  /**
+   * v0.9.1 what the person confirmed (or was shown) before sending: a new chat and why, or continuing which chat. Checked
+   * again right before the first side effect; anything else then stops the task (chat_plan_changed, nothing sent).
+   * Absent for tasks of an earlier version (decided at dispatch as before).
+   */
+  chatExpect?: { kind: 'new' | 'reuse'; reason?: string; chatId?: string }
+  /** v0.9.1 the person continued a chat whose Model / Effort could not be proven to match (recorded on the binding). */
+  compatAccepted?: boolean
+  /** v0.9.1 re-showing a continued chat's tab (never focused): opened / present (a tab was there) / off / unsupported / failed. */
+  tab?: { state: 'opened' | 'present' | 'off' | 'unsupported' | 'failed'; at: string; code?: string; focused?: boolean }
+  /** v0.9.1 the「回報 Home Chat」setting when the review was sent (a report also needs it still on when it is sent). */
+  homeReport?: boolean
 }
 /** The current authoritative target of a task's PR (settings read by the worker itself), or why it cannot be read. */
 export type TargetNow = { ok: true; snapshot: Snapshot } | { ok: false; code: string; message: string }
@@ -98,6 +126,20 @@ export type TaskDeps = {
    */
   skillBusy?: (botId: string) => boolean
   briefDir: string
+  /**
+   * v0.9.0 the PR + Bot ↔ chat bindings (SQLite `review_chats`), or undefined while none can be used (a JSON history, the
+   * data center switching): then every review creates a new chat and says why. An engine built without `chats` keeps
+   * the v0.8.7 behaviour (a new chat every time, nothing recorded about it).
+   */
+  chats?: () => ChatStore | undefined
+  /** v0.9.0 continuations of one chat before a new one is created (0 = unlimited; default 5). */
+  reuseLimit?: () => number | Promise<number>
+  /** v0.9.0 sha256 of the Bot's SOUL.md in its home ('' when unreadable). */
+  soulOf?: (homePath: string | undefined) => string
+  /** v0.9.1 whether a continued chat's tab is shown again (setting; default on). Absent = never (background, as v0.9.0). */
+  reopenTab?: () => boolean | Promise<boolean>
+  /** v0.9.1 a review whose result was saved and closed (completed, or the Bot reported it could not review). Never throws into the engine. */
+  onFinished?: (task: CliTask) => void
   now?: () => number
   log?: (m: string) => void
   timing?: Partial<typeof TIMING>
@@ -173,7 +215,19 @@ export const ATTENTION_TEXT: Record<string, string> = {
   tracking_expired: '送出超過 24 小時仍沒有最終結果，已停止自動追蹤；可按「接續追蹤」再試。',
   wait_unproven: 'Orca 無法確認這次送出的回合（可能曾重新啟動），且 Chat 內容不足以判斷；不會自動重送。',
   cli_unavailable: 'Orca CLI 連續無法完成追蹤，已改為低頻重試；不會重送。',
+  // v0.9.0 chat continuation: nothing was sent (a person decides; never queued automatically).
+  chat_busy: blockNote('chat_busy', { state: 'working' }),
+  previous_open: blockNote('previous_open'),
+  previous_conflict: blockNote('previous_conflict'),
+  chat_unverified: blockNote('chat_unverified'),
+  // v0.9.1 the chat plan confirmed before sending no longer holds: nothing was sent; the person sends again and confirms.
+  chat_plan_changed: '送出前確認的審核 Chat 安排已變更，未送出；請重新送審並確認。',
+  chat_compat_unknown: '無法確認原審核 Chat 的 Model／Effort 與目前設定相容，未送出；請重新送審並選擇接續原 Chat 或建立新 Chat。',
+  // The first final result is saved; later different ones are kept beside it for a person (never overwriting it).
+  status_conflict: '同一個請求收到不一致的最終結果：已保存第一個有效結果，後續不同的結果另外保留，未自動覆蓋；請到審核 Chat 確認後按「確認採用第一個結果」。確認前不會接續這個 Chat。',
 }
+/** A turn that Orca merged into another request's turn (e.g. interrupted by an Orca restart) and left without this request's result. */
+const SHARED_NOTE = '這次請求的 AI 回合被併入其他訊息的回合（例如 Orca 重新啟動中斷後），沒有本次請求的最終結果；不會當作完成、不會自動重送。外掛會持續低頻檢查，也可以到審核 Chat 確認。'
 /** needs_attention states the worker keeps checking on its own (never by sending anything). */
 const WATCHED = ['result_missing', 'result_invalid', 'wait_unproven', 'send_unknown', 'sha_unverified', 'cli_unavailable']
 const isAttentionWatch = (code: string) => WATCHED.includes(code)
@@ -439,15 +493,55 @@ export function createTaskEngine(deps: TaskDeps) {
       if (skillBusy(t.botId)) return T.skillWaitMs
       const skill = await skillUse(target, t.mode)
       if (skillBusy(t.botId)) return T.skillWaitMs
+      // v0.9.0: continue the chat of this PR + Bot's last review, or create a new one (and say why). Decided here, right
+      // before the first side effect, from the chat's own state in Orca; nothing is sent to a chat that is not idle.
+      let chat: Partial<CliTask> = {}
+      if (deps.chats) {
+        const d = await decideChat(t, target, skill)
+        if (d.kind === 'error') {
+          if (t.attempts.errors < T.preflightAttempts) { noteError(t, d.error); await commit(t, {}); return backoff(t.attempts.errors) }
+          await attention(t, 'chat_unverified', blockNote('chat_unverified') + '（' + errorOf(d.error).code + '）', { bindingKey: d.bindingKey || undefined }); return null
+        }
+        if (d.kind === 'block') { await attention(t, d.code, d.note, { bindingKey: d.bindingKey, ...(d.previousRequestId ? { previousRequestId: d.previousRequestId } : {}), ...(d.conflict ? { previousConflict: d.conflict } : {}) }); return null }
+        // v0.9.1 never silently: a chat whose Model / Effort cannot be proven is continued only on the person's word.
+        if (d.kind === 'ask') { await attention(t, 'chat_compat_unknown', d.note + ' ' + ATTENTION_TEXT.chat_compat_unknown, { bindingKey: d.bindingKey }); return null }
+        // v0.9.1 what was confirmed before sending must still be what happens (a new chat and its reason, or that chat).
+        const exp = t.chatExpect
+        if (exp) {
+          const same = d.kind === 'reuse' ? exp.kind === 'reuse' && exp.chatId === d.chatId : exp.kind === 'new' && exp.reason === d.reason
+          if (!same) {
+            const was = exp.kind === 'reuse' ? '接續原審核 Chat' : '建立新 Chat（' + (CONFIRM_TEXT[exp.reason || ''] || NEW_CHAT_TEXT[exp.reason || ''] || exp.reason || '') + '）'
+            const is = d.kind === 'reuse' ? '接續原審核 Chat' : '建立新 Chat（' + (d.why || d.note) + '）'
+            await attention(t, 'chat_plan_changed', '送出前確認的是「' + was + '」，派送前重新檢查變成「' + is + '」；原確認不沿用，未送出。請重新送審並確認。', { bindingKey: d.bindingKey || undefined }); return null
+          }
+        }
+        if (d.kind === 'reuse') {
+          const reused: Partial<CliTask> = { chatReuse: 'reused', reuseCount: d.count, reuseLimitAt: d.limit, previousRequestId: d.previousRequestId || undefined, bindingKey: d.bindingKey, soulHash: d.soulHash || undefined, newChatReason: undefined, newChatNote: undefined,
+            homeWorktreeId: target.homeWorktreeId, botName: target.bot.name, sendState: undefined, compatAccepted: d.accepted || undefined, ...(skill ? { skill } : {}) }
+          if (t.mode === 'home') {
+            // Home Chat mode stays Home Chat mode: Home Chat sends the brief to the chat the plugin names and reports it
+            // ([TFSPR-DELEGATED]); the review chat is tracked only after that report is verified to be exactly this chat.
+            if (!target.homeChatId) { await fail(t, 'home_chat_missing', 'Bot「' + target.bot.name + '」沒有唯一的 Home Chat，無法以 Home Chat 主控方式交辦，未送出。'); return null }
+            const next = { ...t, ...reused, continueChatId: d.chatId } as CliTask
+            const file = writeBrief(next)
+            await commit(t, { task: 'sending', ...reused, continueChatId: d.chatId, homeChatId: target.homeChatId, briefFile: file })
+            return 0
+          }
+          // Direct mode: the brief goes straight to the existing review chat.
+          await commit(t, { task: 'sending', chatId: d.chatId, ...reused })
+          return 0
+        }
+        chat = { chatReuse: 'new', reuseCount: 0, newChatReason: d.reason, newChatNote: d.note, bindingKey: d.bindingKey || undefined, soulHash: d.soulHash || undefined }
+      }
       if (t.mode === 'home') {
         if (!target.homeChatId) { await fail(t, 'home_chat_missing', 'Bot「' + target.bot.name + '」沒有唯一的 Home Chat，無法以 Home Chat 主控方式交辦，未送出。'); return null }
         const file = writeBrief({ ...t, ...(skill ? { skill } : {}) })
         // A cancel written meanwhile wins (compare-and-set): nothing is sent then.
-        await commit(t, { task: 'sending', homeWorktreeId: target.homeWorktreeId, homeChatId: target.homeChatId, briefFile: file, sendState: undefined, botName: target.bot.name, ...(skill ? { skill } : {}) })
+        await commit(t, { task: 'sending', homeWorktreeId: target.homeWorktreeId, homeChatId: target.homeChatId, briefFile: file, sendState: undefined, botName: target.bot.name, ...(skill ? { skill } : {}), ...chat })
         return 0
       }
       // The operation ID is durable before the launch: a lost answer or a restart retries this same ID.
-      await commit(t, { task: 'launching', launchState: 'launching', operationId: newOperationId(now()), homeWorktreeId: target.homeWorktreeId, botName: target.bot.name, ...(skill ? { skill } : {}) })
+      await commit(t, { task: 'launching', launchState: 'launching', operationId: newOperationId(now()), homeWorktreeId: target.homeWorktreeId, botName: target.bot.name, ...(skill ? { skill } : {}), ...chat })
       return 0
     } finally { preflight.delete(t.requestId) }
   }
@@ -461,13 +555,184 @@ export function createTaskEngine(deps: TaskDeps) {
     if (!target.homePath) return { state: 'fallback', status: 'unknown' }
     try { const s = await deps.skillOf(target.bot, target.homePath, mode); return s && (s.state === 'installed' || s.state === 'fallback') ? s : { state: 'fallback', status: 'unknown' } } catch { return { state: 'fallback', status: 'unknown' } }
   }
+  // ---- v0.9.0 chat continuation -------------------------------------------------------------------------------------
+  const chatStore = (): ChatStore | undefined => { try { return deps.chats?.() } catch { return undefined } }
+  const reuseLimit = async () => { try { const v = await deps.reuseLimit?.(); return Number.isInteger(v) && (v as number) >= 0 ? v as number : REUSE_DEFAULT_LIMIT } catch { return REUSE_DEFAULT_LIMIT } }
+  const fingerprintOf = (t: CliTask, agent: string, skill: SkillUse | undefined, soulHash: string): Fingerprint => ({ agent, model: t.snapshot?.model || '', effort: t.snapshot?.effort || '', mode: t.mode, scopeType: t.snapshot?.reviewType || '', scopeLabel: t.snapshot?.reviewLabel || '', skill: skillTag(skill), soulHash })
+  const conflictOf = (first: FinalResult, later: FinalResult[]): StatusConflict => ({ firstReplyId: first.replyId, detectedAt: iso(), items: later.slice(0, 10).map(c => ({ replyId: c.replyId, phase: String(c.status.phase), ...(c.status.review ? { conclusion: c.status.review.conclusion, sourceSha: c.status.review.sourceSha ?? null, targetSha: c.status.review.targetSha ?? null, issueTotal: Array.isArray(c.status.review.issues) ? c.status.review.issues.length : null } : {}), ...(c.status.failureReason ? { failureReason: String(c.status.failureReason).slice(0, 300) } : {}), text: c.text.slice(0, 2000), at: iso() })) })
+  type ChatDecision =
+    | { kind: 'new'; reason: string; note: string; why: string; bindingKey: string; soulHash: string; binding?: ChatBinding | null }
+    | { kind: 'reuse'; chatId: string; count: number; limit: number; previousRequestId: string; bindingKey: string; soulHash: string; binding: ChatBinding; accepted?: boolean }
+    | { kind: 'ask'; chatId: string; count: number; limit: number; note: string; previousRequestId: string; bindingKey: string; soulHash: string; binding: ChatBinding }
+    | { kind: 'block'; code: string; note: string; bindingKey: string; soulHash: string; chatId: string; previousRequestId?: string; conflict?: StatusConflict; state?: string }
+    | { kind: 'error'; error: unknown; bindingKey: string; soulHash: string }
+  /**
+   * Continue the bound chat, create a new one (with the reason), or stop (`block`: the chat is not idle, its previous
+   * review is not closed, or that review's result is in conflict). Only reads: nothing is sent or changed in Orca.
+   */
+  async function decideChat(t: CliTask, target: BotTarget, skill: SkillUse | undefined): Promise<ChatDecision> {
+    let soulHash = ''
+    try { soulHash = deps.soulOf?.(target.homePath) || '' } catch {}
+    const key = bindingKey(t)
+    const fresh = (reason: string, note?: string, binding?: ChatBinding | null, why?: string): ChatDecision => ({ kind: 'new', reason, note: note || NEW_CHAT_TEXT[reason] || reason, why: why || CONFIRM_TEXT[reason] || note || NEW_CHAT_TEXT[reason] || reason, bindingKey: key, soulHash, binding })
+    if (t.chatPolicy === 'new') return fresh('user_new')
+    if (!key) return fresh('identity_incomplete')
+    const store = chatStore()
+    if (!store) return fresh('no_store')
+    let b: ChatBinding | null
+    try { b = store.get(key) } catch { return fresh('store_error') }
+    const agentNow = target.bot.agent || t.snapshot.agent
+    const plan = planChat(b, fingerprintOf(t, agentNow, skill, soulHash), await reuseLimit(), t.chatPolicy || 'auto')
+    if (!plan.reuse && !plan.ask) return fresh(plan.reason, plan.note, b, plan.why)
+    const block = (code: string, v: { state?: string; req?: string } = {}, extra: Partial<Extract<ChatDecision, { kind: 'block' }>> = {}): ChatDecision => ({ kind: 'block', code, note: blockNote(code, v), bindingKey: key, soulHash, chatId: plan.chatId, ...extra })
+    // A review of this plugin on that chat that has not ended: never a second request on top of it.
+    // (A Home Chat continuation names the chat in `continueChatId` until Home Chat's report is verified.)
+    const open = Object.values(await readAll()).find(x => x && x.comm === 2 && x.requestId !== t.requestId && (x.chatId === plan.chatId || x.continueChatId === plan.chatId) &&!TERMINAL.includes(x.task) && !(x.task === 'needs_attention' && !x.sendState && !x.launchState && !x.attempts?.send))
+    if (open) return open.taskCode === 'status_conflict' ? block('previous_conflict', { req: open.requestId }, { previousRequestId: open.requestId }) : block('previous_open', { req: open.requestId }, { previousRequestId: open.requestId })
+    try {
+      const caps = await deps.cli.capabilities()
+      if (caps.features && (caps.features as any).botChatsAll === false) return fresh('cli_no_all', undefined, b)
+    } catch {}
+    try {
+      const [c, sh] = await Promise.all([deps.cli.botChats(t.botId, true), deps.cli.show(plan.chatId)])
+      if (!sh.ok) { if (['agent_unknown', 'selector_not_found'].includes(sh.error.code)) return fresh('chat_missing', undefined, b); throw new CliError(sh.error.message, sh.error.code) }
+      const listed = c.chats.some(x => x.id === plan.chatId && !x.home), named = !c.bot || c.bot.toLowerCase() === target.bot.name.toLowerCase()
+      // A closed chat shows no places (PoC 10b): only a place in another workspace says it is not this Bot's.
+      if (!listed || !named || sh.places.some(p => p.worktreeId && p.worktreeId !== target.homeWorktreeId)) return fresh('chat_foreign', undefined, b)
+      const r = await deps.cli.read(plan.chatId, READ_LIMIT_MAX)
+      if (!r.ok) { if (r.error.code === 'agent_unknown') return fresh('chat_missing', undefined, b); if (r.error.code === 'fenced') return fresh('chat_fenced', undefined, b); throw new CliError(r.error.message, r.error.code) }
+      // v0.9.1 the chat's own Agent as Orca reports it (the binding records what was asked for when it was created).
+      const actual = String(r.agent || sh.places.find(p => p.agent)?.agent || '')
+      if (actual && actual !== agentNow) return fresh('chat_agent', fill(NEW_CHAT_TEXT.chat_agent, { from: actual, to: agentNow }), b, fill(CONFIRM_TEXT.chat_agent, { from: actual, to: agentNow }))
+      const busy = chatBusy(sh.places, r)
+      if (busy) return block('chat_busy', { state: busy })
+      // The previous review's result is checked again: the chat may have given a different final result since.
+      if (b!.lastRequestId) {
+        const f = findResult(r.entries as Entry[], { requestId: b!.lastRequestId, prId: t.prId }, sha256)
+        const n = f.final ? f.conflicts.length : 0
+        if (n && !(b!.resolvedRequestId === b!.lastRequestId && (b!.resolvedConflicts || 0) >= n)) {
+          const conflict = conflictOf(f.final!, f.conflicts)
+          try { deps.history()?.ingest({ requestId: b!.lastRequestId, comm: 2, prUrl: t.prUrl, prKey: t.prKey, prId: t.prId, botId: t.botId, snapshot: t.snapshot, updatedAt: iso(), statusConflict: conflict }, 'cli-v2') } catch {}
+          return block('previous_conflict', { req: b!.lastRequestId }, { previousRequestId: b!.lastRequestId, conflict })
+        }
+      }
+      if (plan.ask) return { kind: 'ask', chatId: plan.chatId, count: plan.count, limit: plan.limit, note: plan.note, previousRequestId: b!.lastRequestId, bindingKey: key, soulHash, binding: b! }
+      return { kind: 'reuse', chatId: plan.chatId, count: plan.count, limit: plan.limit, previousRequestId: b!.lastRequestId, bindingKey: key, soulHash, binding: b!, ...(plan.accepted ? { accepted: true } : {}) }
+    } catch (e) { return { kind: 'error', error: e, bindingKey: key, soulHash } }
+  }
+  /**
+   * Records which chat this PR + Bot continues next time, once the brief reached the chat: a new chat replaces the
+   * binding (keeping the chat it replaced and why); a continuation counts up. A failure here never stops the review.
+   */
+  function bindChat(t: CliTask) {
+    if (!deps.chats || !t.bindingKey || !t.chatReuse || !UUID.test(String(t.chatId))) return
+    const store = chatStore()
+    if (!store) return
+    try {
+      const cur = store.get(t.bindingKey), at = iso()
+      if (t.chatReuse === 'reused') {
+        // The binding moved to another chat meanwhile (another review created one): that newer binding stays.
+        // v0.9.1 a continuation the person accepted although its Model / Effort could not be proven: remembered for exactly
+        // this setting, so the same combination is not asked again (a different one is).
+        if (cur && cur.chatId === t.chatId) store.put({ ...cur, reuseCount: Math.max(cur.reuseCount, t.reuseCount || 0), lastRequestId: t.requestId, updatedAt: at, ...(t.compatAccepted ? { compatAck: modelKey(fingerprintOf(t, t.snapshot.agent, t.skill, t.soulHash || '')) } : {}) })
+        return
+      }
+      if (cur && cur.lastRequestId === t.requestId) return
+      const fp = fingerprintOf(t, t.snapshot.agent, t.skill, t.soulHash || '')
+      store.put({ key: t.bindingKey, collection: collectionKey(t.collection), projectId: String(t.projectId || '').toLowerCase(), repositoryId: String(t.repositoryId || '').toLowerCase(), prId: t.prId, botId: String(t.botId).toLowerCase(), chatId: t.chatId!, ...fp,
+        reuseCount: 0, createdAt: at, updatedAt: at, createdRequestId: t.requestId, lastRequestId: t.requestId, ...(cur && cur.chatId !== t.chatId ? { previousChatId: cur.chatId, replacedReason: t.newChatReason || '' } : {}) })
+    } catch (e) { log('[TFSPR] 無法記錄審核 Chat 對應（' + errorOf(e).code + '）') }
+  }
+  /** Marks a status conflict as seen by a person in the binding, so the next continuation does not stop for it again. */
+  function markResolved(key: string | undefined, requestId: string, count: number) {
+    if (!key) return
+    const store = chatStore()
+    try { const cur = store?.get(key); if (cur && cur.lastRequestId === requestId) store!.put({ ...cur, resolvedRequestId: requestId, resolvedConflicts: count, updatedAt: iso() }) } catch {}
+  }
+  /**
+   * v0.9.0 what a send would do with the chat now (dispatch.send asks before queueing): continue it (which
+   * continuation), create a new one (why), or stop (why). Reads only; the task engine decides again at dispatch.
+   */
+  async function previewChat(t: CliTask) {
+    if (!deps.chats) return null
+    let target: BotTarget
+    try { target = await resolveBotTarget(deps.cli, t.botId) } catch { return null }
+    const d = await decideChat(t, target, await skillUse(target, t.mode))
+    return d.kind === 'reuse' ? { reuse: true, chatId: d.chatId, count: d.count, limit: d.limit, previousRequestId: d.previousRequestId, ...(d.accepted ? { accepted: true } : {}) }
+      : d.kind === 'ask' ? { reuse: false, ask: true, reason: 'compat_unknown', note: d.note, why: d.note, chatId: d.chatId, count: d.count, limit: d.limit, previousRequestId: d.previousRequestId }
+        : d.kind === 'new' ? { reuse: false, reason: d.reason, note: d.note, why: d.why, hadChat: !!d.binding }
+          : d.kind === 'block' ? { reuse: false, block: d.code, note: d.note, previousRequestId: d.previousRequestId || '' }
+            : { reuse: false, block: 'chat_unverified', note: blockNote('chat_unverified') }
+  }
+  /** The person's answer to a status conflict: the first result stays; the later ones stay recorded beside it. */
+  async function resolveConflict(requestId: string) {
+    const t = await get(requestId)
+    if (!t) return { ok: false, message: '找不到這個審核任務。' }
+    t.attempts = { ...ZERO, ...(t.attempts || {}) }
+    if (t.task === 'needs_attention' && t.taskCode === 'status_conflict' && t.statusConflict) {
+      const sc: StatusConflict = { ...t.statusConflict, resolvedAt: iso(), resolution: 'keep_first' }
+      const kept = '你已確認採用第一個最終結果；後續不一致的結果保留在審核歷程，未覆蓋。'
+      // The first result decides how the task ends, exactly as it would have without the conflict.
+      const firstFailed = t.replies?.[0]?.phase === 'failed'
+      const ok = firstFailed ? await fail(t, 'bot_failed', 'Bot 回報無法完成審核。' + kept, { statusConflict: sc }) : await commit(t, { task: 'completed', statusConflict: sc, taskNote: kept })
+      if (!ok) return { ok: false, message: '任務狀態剛剛變更，請重新整理後再試。' }
+      try { deps.history()?.ingest(historyInput(t), 'cli-v2') } catch {}
+      markResolved(t.bindingKey, t.requestId, sc.items.length)
+      finished(t, t.replies?.[0] ? { phase: t.replies[0].phase, ...firstReport(t) } : undefined)
+      return { ok: true, task: t }
+    }
+    if (t.task === 'needs_attention' && t.taskCode === 'previous_conflict' && t.previousRequestId) {
+      const prev = await get(t.previousRequestId)
+      if (prev && prev.task === 'needs_attention' && prev.taskCode === 'status_conflict') return { ok: false, message: '請先在前次審核（請求 ' + prev.requestId + '）確認採用第一個結果。' }
+      if (t.previousConflict) {
+        const sc: StatusConflict = { ...t.previousConflict, resolvedAt: iso(), resolution: 'keep_first' }
+        try { deps.history()?.ingest({ requestId: t.previousRequestId, comm: 2, prUrl: t.prUrl, prKey: t.prKey, prId: t.prId, botId: t.botId, snapshot: t.snapshot, updatedAt: iso(), statusConflict: sc }, 'cli-v2') } catch {}
+        markResolved(t.bindingKey, t.previousRequestId, sc.items.length)
+      }
+      // Back to the queue: the chat is checked again before anything is sent.
+      if (!(await commit(t, { task: 'queued', taskCode: undefined, taskNote: undefined, previousConflict: undefined, attentionAt: undefined, watch: undefined, attempts: { ...t.attempts, errors: 0, streak: 0 } }))) return { ok: false, message: '任務狀態剛剛變更，請重新整理後再試。' }
+      schedule(t.requestId, 0)
+      return { ok: true, task: t }
+    }
+    return { ok: false, message: '這個任務沒有需要確認的結果衝突。' }
+  }
+  /**
+   * v0.9.0 before a send (dispatch.send found `previous_conflict`): the person keeps the first result of the review the
+   * continuation would follow, so this send continues the chat. The earlier task that still waits for that answer is
+   * closed exactly as「確認採用第一個結果」on it would; a conflict found only in the chat is recorded as resolved in
+   * the history and the binding. Nothing is sent here; the caller previews again (the chat is re-checked).
+   */
+  async function acceptPrevious(t: CliTask) {
+    if (!deps.chats) return { ok: false, message: '這個版本沒有可接續的審核 Chat。' }
+    let target: BotTarget
+    try { target = await resolveBotTarget(deps.cli, t.botId) } catch (e) { return { ok: false, message: errorOf(e).message } }
+    const d = await decideChat(t, target, await skillUse(target, t.mode))
+    if (d.kind !== 'block' || d.code !== 'previous_conflict' || !d.previousRequestId) return { ok: true, changed: false }
+    const prev = await get(d.previousRequestId)
+    if (prev && prev.task === 'needs_attention' && prev.taskCode === 'status_conflict') {
+      const r = await resolveConflict(prev.requestId)
+      return r.ok ? { ok: true, changed: true, previousRequestId: prev.requestId } : { ok: false, message: r.message }
+    }
+    if (!d.conflict) return { ok: false, message: '前次審核（請求 ' + d.previousRequestId + '）的結果衝突無法確認，請稍後再試。' }
+    const sc: StatusConflict = { ...d.conflict, resolvedAt: iso(), resolution: 'keep_first' }
+    try { deps.history()?.ingest({ requestId: d.previousRequestId, comm: 2, prUrl: t.prUrl, prKey: t.prKey, prId: t.prId, botId: t.botId, snapshot: t.snapshot, updatedAt: iso(), statusConflict: sc }, 'cli-v2') } catch {}
+    markResolved(d.bindingKey, d.previousRequestId, sc.items.length)
+    return { ok: true, changed: true, previousRequestId: d.previousRequestId }
+  }
+
   function writeBrief(t: CliTask) {
     mkdirSync(deps.briefDir, { recursive: true })
     const file = join(deps.briefDir, t.requestId + '.md'), tmp = file + '.' + process.pid + '.tmp'
     writeFileSync(tmp, '﻿' + reviewBrief(briefOf(t)), 'utf8'); renameSync(tmp, file)
     return file
   }
-  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck, ...(t.skill ? { skill: t.skill } : {}), ...(t.snapshot?.reviewLabel ? { reviewLabel: t.snapshot.reviewLabel } : {}), ...(t.basis ? { basis: t.basis } : {}) })
+  const briefOf = (t: CliTask) => ({ requestId: t.requestId, prId: t.prId, prUrl: t.prUrl, sha: t.sha, targetSha: t.targetSha, botId: t.botId, botName: t.botName, reviewKind: t.reviewKind, reviewCheck: t.reviewCheck, ...(t.skill ? { skill: t.skill } : {}), ...(t.snapshot?.reviewLabel ? { reviewLabel: t.snapshot.reviewLabel } : {}), ...(t.basis ? { basis: t.basis } : {}),
+    ...(t.briefRev ? { briefRev: t.briefRev } : {}), ...(t.chatReuse === 'reused' && t.previousRequestId ? { continuation: { previousRequestId: t.previousRequestId, count: t.reuseCount || 1, limit: t.reuseLimitAt ?? 0 } } : {}) })
+  /**
+   * v0.9.0 a Home Chat hand-over: every Home Chat mode task, a new review chat or a continuation alike (Home Chat sends
+   * a continuation to the chat the plugin names, `continueChatId`; it is never skipped).
+   */
+  const viaHome = (t: CliTask) => t.mode === 'home'
 
   async function launching(t: CliTask): Promise<number | null> {
     if (deps.paused()) return 30000
@@ -524,16 +789,36 @@ export function createTaskEngine(deps: TaskDeps) {
     return 0
   }
 
-  const sendTarget = (t: CliTask) => t.mode === 'home' ? t.homeChatId! : t.chatId!
+  const sendTarget = (t: CliTask) => viaHome(t) ? t.homeChatId! : t.chatId!
   const markSend = (t: CliTask, outcome: SendAttempt['outcome'], code?: string): SendAttempt[] => {
     const list = [...(t.sends || [])], last = list[list.length - 1]
     if (last && last.n === t.attempts.send) list[list.length - 1] = { ...last, outcome, ...(code ? { code } : {}) }
     return list.slice(-10)
   }
+  /**
+   * v0.9.1 a continued review chat gets its tab back (setting on) before the review goes to it, without focus: a chat
+   * Orca shows somewhere (`agent show` lists a place) is left alone; otherwise `bot chats open` without --focus. Any
+   * failure is recorded only: the dispatch and the tracking go on exactly the same.
+   */
+  async function reopenTab(t: CliTask): Promise<NonNullable<CliTask['tab']>> {
+    const at = iso(), chat = viaHome(t) ? t.continueChatId : t.chatId
+    try { if (!deps.reopenTab || !(await deps.reopenTab())) return { state: 'off', at } } catch { return { state: 'off', at } }
+    if (!chat || !UUID.test(chat)) return { state: 'failed', at, code: 'no_chat' }
+    try {
+      const caps = await deps.cli.capabilities()
+      if (!(caps.features as any)?.chatOpen || typeof (deps.cli as any).openChatQuiet !== 'function') return { state: 'unsupported', at }
+      // `agent show` lists a place for a chat whose tab is closed too (verified 2026-12-17 on Orca 1.4.311: PR 84194's
+      // chat had a place but no tab in its workspace), so it cannot tell whether a tab is shown: always ask Orca to show
+      // it. `bot chats open` without --focus shows the chat's own tab (never a new chat) and leaves the focus alone.
+      const r = await deps.cli.openChatQuiet(t.botId, chat)
+      return { state: 'opened', at, ...(r.focused ? { focused: true } : {}) }
+    } catch (e) { const x = errorOf(e); log('[TFSPR] 無法重新顯示審核 Chat 頁籤（' + x.code + '），審核照常派送'); return { state: 'failed', at, code: x.code } }
+  }
   async function sending(t: CliTask): Promise<number | null> {
     if (deps.paused() && !t.attempts.send) return 30000
+    if (t.chatReuse === 'reused' && !t.tab && !t.attempts.send && !t.orcaRequestId) { const tab = await reopenTab(t); if (!(await commit(t, { tab }))) return 0 }
     const target = sendTarget(t)
-    const text = t.mode === 'home' ? homeBrief(briefOf(t), { briefFile: t.briefFile!, homeWorktreeId: t.homeWorktreeId!, agent: t.snapshot.agent }) : reviewBrief(briefOf(t))
+    const text = viaHome(t) ? homeBrief(briefOf(t), { briefFile: t.briefFile!, homeWorktreeId: t.homeWorktreeId!, agent: t.snapshot.agent, ...(t.continueChatId ? { continueChatId: t.continueChatId } : {}) }) : reviewBrief(briefOf(t))
     if (text.length > BRIEF_MAX) { await fail(t, 'brief_too_long', '審核內容超過單次送出上限，未送出。'); return null }
     // A request ID already known (saved right after an earlier send): it was accepted; never a second send.
     if (t.orcaRequestId) return sentOk(t, t.orcaRequestId)
@@ -562,18 +847,24 @@ export function createTaskEngine(deps: TaskDeps) {
     return sentOk(t, r.requestId)
   }
   async function sentOk(t: CliTask, requestId: string) {
-    if (t.mode === 'home') await commit(t, { task: 'delegating', sendState: 'sent', homeRequestId: requestId, orcaRequestId: undefined, deliveredAt: t.deliveredAt || iso(), recovering: undefined })
-    else await commit(t, { task: 'sent', sendState: 'sent', orcaRequestId: requestId, deliveredAt: t.deliveredAt || iso(), recovering: undefined })
+    if (viaHome(t)) await commit(t, { task: 'delegating', sendState: 'sent', homeRequestId: requestId, orcaRequestId: undefined, deliveredAt: t.deliveredAt || iso(), recovering: undefined })
+    else {
+      // v0.9.0 a continued chat is renamed to this request (the title is how a person finds it; best effort).
+      if (t.chatReuse === 'reused' && !t.renamed) { const name = chatTitle(t.prId, t.reviewKind, t.requestId); try { if (await deps.cli.rename(t.chatId!, name)) t.chatTitle = name } catch {} t.renamed = true }
+      if (await commit(t, { task: 'sent', sendState: 'sent', orcaRequestId: requestId, deliveredAt: t.deliveredAt || iso(), recovering: undefined })) bindChat(t)
+    }
     return 0
   }
   /** Whether the chat holds this task's message: the review brief (direct) or the Home brief (Home Chat). */
-  const holdsOwn = (t: CliTask, entries: Entry[]) => t.mode === 'home' ? entries.some(e => e.kind === 'message' && e.role === 'user' && e.text.includes(homeMark(t.requestId))) : holdsBrief(entries, t.requestId)
+  const holdsOwn = (t: CliTask, entries: Entry[]) => viaHome(t) ? entries.some(e => e.kind === 'message' && e.role === 'user' && e.text.includes(homeMark(t.requestId))) : holdsBrief(entries, t.requestId)
   /** Found in the chat: sent, tracked by reading (no Orca request ID is known). */
   async function foundSent(t: CliTask, by: 'chat' | 'user') {
     const note = by === 'user' ? '你已確認審核內容送達；改以讀取 Chat 追蹤。' : '送出回應不明，已在 Chat 找到審核內容；改以讀取 Chat 追蹤。'
     const sends = markSend(t, 'accepted', by === 'user' ? 'confirmed_by_user' : 'found_in_chat')
-    if (t.mode === 'home') return commit(t, { task: 'delegating', sendState: 'sent', sendConfirmedBy: by, sends, deliveredAt: t.deliveredAt || iso(), recovering: undefined, taskNote: note, attempts: { ...t.attempts, streak: 0 } })
-    return commit(t, { task: 'sent', sendState: 'sent', sendConfirmedBy: by, sends, deliveredAt: t.deliveredAt || iso(), recovering: undefined, taskNote: note, attempts: { ...t.attempts, streak: 0 } })
+    if (viaHome(t)) return commit(t, { task: 'delegating', sendState: 'sent', sendConfirmedBy: by, sends, deliveredAt: t.deliveredAt || iso(), recovering: undefined, taskNote: note, attempts: { ...t.attempts, streak: 0 } })
+    const ok = await commit(t, { task: 'sent', sendState: 'sent', sendConfirmedBy: by, sends, deliveredAt: t.deliveredAt || iso(), recovering: undefined, taskNote: note, attempts: { ...t.attempts, streak: 0 } })
+    if (ok) bindChat(t)
+    return ok
   }
   /**
    * The outcome of a send is not proven. The chat is read (100 entries) for this task's mark, a few times with growing
@@ -647,7 +938,7 @@ export function createTaskEngine(deps: TaskDeps) {
   async function verifyChild(t: CliTask, d: { childSessionId: string; childRequestId: string }): Promise<number | null> {
     let why = '', link: 'linked' | 'request_unlinked' = 'request_unlinked'
     try {
-      const [c, s, rd] = await Promise.all([deps.cli.botChats(t.botId), deps.cli.show(d.childSessionId), deps.cli.read(d.childSessionId, READ_LIMIT_MAX)])
+      const [c, s, rd] = await Promise.all([deps.cli.botChats(t.botId, !!t.continueChatId), deps.cli.show(d.childSessionId), deps.cli.read(d.childSessionId, READ_LIMIT_MAX)])
       let w: Awaited<ReturnType<OrcaCli['wait']>> | null = null
       try { w = await deps.cli.wait(d.childRequestId, 1) } catch {}
       const listed = c.chats.some(x => x.id === d.childSessionId && !x.home), named = !c.bot || c.bot.toLowerCase() === t.botName.toLowerCase()
@@ -655,7 +946,9 @@ export function createTaskEngine(deps: TaskDeps) {
       const brief = rd.ok ? briefState(rd.entries as Entry[], t.requestId, reviewBrief(briefOf(t))) : 'missing'
       const linkedTo = w && w.ok && w.status !== 'unproven' ? w.sessionId : ''
       if (linkedTo) link = linkedTo === d.childSessionId ? 'linked' : 'request_unlinked'
-      why = !listed ? '子 Chat 不在 Bot 的 Chat 清單' : !named ? 'Orca 回傳的 Bot 名稱不符' : !s.ok ? '無法讀取子 Chat 狀態' : !inHome ? '子 Chat 不在 Bot 的 Home 工作區'
+      // v0.9.0 a continuation: Home Chat must have sent to exactly the chat the plugin named (never a new or another chat).
+      why = t.continueChatId && d.childSessionId !== t.continueChatId ? '回報的審核 Chat 不是外掛指定的原審核 Chat（指定 ' + t.continueChatId + '）'
+        : !listed ? '子 Chat 不在 Bot 的 Chat 清單' : !named ? 'Orca 回傳的 Bot 名稱不符' : !s.ok ? '無法讀取子 Chat 狀態' : !inHome ? '子 Chat 不在 Bot 的 Home 工作區'
         : brief === 'missing' ? '子 Chat 沒有本次的審核內容' : brief === 'altered' ? '子 Chat 的審核內容與本次正式內容不一致' : linkedTo && linkedTo !== d.childSessionId ? '回報的請求 ID 屬於另一個 Chat' : ''
     } catch (e) {
       noteError(t, e)
@@ -667,9 +960,9 @@ export function createTaskEngine(deps: TaskDeps) {
     if (why) { await attention(t, 'delegation_invalid', 'Home Chat 回報的審核 Chat 無法驗證：' + why + '。未接續追蹤，不會自動重送。', { delegatedRequestId: d.childRequestId }); return null }
     const name = chatTitle(t.prId, t.reviewKind, t.requestId)
     try { if (await deps.cli.rename(d.childSessionId, name)) t.chatTitle = name } catch {}
-    await commit(t, { task: 'delegated', chatId: d.childSessionId, delegatedRequestId: d.childRequestId, delegationCheck: link, orcaRequestId: link === 'linked' ? d.childRequestId : undefined,
+    if (await commit(t, { task: 'delegated', chatId: d.childSessionId, delegatedRequestId: d.childRequestId, delegationCheck: link, orcaRequestId: link === 'linked' ? d.childRequestId : undefined,
       taskNote: link === 'linked' ? undefined : 'Orca 無法證明 Home Chat 回報的請求 ID 屬於這個審核 Chat；不使用該請求 ID，改以讀取 Chat 追蹤。',
-      turnDoneAt: undefined, recovering: undefined, attempts: { ...t.attempts, delegation: 0, streak: 0 } })
+      turnDoneAt: undefined, recovering: undefined, attempts: { ...t.attempts, delegation: 0, streak: 0 } })) bindChat(t)
     return 0
   }
 
@@ -687,7 +980,7 @@ export function createTaskEngine(deps: TaskDeps) {
     let w
     try { w = await deps.cli.wait(t.orcaRequestId, T.waitSeconds) } catch (e) { return transient(t, e, true) }
     if (!w.ok) return transient(t, new CliError(w.error.message, w.error.code))
-    const lastWait = { at: iso(), status: w.status, outcome: w.outcome }
+    const lastWait = { at: iso(), status: w.status, outcome: w.outcome, ...(w.turn ? { turn: w.turn } : {}) }
     const reset = healthy(t)
     switch (w.status) {
       case 'timed_out': {
@@ -737,6 +1030,8 @@ export function createTaskEngine(deps: TaskDeps) {
     const found = findResult(r.entries as Entry[], task, sha256)
     if (found.final) {
       await commit(t, { task: 'validating', attempts: { ...t.attempts, sha: 0 }, duplicates: found.duplicates || undefined, foreign: found.foreign || undefined, recovering: undefined, watch: undefined,
+        // v0.9.0: the first valid final result is the one validated and saved; different later ones are kept for a person.
+        statusConflict: found.conflicts.length ? conflictOf(found.final, found.conflicts) : undefined,
         replyId: found.final.replyId,
         replies: [{ id: found.final.replyId, type: 'status', subject: '', body: found.final.text.slice(0, 4000), at: iso(), requestId: t.requestId, phase: found.final.status.phase, schemaVersion: 2, chatId: t.chatId }],
         reports: [{ replyId: found.final.replyId, requestId: t.requestId, phase: found.final.status.phase, receivedAt: iso(), ...(found.final.status.reviewType ? { reviewType: found.final.status.reviewType } : {}), ...(found.final.status.skill ? { skill: found.final.status.skill } : {}), ...(found.final.status.review ? { review: found.final.status.review } : { failureReason: found.final.status.failureReason }) }] })
@@ -746,6 +1041,9 @@ export function createTaskEngine(deps: TaskDeps) {
     if (t.lastWait?.status === 'unproven' && !r.entries.some(e => e.kind === 'message' && e.role === 'assistant')) { if (t.task !== 'needs_attention' || t.taskCode !== 'wait_unproven') await attention(t, 'wait_unproven'); return T.slowWatchMs }
     if (found.confirm) { if (t.task !== 'needs_confirmation') await commit(t, { task: 'needs_confirmation', recovering: undefined }); return 60000 }
     if (found.invalid) { if (t.task !== 'needs_attention' || t.taskCode !== 'result_invalid') await attention(t, 'result_invalid', '收到的審核狀態不符合協議（' + found.invalid + '），未保存；會繼續等候正確的結果。'); return T.slowWatchMs }
+    // v0.9.0: a turn Orca merged into another request's turn (PoC: interrupted by a restart) ended without this result:
+    // never completed on `wait` done/shared alone; a person checks (still watched, a late result is taken).
+    if (t.lastWait?.turn === 'shared') { if (t.task !== 'needs_attention' || t.taskCode !== 'result_missing') await attention(t, 'result_missing', SHARED_NOTE); return T.slowWatchMs }
     // The turn ended without a result: the Bot may still finish in a later turn. Wait, then ask for a person.
     const doneAt = Date.parse(t.turnDoneAt || iso())
     if (now() - doneAt >= T.resultGraceMs) { if (t.task !== 'needs_attention' || t.taskCode !== 'result_missing') await attention(t, 'result_missing'); return T.slowWatchMs }
@@ -791,14 +1089,24 @@ export function createTaskEngine(deps: TaskDeps) {
     if (!ok) { t.attempts.errors++; t.lastError = { at: iso(), code: h ? 'history_write' : 'history_unavailable', message: h ? '審核歷程暫時無法寫入，稍後重試。' : '資料中心目前無法使用，稍後重試保存。' }; await commit(t, {}); return backoff(t.attempts.errors) }
     const phase = t.reports?.[0]?.phase
     stats.completed++
-    if (phase === 'failed') await commit(t, { task: 'failed', taskCode: 'bot_failed', taskNote: 'Bot 回報無法完成審核：' + String(t.reports?.[0]?.failureReason || '').slice(0, 300), savedAt: iso(), reports: undefined, nextAt: undefined })
-    else await commit(t, { task: 'completed', savedAt: iso(), reports: undefined, nextAt: undefined, taskCode: undefined, taskNote: t.shaCheck === 'missing' ? 'Bot 沒有回報完整的 Source／Target SHA：結果已保存為未驗證版本，不會視為目前版本已審核。' : undefined })
+    // v0.9.0: saved (the first result), but not closed until a person looked at the different later result(s).
+    if (t.statusConflict && !t.statusConflict.resolvedAt) { await commit(t, { task: 'needs_attention', taskCode: 'status_conflict', taskNote: ATTENTION_TEXT.status_conflict, watch: false, attentionAt: iso(), savedAt: iso(), reports: undefined, nextAt: undefined }); return null }
+    const result = t.reports?.[0]
+    let closed = false
+    if (phase === 'failed') closed = await commit(t, { task: 'failed', taskCode: 'bot_failed', taskNote: 'Bot 回報無法完成審核：' + String(t.reports?.[0]?.failureReason || '').slice(0, 300), savedAt: iso(), reports: undefined, nextAt: undefined })
+    else closed = await commit(t, { task: 'completed', savedAt: iso(), reports: undefined, nextAt: undefined, taskCode: undefined, taskNote: t.shaCheck === 'missing' ? 'Bot 沒有回報完整的 Source／Target SHA：結果已保存為未驗證版本，不會視為目前版本已審核。' : undefined })
+    if (closed) finished(t, result)
     return null
   }
+  /** v0.9.1 the first saved result of a task, as reported (for the Home Chat summary). */
+  const firstReport = (t: CliTask) => { try { const line = String(t.replies?.[0]?.body || '').split(/\r?\n/).find(l => l.startsWith('[TFSPR-STATUS]')); const s = line ? JSON.parse(line.slice('[TFSPR-STATUS]'.length).trim()) : null; return s ? { review: s.review, failureReason: s.failureReason } : {} } catch { return {} } }
+  /** v0.9.1 a closed review (result saved): tells the worker (Home Chat summary); a failure there never reaches the task. */
+  function finished(t: CliTask, result: any) { try { deps.onFinished?.({ ...clean(t), reports: result ? [result] : [] } as CliTask) } catch {} }
   /** What the review history keeps of a task (the same event shape the relay and the ledger use). */
   function historyInput(t: CliTask) {
     const { replies, reports, ...rest } = t
-    return { ...rest, state: deliveryOf(t), replies: replies ?? [], reports: reports ?? [] }
+    const route = dispatchRoute(t)
+    return { ...rest, ...(route ? { dispatchRoute: route } : {}), state: deliveryOf(t), replies: replies ?? [], reports: reports ?? [] }
   }
 
   // ---- Public interface --------------------------------------------------------------------------------------
@@ -884,16 +1192,26 @@ export function createTaskEngine(deps: TaskDeps) {
   async function activeFor(pr: { prKey?: string; prUrl?: string }) { return (await active()).filter(t => samePr(t, pr)).sort((a, b) => Date.parse(b.at) - Date.parse(a.at)) }
   function stop() { stopped = true; for (const t of timers.values()) clearTimeout(t); timers.clear() }
   const diagnostics = async () => {
-    const all = await list(), by: Record<string, number> = {}
-    for (const t of all) by[t.task] = (by[t.task] || 0) + 1
+    const all = await list(), by: Record<string, number> = {}, routes: Record<string, number> = {}
+    for (const t of all) { by[t.task] = (by[t.task] || 0) + 1; const r = dispatchRoute(t) || (t.mode === 'home' ? 'home' : 'direct'); routes[r] = (routes[r] || 0) + 1 }
     const inDispatch = all.filter(t => DISPATCH_STATES.includes(t.task) && !preflight.has(t.requestId)).length
-    return { tasks: all.length, byState: by, scheduled: timers.size, running: running.size, dispatching: inDispatch + preflight.size, preflight: preflight.size,
+    return { tasks: all.length, byState: by, byRoute: routes, scheduled: timers.size, running: running.size, dispatching: inDispatch + preflight.size, preflight: preflight.size,
       limits: { dispatchSlots: T.dispatchSlots, dispatchStates: DISPATCH_STATES, launchAttempts: T.launchAttempts, sendAttempts: T.sendAttempts, sendCheckAttempts: T.sendCheckAttempts, errorLimit: T.errorLimit, shaAttempts: T.shaAttempts, delegationGraceMs: T.delegationGraceMs, resultGraceMs: T.resultGraceMs, trackLimitMs: T.trackLimitMs },
       ...stats, cli: deps.cli.stats }
   }
-  return { enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, activeFor, cleanup, stop, diagnostics, run, deliveryOf, historyInput }
+  return { enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, activeFor, cleanup, stop, diagnostics, run, deliveryOf, historyInput, previewChat, resolveConflict, acceptPrevious }
 }
 export type TaskEngine = ReturnType<typeof createTaskEngine>
+/**
+ * v0.9.0 how a task actually reached (or will reach) its review chat: through Home Chat or directly, into a new chat or
+ * the continued one. '' before that is decided (queued) or for a task of an earlier version (no chat decision kept).
+ */
+export type DispatchRoute = 'direct_new' | 'direct_reuse' | 'home_new' | 'home_reuse'
+export function dispatchRoute(t: { mode?: string; chatReuse?: string }): DispatchRoute | '' {
+  if (t.chatReuse !== 'new' && t.chatReuse !== 'reused') return ''
+  return ((t.mode === 'home' ? 'home_' : 'direct_') + (t.chatReuse === 'reused' ? 'reuse' : 'new')) as DispatchRoute
+}
+export const ROUTE_TEXT: Record<DispatchRoute, string> = { direct_new: '直接派送 · 新建審核 Chat', direct_reuse: '直接派送 · 接續原審核 Chat', home_new: 'Home Chat 主控 · 新建審核 Chat', home_reuse: 'Home Chat 主控 · 接續原審核 Chat（指定 Chat ID）' }
 export const isTaskTerminal = (t: { task?: string }) => TERMINAL.includes(t.task as TaskState)
 export const isTaskBusy = (t: { comm?: number; task?: string }) => t.comm === 2 && PRE_SEND.includes(t.task as TaskState)
 export { UUID }

@@ -76,17 +76,18 @@ export function createLimiter(n: number) {
 export type CliAnswer = { ok: boolean; json: any; result: any; error: { code: string; message: string; data?: any } | null; exit: number | string }
 
 export type Bot = { id: string; name: string; paused: boolean; agent?: string }
-export type ReadEntry = { kind: string; role: string; text: string }
+/** v0.9.0 `pending`: a `question` entry the chat still waits on (Orca 1.4.311 shows an unanswered AskUserQuestion so). */
+export type ReadEntry = { kind: string; role: string; text: string; pending?: boolean }
 export type Place = { state: string; worktreeId: string; agent: string; workspace: string }
 export type BotChat = { id: string; title: string; home: boolean; closed: boolean; at: number }
 export type Capabilities = {
   ok: boolean; cli: boolean; version: string; recommended: string; belowRecommended: boolean
-  features: Record<'launch' | 'surfaceChat' | 'retryLaunch' | 'send' | 'retryRequest' | 'wait' | 'read' | 'show' | 'models' | 'rename' | 'botList' | 'botChats' | 'worktreePs', boolean>
+  features: Record<'launch' | 'surfaceChat' | 'retryLaunch' | 'send' | 'retryRequest' | 'wait' | 'read' | 'show' | 'models' | 'rename' | 'botList' | 'botChats' | 'worktreePs' | 'botChatsAll' | 'chatOpen', boolean>
   missing: string[]; checkedAt: string; message: string
   /** Set after the first real launch: Orca kept the operation ID the plugin generated (PoC phase 2 §4, not documented). */
   operationIdVerified: boolean | null
 }
-const FEATURE_TEXT: Record<string, string> = { launch: '建立 Chat（agent launch）', surfaceChat: '指定 Chat 介面（--surface chat）', retryLaunch: '建立 Chat 防重（--retry-launch）', send: '送出訊息（agent send）', retryRequest: '送出防重（--retry-request）', wait: '等待回合（agent wait）', read: '讀取 Chat（agent read）', show: 'Chat 狀態（agent show）', models: 'Model 清單（agent models）', rename: 'Chat 改名（chat rename）', botList: 'Bot 清單（bot list）', botChats: 'Bot Chat 清單（bot chats）', worktreePs: '工作區清單（worktree ps）' }
+const FEATURE_TEXT: Record<string, string> = { launch: '建立 Chat（agent launch）', surfaceChat: '指定 Chat 介面（--surface chat）', retryLaunch: '建立 Chat 防重（--retry-launch）', send: '送出訊息（agent send）', retryRequest: '送出防重（--retry-request）', wait: '等待回合（agent wait）', read: '讀取 Chat（agent read）', show: 'Chat 狀態（agent show）', models: 'Model 清單（agent models）', rename: 'Chat 改名（chat rename）', botList: 'Bot 清單（bot list）', botChats: 'Bot Chat 清單（bot chats）', worktreePs: '工作區清單（worktree ps）', botChatsAll: '列出已關閉 Chat（bot chats --all）', chatOpen: '重新顯示 Chat 頁籤（bot chats open）' }
 /** Features without which the CLI channel is not used at all (models and rename are optional). */
 const REQUIRED = ['launch', 'surfaceChat', 'retryLaunch', 'send', 'retryRequest', 'wait', 'read', 'show', 'botList', 'botChats', 'worktreePs']
 
@@ -149,9 +150,12 @@ export function createOrcaCli(options: { exec?: Exec; env?: NodeJS.ProcessEnv; e
     if (!Array.isArray(r?.bots)) throw new CliError('Bot 清單格式不正確。', 'invalid_format')
     return r.bots.filter((b: any) => UUID.test(String(b?.id)) && typeof b?.name === 'string').map((b: any) => ({ id: String(b.id).toLowerCase(), name: String(b.name), paused: b.paused === true, ...(typeof b.agent === 'string' && b.agent ? { agent: b.agent } : {}) }))
   }
-  /** `result.bot` is the name Orca resolved the ID to (PoC phase 2 §11), used to cross-check the Bot. */
-  async function botChats(botId: string): Promise<{ bot: string; chats: BotChat[] }> {
-    const r = await must(['bot', 'chats', '--bot', botId])
+  /**
+   * `result.bot` is the name Orca resolved the ID to (PoC phase 2 §11), used to cross-check the Bot. v0.9.0 `all`: closed
+   * chats too (`--all`; Orca hides chats it closed once finished or quiet, which `agent send` still continues).
+   */
+  async function botChats(botId: string, all = false): Promise<{ bot: string; chats: BotChat[] }> {
+    const r = await must(['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : [])])
     if (!Array.isArray(r?.chats)) throw new CliError('Bot Chat 清單格式不正確。', 'invalid_format')
     return { bot: String(r.bot ?? ''), chats: r.chats.filter((c: any) => UUID.test(String(c?.id))).map((c: any) => ({ id: String(c.id).toLowerCase(), title: String(c.title ?? ''), home: c.home === true, closed: c.closed === true, at: Number(c.lastActivityAt) || 0 })) }
   }
@@ -194,7 +198,7 @@ export function createOrcaCli(options: { exec?: Exec; env?: NodeJS.ProcessEnv; e
     if (!a.ok) return { ok: false as const, error: a.error! }
     const r = a.result
     if (!Array.isArray(r?.entries)) throw new CliError('Chat 內容格式不正確。', 'invalid_format')
-    return { ok: true as const, state: typeof r.state === 'string' ? r.state : '', limited: r.limited === true, agent: String(r.agent ?? ''), entries: (r.entries as any[]).map((e: any): ReadEntry => ({ kind: String(e?.kind ?? ''), role: String(e?.role ?? ''), text: typeof e?.text === 'string' ? e.text : '' })) }
+    return { ok: true as const, state: typeof r.state === 'string' ? r.state : '', limited: r.limited === true, agent: String(r.agent ?? ''), entries: (r.entries as any[]).map((e: any): ReadEntry => ({ kind: String(e?.kind ?? ''), role: String(e?.role ?? ''), text: typeof e?.text === 'string' ? e.text : '', ...(typeof e?.pending === 'boolean' ? { pending: e.pending } : {}) })) }
   }
   async function show(sessionId: string) {
     const a = await call(['agent', 'show', 'orca_session_id:' + sessionId], 30000)
@@ -209,23 +213,37 @@ export function createOrcaCli(options: { exec?: Exec; env?: NodeJS.ProcessEnv; e
   }
   async function rename(sessionId: string, name: string) { const a = await call(['chat', 'rename', '--session', sessionId, '--name', name.slice(0, 120)], 20000); return a.ok && a.result?.applied === true }
   async function openChat(botId: string, chatId: string) { return must(['bot', 'chats', 'open', chatId, '--bot', botId, '--focus']) }
+  /**
+   * v0.9.1 gives a chat its tab in the Bot's Home again WITHOUT --focus: the tab is added, the active tab and the
+   * person's focus stay as they are (Orca 1.4.311 answers `focused: false`; verified on a real Bot, 2026-12-17). Used
+   * only for a continued review chat; `focused: true` in an answer is reported, never requested.
+   */
+  async function openChatQuiet(botId: string, chatId: string) {
+    const r = await must(['bot', 'chats', 'open', chatId, '--bot', botId], 20000)
+    return { sessionId: String(r?.sessionId ?? r?.chatId ?? '').toLowerCase(), focused: r?.focused === true }
+  }
 
   // ---- Feature detection (no side effects): help pages and list formats, re-run when the Orca version changes --------
   let caps: Promise<Capabilities> | null = null, capsVersion = ''
   let operationIdVerified: boolean | null = null
   async function probe(): Promise<Capabilities> {
-    const features: Capabilities['features'] = { launch: false, surfaceChat: false, retryLaunch: false, send: false, retryRequest: false, wait: false, read: false, show: false, models: false, rename: false, botList: false, botChats: false, worktreePs: false }
+    const features: Capabilities['features'] = { launch: false, surfaceChat: false, retryLaunch: false, send: false, retryRequest: false, wait: false, read: false, show: false, models: false, rename: false, botList: false, botChats: false, worktreePs: false, botChatsAll: false, chatOpen: false }
     const file = path()
     let version = ''
     if (file) {
       version = /\d+\.\d+\.\d+/.exec(await text(['--version']))?.[0] ?? ''
-      const [launchHelp, sendHelp, waitHelp, readHelp, showHelp, modelsHelp, renameHelp, chatsHelp] = await Promise.all([['agent', 'launch'], ['agent', 'send'], ['agent', 'wait'], ['agent', 'read'], ['agent', 'show'], ['agent', 'models'], ['chat', 'rename'], ['bot', 'chats']].map(c => text([...c, '--help'])))
+      const [launchHelp, sendHelp, waitHelp, readHelp, showHelp, modelsHelp, renameHelp, chatsHelp, openHelp] = await Promise.all([['agent', 'launch'], ['agent', 'send'], ['agent', 'wait'], ['agent', 'read'], ['agent', 'show'], ['agent', 'models'], ['chat', 'rename'], ['bot', 'chats'], ['bot', 'chats', 'open']].map(c => text([...c, '--help'])))
       const usage = (help: string, cmd: string) => new RegExp('Usage: orca ' + cmd.replace(' ', '\\s+')).test(help)
       features.launch = usage(launchHelp, 'agent launch'); features.surfaceChat = /--surface\s+chat\|terminal|--surface <?chat/.test(launchHelp); features.retryLaunch = /--retry-launch/.test(launchHelp)
       features.send = usage(sendHelp, 'agent send'); features.retryRequest = /--retry-request/.test(sendHelp)
       features.wait = usage(waitHelp, 'agent wait'); features.read = usage(readHelp, 'agent read') && /--limit/.test(readHelp); features.show = usage(showHelp, 'agent show')
       features.models = usage(modelsHelp, 'agent models'); features.rename = usage(renameHelp, 'chat rename') && /--session/.test(renameHelp)
       features.botChats = usage(chatsHelp, 'bot chats')
+      // v0.9.0 optional: without it a review never continues an earlier chat (a closed one could not be verified).
+      features.botChatsAll = features.botChats && /--all/.test(chatsHelp)
+      // v0.9.1 optional: re-showing a continued chat's tab. Only an Orca whose help offers --focus as an option (so leaving
+      // it out means "no focus") is used; otherwise the review simply continues in the background.
+      features.chatOpen = /Usage: orca bot chats open/.test(openHelp) && /--focus/.test(openHelp)
       try { const b = await call(['bot', 'list'], 20000); features.botList = b.ok && Array.isArray(b.result?.bots) && b.result.bots.every((x: any) => 'id' in x && 'name' in x && 'agent' in x && 'paused' in x) } catch {}
       try { const w = await call(['worktree', 'ps', '--limit', '1'], 20000); features.worktreePs = w.ok && Array.isArray(w.result?.worktrees) } catch {}
     }
@@ -248,7 +266,7 @@ export function createOrcaCli(options: { exec?: Exec; env?: NodeJS.ProcessEnv; e
     if (!okNow) caps = null
     return okNow
   }
-  return { call, must, text, bots, botChats, worktrees, launch, send, wait, read, show, models, rename, openChat, capabilities, verifyOperationId, path, get stats() { return { ...stats, active: limiter.active, waiting: limiter.waiting } }, get version() { return capsVersion } }
+  return { call, must, text, bots, botChats, worktrees, launch, send, wait, read, show, models, rename, openChat, openChatQuiet, capabilities, verifyOperationId, path, get stats() { return { ...stats, active: limiter.active, waiting: limiter.waiting } }, get version() { return capsVersion } }
 }
 export type OrcaCli = ReturnType<typeof createOrcaCli>
 
