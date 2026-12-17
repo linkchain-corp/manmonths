@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.9.1
+# TFS PR 清單 v0.9.2
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 
@@ -61,6 +61,10 @@ Worker 以專案、存放庫、狀態、建立者與關聯存放庫範圍共用 
 - **不會接續的情況**：原 Chat 仍在執行、等待回應、被阻擋，或前次審核尚未結案、結果不一致尚未確認時，任務標示需要處理，不派送（本版不自動排隊）。
 - **結果不一致**：同一請求有多個不同的最終結果時採用第一個，後續結果保留在歷程；確認前不會接續下一次審核。送審時發現前次結果不一致，確認視窗提供「確認採用第一個結果並接續」（記錄確認後接續原 Chat 送出）與「建立新 Chat 審核」。
 - **對應資料**：保存在資料中心 `reviews.sqlite` 的 `review_chats` 資料表（PR＋Bot 對應的 Chat、接續次數、建立依據）；使用 JSON 歷程時每次都建立新 Chat。外掛不修改既有 SOUL.md，若其中要求每次建立新 Chat，派送設定會顯示提醒。
+
+## v0.9.2：接續時重新讀取 SOUL.md 與 MEMORY.md
+
+Orca 只在建立 Chat 時載入 Bot 的 SOUL.md 與 MEMORY.md。SOUL.md 修改後本來就會改建新 Chat；MEMORY.md 常由 Bot 在審核過程中自行寫入，若也列入比對，幾乎每次複審都會改建新 Chat，接續就失去意義。因此 v0.9.2 起，接續原審核 Chat 時交辦內容會要求該 Chat 先重新讀取 Bot Home 工作區的 SOUL.md 與 MEMORY.md，以檔案目前的內容為準；直接派送與 Home Chat 主控都適用（Home Chat 轉送的是同一份交辦內容）。升級前已排入的任務沿用原本的交辦內容。
 
 ## v0.9.1：接續審核、送出前確認與新版本檢查
 

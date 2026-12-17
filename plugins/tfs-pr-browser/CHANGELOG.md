@@ -1,5 +1,14 @@
 # 變更紀錄
 
+## 0.9.2（2026-12-17）
+
+接續審核時重新讀取 SOUL.md 與 MEMORY.md（PR #41 審核意見）。未新增權限、外部套件或資料欄位；共用審核 Skill 維持 1.2.0，Soul 範本與 SQLite 結構不變。
+
+- 修正：Orca 只在建立 Chat 時載入 Bot 的 SOUL.md 與 MEMORY.md。SOUL.md 修改已會改建新 Chat（`soul_changed`），但 MEMORY.md 不在比對內，owner 在 MEMORY.md 補的審核規則或決定不會套用到接續的舊 Chat；接續上限預設不限制時，舊 Chat 可能一直用過時的規則審核。現在接續原審核 Chat 時，交辦內容要求該 Chat 開始前先重新讀取本 Bot Home 工作區根目錄的 SOUL.md 與 MEMORY.md（不存在就略過），以檔案目前的內容為準。直接派送與 Home Chat 主控都適用（Home Chat 轉送的是同一份交辦檔）。
+- 不把 MEMORY.md 列入接續比對：MEMORY.md 常由 Bot 在審核過程中自行寫入，列入雜湊會讓幾乎每次複審都改建新 Chat，接續失去意義。
+- 交辦內容版本（`briefRev`）升為 2，只有版本 2 的接續交辦帶這段要求；升級前已排入的任務（版本 1）保留原本的交辦內容，Home Chat 主控核對審核 Chat 收到的交辦內容時仍一致。新建 Chat 的交辦內容不變。
+- 測試：`v091.test.ts` 新增 2 項（只有版本 2 的接續交辦帶重新讀取要求、版本 1 與新建 Chat 不變且其餘文字相同；直接派送與 Home Chat 主控接續時審核 Chat 實際收到的交辦內容都含此要求）。
+
 ## 0.9.1（2026-12-17）
 
 接續審核的操作改善、送出前確認，以及正式發布新版本的檢查與提示。保留 v0.9.0 的接續機制、通訊協定、Ledger、防重、STATUS 衝突處理與歷程；共用審核 Skill 與交辦協定不變（維持 1.2.0），Soul 範本不變，不修改既有 SOUL.md。未新增權限或外部套件（新版本檢查使用 trusted-worker 內建的 `node:https`，Orca 沒有對應的網路權限項目）。SQLite `review_chats` 新增可為空的 `compat_ack` 欄位（舊版開啟時自動加入；退回 v0.9.0 仍可讀取）。

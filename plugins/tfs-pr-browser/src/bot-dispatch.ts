@@ -879,7 +879,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       const task: CliTask = { comm: 2, requestId: randomUUID(), prKey: pr.key, prId: pr.id, prUrl: pr.web, sha: pr.sourceCommit, ...(pr.targetCommit ? { targetSha: pr.targetCommit } : {}),
         collection: getBase(), ...(UUID.test(pr.collection) ? { collectionId: pr.collection } : {}), projectId: pr.projectId, repositoryId: pr.repoId,
         botId: bot.id, botName: bot.name, mode: snap.mode, snapshot: { ...snap, botName: bot.name }, reviewKind, reviewCheck, ...(basis && reviewKind !== 'initial' ? { basis } : {}),
-        chatPolicy, briefRev: 1, ...(action === 'reuse' ? { chatExpect: { kind: 'reuse', chatId: chat.chatId } } : action === 'new' ? { chatExpect: { kind: 'new', reason: chat.reason } } : {}),
+        chatPolicy, briefRev: 2,...(action === 'reuse' ? { chatExpect: { kind: 'reuse', chatId: chat.chatId } } : action === 'new' ? { chatExpect: { kind: 'new', reason: chat.reason } } : {}),
         ...(snap.mode === 'home' ? { homeReport: await homeReportOn() } : {}),
         state: 'queued', task: 'queued', seq: 0, at, updatedAt: at, chatMode: 'review', attempts: { launch: 0, send: 0, errors: 0, reads: 0, sendChecks: 0 } }
       let entry: any

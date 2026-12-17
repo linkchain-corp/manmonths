@@ -11,6 +11,7 @@ import { bindingKey, reuseSettingsOf, reuseSettingsPatch, planToken, REUSE_SETTI
 import { createHomeReporter, reportText, REPORTS_KEY, REPORT_MARK } from '../src/home-report'
 import { createUpdateChecker, pickRelease, updatePrefsOf, runtimeOf, RUNTIME_KEY, PLUGIN_ID, PLUGIN_PATH, REPO, CATALOG_URL, type UpdatePrefs } from '../src/update-check'
 import { registerBotDispatch } from '../src/bot-dispatch'
+import { reviewBrief, REREAD_TEXT } from '../src/review-protocol'
 import { setBase } from '../src/core'
 import { fakeOrca, finalLine, BOT_A, BOT_B } from './fake-orca'
 import { BASE, harness } from './task-harness'
@@ -497,5 +498,35 @@ test('update check: one request at a time; off → no timer; start is idempotent
   } finally { x.c.stop() }
   const off = checkerRig({ prefs: { enabled: false } })
   try { await off.c.start(); await sleep(10); assert.equal(off.fetches.length, 0); assert.equal(off.c.view().status, 'disabled') } finally { off.c.stop() }
+})
+// ---- v0.9.2 a continued chat re-reads SOUL.md and MEMORY.md (brief revision 2) -----------------------------------------
+test('v0.9.2 brief: only a revision-2 continuation asks to re-read SOUL.md and MEMORY.md; earlier revisions keep their text', () => {
+  const base: any = { requestId: G(123), prId: 42, prUrl: BASE + '/p/_git/r/pullrequest/42', sha: 'a'.repeat(40), botId: BOT_A, botName: 'PR 審核', reviewKind: 'rereview', skill: { state: 'installed', version: '1.2.0' } }
+  const cont = { previousRequestId: G(122), count: 1, limit: 0 }
+  assert.ok(REREAD_TEXT.includes('SOUL.md') && REREAD_TEXT.includes('MEMORY.md'))
+  assert.ok(reviewBrief({ ...base, briefRev: 2, continuation: cont }).includes(REREAD_TEXT))
+  assert.ok(!reviewBrief({ ...base, briefRev: 1, continuation: cont }).includes(REREAD_TEXT), 'a v0.9.1 task keeps its exact brief')
+  assert.ok(!reviewBrief({ ...base, briefRev: 2 }).includes(REREAD_TEXT), 'a new chat loads both files itself')
+  assert.equal(reviewBrief({ ...base, briefRev: 2, continuation: cont }).replace(REREAD_TEXT + '\n', ''), reviewBrief({ ...base, briefRev: 1, continuation: cont }), 'nothing else changes')
+})
+
+test('v0.9.2 send: the continuation brief reaching the review chat asks to re-read SOUL.md and MEMORY.md (direct and Home Chat)', async () => {
+  const w = await rig()
+  const userTexts = (chatId: string, id: string) => w.fo.chats.get(chatId)!.entries.filter((e: any) => e.role === 'user' && e.text.includes('[TFSPR-REQ:' + id + ']')).map((e: any) => e.text)
+  try {
+    const a = await w.done(await w.send())
+    assert.equal(a.briefRev, 2)
+    assert.ok(userTexts(a.chatId, a.requestId).every((t: string) => !t.includes(REREAD_TEXT)), 'the first review: a new chat')
+    const b = await w.done(await w.send())
+    assert.equal(b.chatReuse, 'reused'); assert.equal(b.chatId, a.chatId)
+    assert.ok(userTexts(b.chatId, b.requestId).some((t: string) => t.includes('接續審核') && t.includes(REREAD_TEXT)), 'direct continuation')
+    // Home Chat forwards the same brief file unchanged to the named chat.
+    await w.mode('home')
+    const ask = await w.send()
+    const r = ask.state === 'confirm' && ask.chatChoices ? await w.send({ chat: 'reuse', chatToken: ask.chatChoices.find((c: any) => c.chat === 'reuse').token }) : ask
+    const h = await w.done(r)
+    assert.equal(h.chatReuse, 'reused'); assert.equal(h.chatId, a.chatId)
+    assert.ok(userTexts(h.chatId, h.requestId).some((t: string) => t.includes(REREAD_TEXT)), 'Home Chat continuation')
+  } finally { w.close() }
 })
 void BOT_B; void REUSE_SETTING

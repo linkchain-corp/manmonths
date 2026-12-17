@@ -51,6 +51,7 @@ export type BriefTask = { requestId: string; prId: number; prUrl: string; sha: s
   /**
    * v0.9.0 brief revision: 1 adds the rule against interactive tools. A task queued by an earlier version has none and
    * keeps its exact earlier text (a Home Chat delegation compares the child chat's brief with this text).
+   * v0.9.2 revision 2: a continued chat re-reads the Bot's SOUL.md and MEMORY.md first (see continuationText).
    */
   briefRev?: number
   /** v0.9.0: this brief continues the review chat of an earlier review of the same PR by the same Bot. */
@@ -103,11 +104,18 @@ export function reviewBrief(t: BriefTask): string {
   return text
 }
 
+/**
+ * v0.9.2 (brief revision 2) Orca loads SOUL.md and MEMORY.md only when a chat is created. A changed SOUL.md already makes
+ * a new chat (soul_changed), but MEMORY.md is not hashed on purpose: the Bot itself writes it during reviews, so hashing it
+ * would end nearly every continuation. A continued chat re-reads both files instead, so later rules in MEMORY.md apply.
+ */
+export const REREAD_TEXT = '開始審核前，必須重新讀取本 Bot Home 工作區根目錄的 SOUL.md 與 MEMORY.md（本 chat 建立後可能已修改；檔案不存在就略過），審核規則、重點與決定以檔案目前的內容為準，不要只依本 chat 先前載入的內容。'
 /** v0.9.0 the continuation part of a brief sent to the review chat of an earlier review (chat-reuse.ts). */
 function continuationText(t: BriefTask): string {
   const c = t.continuation!
   return '接續審核：本 chat 先前已處理過這個 PR（前次外掛請求 ' + c.previousRequestId + '；這是第 ' + c.count + ' 次接續' + (c.limit > 0 ? '，上限 ' + c.limit + ' 次' : '') + '）。這是新的請求，請求 ID 以本訊息為準；只回報本次請求 ID 的結果，不要重發或改寫前次的 [TFSPR-STATUS]。'
     + '必須重新從 TFS 讀取這個 PR 目前的 Source／Target SHA、變更、狀態與討論，以 TFS 當下資料為準，不得直接沿用前次結論；前次提出的問題只作為複審比對的依據。工作目錄使用本次請求的目錄，不沿用前次的暫存檔。\n'
+    + ((t.briefRev || 0) >= 2 ? REREAD_TEXT + '\n' : '')
 }
 
 /**

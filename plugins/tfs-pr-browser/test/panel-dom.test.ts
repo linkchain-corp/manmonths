@@ -3492,9 +3492,9 @@ test('v0.8.7 單版本升級：更新前 → 目前版本、版本數、各版�
   assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false);assert.equal(t.by('whatsNewPanel').tagName,'SECTION')
   assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
   assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.7')
-  // This panel runs as v0.8.7 (createWhatsNew above); the bundled list also has the newer v0.9.1 and v0.9.0 first.
-  const all=[...t.by('releaseList').children] as any[],entries=all.slice(2)
-  assert.equal(all.length,37);assert.ok(all[0].textContent.includes('v0.9.1'));assert.ok(all[1].textContent.includes('v0.9.0'));assert.equal(all[0].open,false);assert.equal(all[1].open,false)
+  // This panel runs as v0.8.7 (createWhatsNew above); the bundled list also has the newer v0.9.2, v0.9.1 and v0.9.0 first.
+  const all=[...t.by('releaseList').children] as any[],entries=all.slice(3)
+  assert.equal(all.length,38);assert.ok(all[0].textContent.includes('v0.9.2'));assert.ok(all[1].textContent.includes('v0.9.1'));assert.ok(all[2].textContent.includes('v0.9.0'));assert.equal(all[0].open,false);assert.equal(all[1].open,false);assert.equal(all[2].open,false)
   assert.equal(entries[0].open,true);assert.equal(entries.slice(1).every(e=>!e.open),true,'the versions of this update are open')
   assert.equal(entries[0].querySelector('.release-current').textContent,'目前安裝')
   entries[1].open=true;assert.equal(entries[0].open,true)
@@ -3607,7 +3607,7 @@ test('v0.8.7 偏好無法讀寫時仍可查看內附更新紀錄，不消耗也�
  try{
   await t.complete();assert.equal(t.by('updateBanner').hidden,true)
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
-  assert.equal(t.by('releaseList').children.length,37)
+  assert.equal(t.by('releaseList').children.length,38)
   assert.deepEqual(t.storage.get('prefs').updates,{lastUsedVersion:'0.8.4'})
  }finally{t.close()}
 })
