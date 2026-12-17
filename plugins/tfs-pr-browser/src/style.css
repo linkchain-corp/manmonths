@@ -1491,3 +1491,30 @@ html.light{--sec-a-bg:color-mix(in srgb,var(--sec-a-hue) 6%,var(--card));--sec-b
 .savemask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;gap:8px;border-radius:inherit;background:color-mix(in srgb,var(--card,var(--bg)) 72%,transparent);backdrop-filter:blur(1px);color:var(--fg);font-size:12px;font-weight:600;cursor:progress}
 .savemask .savespin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--ring);animation:spin .8s linear infinite}
 @media(prefers-reduced-motion:reduce){.savemask .savespin{animation:none;border-top-color:var(--line);border-color:var(--ring)}}
+/* v0.10.0 PR 快捷核准: a green entry beside the send button, kept apart from the AI review badge; the confirmation is the
+   same block as 「送出前請確認」(no modal). Green buttons use a darker green than the status colour for white text contrast. */
+:root{--approve-bg:color-mix(in srgb,var(--t-green) 55%,black);--approve-fg:white}
+html.light{--approve-bg:color-mix(in srgb,var(--t-green) 92%,black);--approve-fg:white}
+.rowactions{flex-wrap:wrap}
+.btn.approve{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 55%,var(--field))}
+.btn.approve.is-ready,.rowactions .btn.approve.is-ready{background:var(--approve-bg);color:var(--approve-fg);border-color:var(--approve-bg)}
+.btn.approve.is-ready:hover:not(:disabled){background:var(--approve-bg);filter:brightness(1.12)}
+.btn.approve.is-ready:focus-visible{outline-color:var(--ok)}
+.btn.approve.is-done{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,var(--card))}
+.btn.approve.is-blocked{color:var(--sub);border-style:dashed}
+.btn.approve.is-warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,var(--field))}
+.btn.approve.is-busy{color:var(--ok);opacity:1;cursor:progress}
+.dispatch.approvalbox.busy{border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.approvalbox .aphead{font-weight:600}
+.approvalbox .apchecks{list-style:none;padding-left:0}
+.approvalbox .apchecks li{display:flex;gap:6px;align-items:flex-start;margin:2px 0}
+.approvalbox .apchecks .apok{color:var(--ok);flex:none;margin-top:2px}
+.approvalbox .row{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.approvalbox .apthreads{margin:4px 0}
+.approvalbox .apthreads summary{cursor:pointer;font-weight:600}
+.approvalbox .apthreads ul{list-style:none;padding-left:0;margin:3px 0;max-height:18em;overflow:auto}
+.approvalbox .apthreads li{padding:4px 0;border-top:1px solid var(--line)}
+.approvalbox .apthead{margin:0}.approvalbox .apsum{margin:2px 0;opacity:.9;overflow-wrap:anywhere;white-space:pre-wrap}
+.approvalbox .apst.open{color:var(--warn)}.approvalbox .apst.unk{color:var(--bad)}.approvalbox .apfile{opacity:.75;overflow-wrap:anywhere}
+.aplist{margin:6px 0;padding-left:1.2em}.aplist li{margin:3px 0}
+@media (forced-colors:active){.btn.approve.is-ready{border:1px solid ButtonText}}

@@ -39,6 +39,9 @@ const shortSha=sha=>sha?sha.slice(0,8):'—'
 const RANGE_LABEL={all:'全部 TFS',orca:'已關聯 Orca 專案',workspace:'目前 Workspace'}
 let linkRows=[],linksSequence=0,linkRevision=0,linkStamp='',integrationWarning='',currentRangeWarning=''
 let prefs=normalizePrefs(null),prefsTimer=0
+/** v0.10.0 PR 快捷核准: per PR the worker's list answer, the open confirmation / result block, and the setting. */
+const approvalInfo=new Map(),approvalNotes=new Map()
+let approvalOn=true
 let activeWorkspace=null
 let scope='all',selectedCreators=[],people=[],peopleState='none',pickerSerial=0
 /** Names of chosen creators (shown while the creator list is not loaded), by identity id. */
@@ -127,7 +130,7 @@ function applyPrefsToControls(){
   $('sort').value=prefs.sort;$('groupSort').value=prefs.groupSort;$('pageSize').value=String(prefs.pageSize);$('cacheMode').value=prefs.cacheMode
   collapsed=new Set(prefs.collapsed)
   for(const b of $('viewMode').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.view===prefs.viewMode))
-  paintGroupMenu();paintGroupSort();paintAutoSync();paintVersionPrefs()
+  paintGroupMenu();paintGroupSort();paintAutoSync();paintVersionPrefs();paintApprovalPrefs()
   // Chosen projects and repositories not loaded yet show as "loading" items, so the restored choice is kept.
   fillStatus();fillContext();fillRepos();updateFavorite();updateFilterState()
 }
@@ -935,14 +938,16 @@ function rowActions(row,withDetail){
   const send=sendGroup(row,false)
   const copy=iconBtn('copy','複製審核訊息（PR 網址 請審核）','copybtn');copy.onclick=e=>{e.stopPropagation();copyReview(row,copy)}
   const web=iconBtn('open','在 TFS 開啟');web.onclick=e=>{e.stopPropagation();openWeb(row)}
-  bar.append(send,copy,web)
+  bar.append(send)
+  const approve=approvalButton(row,false);if(approve)bar.append(approve)
+  bar.append(copy,web)
   if(withDetail){const more=btn('詳情','small','查看 PR 詳情');more.onclick=e=>{e.stopPropagation();openDetail(row)};bar.append(more)}
   return bar
 }
 /** Where a row lives, when no group header says it (project mode shows the repository, mixed list both). */
 const locationOf=row=>prefs.groupMode==='tree'?'':prefs.groupMode==='project'?row.repo:pname(row.projectId,row.project)+' / '+row.repo
 const locationTitle=row=>ptitle(row.projectId,row.project)+' / '+row.repo
-function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,pickInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision,sendPicks.get(row.key)||'',profiles.length])}
+function rowSignature(row,depth){return JSON.stringify([prefs.viewMode,prefs.groupMode,repoColorRevision,layoutRevision,shownColour(row.projectId,row.repoId),depth,row,row.key===selectedKey,dispatchInfo.get(row.key)||null,pickInfo.get(row.key)||null,reviewInfo.get(row.key)||null,dispatchNotes.get(row.key)||null,manualCopies.get(row.key)||null,sending.has(row.key),botId,routeRevision,sendPicks.get(row.key)||'',profiles.length,approvalOn,approvalInfo.get(row.key)||null,approvalNotes.get(row.key)||null])}
 function drawCard(el,row,depth){
   const detailMode=prefs.viewMode==='detail'
   el.className='pr d'+depth+(detailMode?' detailmode':'')+(row.key===selectedKey?' selected':'')+(row.stale?' stale':'')+(row.isNew?' isnew':'')
@@ -965,6 +970,7 @@ function drawCard(el,row,depth){
   el.replaceChildren(stateIcon(row),main,rowActions(row,detailMode))
   if(row.isNew)el.append(newRail())
   const box=dispatchBox(row,detailMode);if(box)el.append(box)
+  const ab=approvalBox(row);if(ab)el.append(ab)
   const manual=manualCopies.get(row.key);if(manual)el.append(manualBox(row,manual))
 }
 function toggleGroup(key,open){
@@ -1062,7 +1068,7 @@ function renderPage(pg){
     if(it.type==='group')items.push({key:'g:'+it.group.key,kind:'group',g:it.group})
     else{
       items.push({key:'r:'+it.row.key,kind:'row',row:it.row,depth:it.depth||0})
-      if(table&&(dispatchNotes.has(it.row.key)||manualCopies.has(it.row.key)))items.push({key:'n:'+it.row.key,kind:'note',row:it.row})
+      if(table&&(dispatchNotes.has(it.row.key)||manualCopies.has(it.row.key)||approvalNotes.has(it.row.key)))items.push({key:'n:'+it.row.key,kind:'note',row:it.row})
     }
   }
   reconcile(container,items,i=>i.key,i=>{
@@ -1070,7 +1076,7 @@ function renderPage(pg){
     return i.kind==='group'?node('div'):node('article')
   },(el,i)=>{
     if(i.kind==='group'){if(table){el.className='grouprow lv-'+i.g.level;const td=node('td');td.colSpan=cols;td.append(fillGroup(node('div'),i.g));el.replaceChildren(td)}else fillGroup(el,i.g);el.dataset.glevel=i.g.combined?'combined':i.g.level;el.dataset.gpid=i.g.projectId;el.dataset.gid=i.g.level==='repo'?i.g.repoId:i.g.projectId;el.dataset.gname=i.g.level==='repo'?i.g.label:pname(i.g.projectId,i.g.label)}
-    else if(i.kind==='note'){el.className='noterow';const td=node('td');td.colSpan=cols;const box=dispatchBox(i.row,true);if(box)td.append(box);const m=manualCopies.get(i.row.key);if(m)td.append(manualBox(i.row,m));el.replaceChildren(td)}
+    else if(i.kind==='note'){el.className='noterow';const td=node('td');td.colSpan=cols;const box=dispatchBox(i.row,true);if(box)td.append(box);const ab=approvalBox(i.row);if(ab)td.append(ab);const m=manualCopies.get(i.row.key);if(m)td.append(manualBox(i.row,m));el.replaceChildren(td)}
     else if(table)drawTableRow(el,i.row,i.depth);else drawCard(el,i.row,i.depth)
   },i=>i.kind==='group'?JSON.stringify([prefs.viewMode,prefs.groupMode,prefs.groupSort,cols,i.g,linkRevision,repoColorRevision,layoutRevision,routeRevision,shownColour(i.g.projectId,i.g.repoId)]):i.kind==='note'?'n'+rowSignature(i.row,0):rowSignature(i.row,i.depth))
   if(activeWorkspace&&!activeWorkspace.owner.isConnected)activeWorkspace.close()
@@ -1541,7 +1547,7 @@ function detailSections(){
   const {replies:_r,...entrySig}=entry||{}
   const route=routeOfRow(row)
   const target=sendTarget(row)
-  add('ai',[route,target.botId,target.manual,newChatPicks.has(row.key),profiles.length,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status],el=>{
+  add('ai',[route,target.botId,target.manual,newChatPicks.has(row.key),profiles.length,entry?entrySig:null,(entry?.replies||[]).length,note||null,sending.has(row.key),botId,bots.find(b=>b.id===botId)?.name||'',manualCopies.get(row.key)||null,!!own?.hasChat,ui.issues.has('current'),ui.issues.has('previous'),ui.prev,row.status,approvalOn,approvalInfo.get(row.key)||null,approvalNotes.get(row.key)||null,row.myVote,row.autoComplete,row.draft,row.rejections],el=>{
     const card=node('div',undefined,'aicard rv-result ai-'+sum.key)
     card.append(...reviewResultView(sum,{expanded:ui.issues.has('current'),limit:10,focusKey:'issues-current',onSha:()=>{},toggle:()=>toggleSet(ui.issues,'current','issues-current')}))
     if(prevSum){
@@ -1571,8 +1577,10 @@ function detailSections(){
     if(entry&&taskRunning(entry)){const l3=node('p',undefined,'drline');l3.append(icon('clock'),node('span','執行中：','droutek'),node('strong',entry.botName||'Bot','droutename'));const sp=entry.snapshot;if(sp?.reviewLabel)l3.append(node('span',sp.reviewLabel,'bptag t'));if(entry.mode)l3.append(node('span',modeText(entry.mode)+(sp?.routeSource==='manual'?' · 本次指定':''),'droutesrc'));rl.append(l3)}
     rl.title=route.title+'\n「預設審核 Bot」來自目前設定；上方的審核結果與歷程顯示實際審核的 Bot。';card.append(rl)
     const box=dispatchBox(row,false,true,true);if(box)card.append(box)
+    const ab=approvalBox(row);if(ab)card.append(ab)
     const bar=node('div',undefined,'detailactions')
     bar.append(sendGroup(row,true))
+    const approve=approvalButton(row,true);if(approve)bar.append(approve)
     if(chat){const b=withIcon(btn(chatLabel(entry)),'message');b.onclick=()=>openChat(row,b);bar.append(b)}
     else if(own?.hasChat){const b=withIcon(btn('開啟審核 chat'),'message');b.onclick=()=>openHistoryChat(own.requestId,b);bar.append(b)}
     const copy=withIcon(btn('複製審核訊息'),'copy'),web=withIcon(btn('在 TFS 開啟'),'open');copy.onclick=()=>copyReview(row,copy);web.onclick=()=>openWeb(row);bar.append(copy,web)
@@ -2317,6 +2325,15 @@ function renderAutoStatus(){
 async function loadAutoStatus(){try{autoStatus=await bridge.request('autoSync.status')}catch{autoStatus=null}renderAutoStatus()}
 bridge.on('autoSync.changed',s=>{autoStatus=s;renderAutoStatus()})
 $('autoSyncSection').addEventListener('toggle',()=>{if($('autoSyncSection').open)loadAutoStatus()})
+// v0.10.0 PR 核准 setting (prefs.approval): the worker reads it on every approval request and refuses when it is off.
+function paintApprovalPrefs(){const on=prefs.approval?.enabled!==false;$('approvalEnabled').checked=on;setCardState('approvalState',on?'ok':'none',on?'已開啟':'已關閉')}
+$('approvalEnabled').onchange=()=>{
+  prefs.approval={enabled:$('approvalEnabled').checked};savePrefs();paintApprovalPrefs()
+  $('approvalSaved').textContent=prefs.approval.enabled?'已開啟：AI 審核通過的 PR 會顯示「PR 核准」。':'已關閉：清單與詳情不再顯示核准入口，外掛也會拒絕核准操作。'
+  approvalOn=prefs.approval.enabled;if(!approvalOn)approvalNotes.clear()
+  if(lastPage){renderPage(lastPage);setTimeout(()=>loadApprovals(lastPage.items.filter(it=>it.type==='row').map(it=>it.row.key)),500)}
+  if(det)renderDetail()
+}
 function saveAutoSync(message){$('autoSyncError').hidden=true;savePrefs();paintAutoSync();renderPrefsSummary();$('autoSyncSaved').textContent=message||'已儲存，立即生效。';setTimeout(loadAutoStatus,700)}
 $('autoSyncEnabled').onchange=()=>{prefs.autoSync={...prefs.autoSync,enabled:$('autoSyncEnabled').checked};saveAutoSync(prefs.autoSync.enabled?'已開啟背景自動同步。':'已關閉背景自動同步；手動重新整理仍可使用。')}
 $('autoSyncInterval').onchange=()=>{
@@ -3057,6 +3074,137 @@ function dispatchBox(row,full,noChat=false,notesOnly=false){
   else{if(!note)box.classList.add('bad');line('上次未送出'+at+'：'+(entry.reason||entry.code||entry.state)+'。可再按「送 Bot 審核」。')}
   return box
 }
+// ---- v0.10.0 PR 快捷核准 ----------------------------------------------------------------------------------------------
+// The approval is the person's own TFS vote, apart from the AI review: the AI review result above never changes, and
+// 「我已核准」comes from the TFS vote the list read (so a vote TFS resets disappears with it). The worker decides
+// everything again from TFS and the history when asked (approval.check) and once more right before the one write
+// (approval.confirm, with the single-use token it issued); this panel never sends an identity, a vote or a URL.
+/** The approval entry of a row (list and detail alike), or null when none is offered. */
+function approvalLook(row){
+  if(!approvalOn||row.status!=='active')return null
+  const note=approvalNotes.get(row.key),info=approvalInfo.get(row.key),op=info&&info.op
+  if(note&&note.kind==='busy')return {label:note.label||'核准中…',state:'busy',disabled:true,title:note.label==='檢查中…'?'正在向 TFS 重新讀取最新狀態，請稍候':'正在送出核准並向 TFS 確認結果，請稍候，不需要再按'}
+  if(info&&info.busy||op&&op.state==='writing')return {label:'核准中…',state:'busy',disabled:true,title:'核准正在進行中'}
+  if(op&&op.state==='unknown')return {label:'核准結果待確認',state:'warn',disabled:false,title:'無法確認上次核准是否成功；按下可重新向 TFS 確認（不會重送）',action:'op'}
+  if(row.myVote===10&&op&&op.state==='needs_review'&&op.sourceSha===row.sourceCommit)return {label:'需要人工確認',state:'warn',disabled:false,title:op.reason||'核准期間 PR 有變更，請到 TFS 確認',action:'op'}
+  if(row.myVote===10)return {label:'我已核准',state:'done',disabled:false,title:'TFS 目前的投票：您已核准此 PR（與 AI 審核結果分開）',action:'check'}
+  if(row.draft||!info||info.ai==='none')return null
+  const why=[]
+  if(row.autoComplete)why.push('PR 已啟用自動完成（Auto-complete）')
+  if(row.rejections)why.push(row.rejections+' 位審核者等待作者修正或拒絕核准')
+  for(const r of info.reasons||[])why.push(r)
+  if(why.length)return {label:'未符合核准條件',state:'blocked',disabled:false,title:'AI 審核通過，但：\n'+why.join('\n')+'\n按下可向 TFS 重新檢查並查看原因',action:'check'}
+  return {label:'PR 核准',state:'ready',disabled:false,title:'AI 審核通過：按下後重新向 TFS 讀取最新狀態，確認後才以您的帳號投下核准票（不會合併或完成 PR）',action:'check'}
+}
+function approvalButton(row,full){
+  const look=approvalLook(row);if(!look)return null
+  const b=btn(look.label,(full?'':'small ')+'approve is-'+look.state,look.title)
+  if(look.state==='busy')b.classList.add('ix','spin');else withIcon(b,look.state==='ready'||look.state==='done'?'check':look.state==='warn'?'warn':'checklist')
+  b.textContent=look.label;b.disabled=look.disabled;b.dataset.approve=row.key;b.setAttribute('aria-busy',String(look.state==='busy'))
+  b.onclick=e=>{e.stopPropagation();if(look.action==='op')showApprovalOp(row);else checkApproval(row)}
+  return b
+}
+function setApprovalNote(row,note){if(note)approvalNotes.set(row.key,note);else approvalNotes.delete(row.key);repaint(row.key)}
+/** 「PR 核准」: the worker reads TFS and the history now; the answer opens the confirmation block (or the reasons). */
+async function checkApproval(row){
+  const cur=approvalNotes.get(row.key);if(cur&&cur.kind==='busy')return
+  setApprovalNote(row,{kind:'busy',label:'檢查中…'})
+  let r;try{r=await bridge.request('approval.check',{key:row.key})}catch(e){r={result:'error',message:e.message||'檢查失敗'}}
+  if(r&&r.result==='checked')setApprovalNote(row,{kind:'view',view:r.view})
+  else setApprovalNote(row,{kind:'error',message:(r&&r.message)||'無法檢查核准條件。'})
+}
+/** 「確認核准」/「加入自己並核准」: only the token goes back; the worker checks everything again before writing. */
+async function confirmApproval(row,view){
+  const cur=approvalNotes.get(row.key);if(cur&&cur.kind==='busy')return
+  setApprovalNote(row,{kind:'busy',label:'核准中…'})
+  let r;try{r=await bridge.request('approval.confirm',{key:row.key,token:view.token})}catch(e){r={result:'unknown',message:'與外掛的連線中斷，無法確認核准結果：'+(e.message||'')+' 請按「重新確認結果」。'}}
+  setApprovalNote(row,{kind:'result',result:r&&r.result||'error',message:(r&&r.message)||'核准失敗。',view:r&&r.view,operation:r&&r.operation})
+  loadApprovals([row.key]);loadPage()
+}
+async function recheckApproval(row,operation){
+  setApprovalNote(row,{kind:'busy',label:'確認中…'})
+  let r;try{r=await bridge.request('approval.recheck',{key:row.key,operationId:operation.operationId})}catch(e){r={result:'error',message:e.message||'確認失敗'}}
+  setApprovalNote(row,{kind:'result',result:r&&r.result||'error',message:(r&&r.message)||'確認失敗。',view:r&&r.view,operation:r&&r.operation||operation})
+  loadApprovals([row.key]);loadPage()
+}
+function showApprovalOp(row){const op=approvalInfo.get(row.key)?.op;if(op)setApprovalNote(row,{kind:'result',result:op.state,message:(op.text||'')+(op.reason?'：'+op.reason:''),operation:op})}
+const APPROVAL_HEAD={approved:'已核准',already:'您已核准此 PR',needs_review:'需要人工確認',failed:'核准失敗',unknown:'核准結果待確認',not_applied:'未核准',changed:'狀態已變更，請重新確認',version_changed:'PR 版本已變更',blocked:'未符合核准條件',refused:'未核准',error:'無法完成'}
+/** The confirmation / result block, in the same block style as 「送出前請確認」(no modal). */
+function approvalBox(row){
+  const note=approvalNotes.get(row.key);if(!note||!approvalOn)return null
+  const box=node('div',undefined,'dispatch approvalbox'),line=(t,c)=>{const p=node('p',t,c);box.append(p);return p},bar=node('div',undefined,'row')
+  const close=(label='關閉')=>{const b=btn(label,'small');b.onclick=()=>setApprovalNote(row,null);return b}
+  const web=label=>{const b=withIcon(btn(label||'查看 PR','small'),'open');b.onclick=()=>openWeb(row);return b}
+  box.setAttribute('role','group');box.setAttribute('aria-label','PR 核准')
+  if(note.kind==='busy'){box.classList.add('busy');box.setAttribute('aria-busy','true');line(note.label==='核准中…'?'核准中…正在送出您的核准票，並向 TFS 重新讀取確認結果。':note.label==='確認中…'?'正在向 TFS 重新讀取您的投票…':'正在向 TFS 重新讀取最新的 PR、討論、審核者與 AI 審核狀態…');return box}
+  if(note.kind==='error'){box.classList.add('bad');line('無法核准：'+note.message);bar.append(close());box.append(bar);return box}
+  if(note.kind==='result'){
+    const ok=note.result==='approved'||note.result==='already',warn=['needs_review','unknown','changed','version_changed'].includes(note.result)
+    box.classList.add(ok?'ok':warn?'ask':'bad')
+    line((APPROVAL_HEAD[note.result]||'核准')+'：'+note.message,'aphead')
+    if(note.operation&&note.operation.operationId)line('操作編號 '+note.operation.operationId.slice(0,8)+(note.operation.reviewerName?' · 核准帳號 '+note.operation.reviewerName:'')+(note.operation.createdAt?' · '+fullTime(note.operation.createdAt):''),'hint')
+    // A changed state shows the new confirmation (or the reasons) right under the message.
+    if(note.view&&(note.result==='changed'||note.result==='version_changed'||note.result==='blocked')){drawApprovalView(box,row,note.view,true);return box}
+    if(note.result==='unknown'&&note.operation){const b=btn('重新確認結果','small primary','向 TFS 重新讀取您的投票（不會重送核准）');b.onclick=()=>recheckApproval(row,note.operation);bar.append(b)}
+    bar.append(web('在 TFS 開啟'),close());box.append(bar);return box
+  }
+  drawApprovalView(box,row,note.view,false);return box
+}
+function threadList(items,title){
+  const d=node('details',undefined,'apthreads');d.append(node('summary',title))
+  const ul=node('ul')
+  for(const t of items){
+    const li=node('li'),head=node('p',undefined,'apthead')
+    head.append(node('strong',t.author||'未知'),node('span',' · '+t.statusText,'apst'+(t.status==='active'||t.status==='pending'?' open':' unk')))
+    if(t.file)head.append(node('span',' · '+t.file,'apfile'))
+    li.append(head);if(t.summary)li.append(node('p',t.summary,'apsum'))
+    if(t.url){const b=withIcon(btn('原始討論','small link'),'open');b.onclick=async()=>{try{const r=await orca.shell.openExternal(t.url);if(!r.opened)toast('未開啟 TFS 網頁。')}catch{toast('未開啟 TFS 網頁。')}};li.append(b)}
+    ul.append(li)
+  }
+  d.append(ul);return d
+}
+function drawApprovalView(box,row,v,nested){
+  const bar=node('div',undefined,'row'),line=(t,c)=>{const p=node('p',t,c);box.append(p);return p}
+  const close=(label='取消')=>{const b=btn(label,'small');b.onclick=()=>setApprovalNote(row,null);return b}
+  const web=label=>{const b=withIcon(btn(label||'查看 PR','small'),'open');b.onclick=()=>openWeb(row);return b}
+  if(v.state==='approved'){if(!nested)box.classList.add('ok');line('我已核准：TFS 目前的投票為「核准」（'+(v.me.name||'目前登入帳號')+'），不會重複投票。','aphead');line('「AI 審核通過」與「我已核准」是兩件事：AI 審核結果維持不變。','hint');bar.append(web('在 TFS 開啟'),close('關閉'));box.append(bar);return}
+  if(v.state==='blocked'){
+    if(!nested)box.classList.add('bad')
+    line('未符合核准條件，不提供快捷核准：','aphead')
+    const ul=node('ul');for(const b of v.blockers)ul.append(node('li',b.text));box.append(ul)
+    if(v.threads.open.length)box.append(threadList(v.threads.open,'未解決的討論（'+v.threads.open.length+' 則）'))
+    if(v.threads.unknown.length)box.append(threadList(v.threads.unknown,'狀態無法辨識的討論（'+v.threads.unknown.length+' 則）'))
+    line('外掛不會略過這些條件；請在 TFS 處理後再按「PR 核准」重新檢查。','hint')
+    const again=btn('重新檢查','small');again.onclick=()=>checkApproval(row)
+    bar.append(web(),again,close('關閉'));box.append(bar);return
+  }
+  if(!nested)box.classList.add('ask')
+  line('PR 核准前確認','aphead')
+  const ul=node('ul',undefined,'apchecks'),ok=t=>{const li=node('li');li.append(icon('check','apok'),node('span',t));ul.append(li)}
+  ok('AI 審核通過：'+v.ai.passed.map(b=>'「'+(b.botName||'Bot')+'」（'+b.scope+'）').join('、'))
+  ok('審核版本與目前 PR 版本一致（Source '+shortSha(v.sourceSha)+'／Target '+shortSha(v.targetSha)+'）')
+  ok('無未解決的有效討論'+(v.threads.resolved?'（已解決 '+v.threads.resolved+' 則）':''))
+  ok('無其他審核者負面投票')
+  ok('核准帳號：'+(v.me.name||'（未提供名稱）')+'（目前登入的 TFS 使用者，非 AI）')
+  box.append(ul)
+  for(const n of v.notices){const w=node('div',undefined,'chatwarn');w.setAttribute('role','note');w.append(node('p','⚠ '+n.text));box.append(w)}
+  line('本次僅執行核准投票，不會由外掛合併或完成 PR。','hint');line('AI 審核結果維持不變。','hint')
+  const yes=withIcon(btn(v.wasReviewer?'確認核准':'加入自己並核准','small approve is-ready'),'check');yes.onclick=()=>confirmApproval(row,v)
+  bar.append(yes,close());box.append(bar)
+}
+/** The approval side of the listed PRs: local history and the last operation only (no TFS call). */
+async function loadApprovals(keys){
+  if(!keys||!keys.length)return
+  // Answers are per PR and idempotent: a later single-PR read never discards a page read (no sequence gate).
+  let r;try{r=await bridge.request('approval.list',{keys})}catch{return}
+  if(!r)return
+  const was=approvalOn;approvalOn=r.enabled!==false
+  let changed=was!==approvalOn
+  for(const k of keys){const next=r.items&&r.items[k]||null;if(JSON.stringify(next)!==JSON.stringify(approvalInfo.get(k)||null)){if(next)approvalInfo.set(k,next);else approvalInfo.delete(k);changed=true}}
+  if(!approvalOn&&approvalNotes.size){approvalNotes.clear();changed=true}
+  if(changed){if(lastPage)renderPage(lastPage);if(det&&keys.includes(det.key))renderDetail()}
+}
+bridge.on('approval.changed',d=>{if(d&&d.key)loadApprovals([d.key])})
 function repaint(key){if(lastPage)renderPage(lastPage);if(det&&det.key===key)renderDetail()}
 function paintSendButtons(){
   // Rows redraw only where their signature (which includes the Bot choice) changed.
@@ -3090,6 +3238,7 @@ async function loadDispatch(keys,force=false){
   const shownBots={};for(const k of keys){const b=sendPicks.get(k)||lowId(dispatchInfo.get(k)?.botId);if(b)shownBots[k]=b}
   try{const r=await bridge.request('reviewHistory.digests',{keys,botId,bots:shownBots})||{};if(seq!==dispatchSeq)return;for(const k of keys){const next=r[k]||null;if(JSON.stringify(next)!==JSON.stringify(reviewInfo.get(k)||null)){if(next)reviewInfo.set(k,next);else reviewInfo.delete(k);changed=true;moved.add(k)}}}catch{}
   if(seq!==dispatchSeq)return
+  void loadApprovals(keys)
   if(reread)loadPage();else if(changed&&lastPage)renderPage(lastPage)
   // A new Bot report of the open PR: its AI section redraws in place and its local history is read again (expanded
   // entries, Markdown and scroll stay as they are).

@@ -221,7 +221,7 @@
     <form id="connectionForm" class="connfields cardbody" novalidate>
       <label for="connUrl">TFS 網址</label><input id="connUrl" type="url" maxlength="420" placeholder="https://tfs.example.com/tfs/DefaultCollection" autocomplete="off" spellcheck="false" aria-describedby="connUrlHint">
       <p id="connUrlHint" class="hint urlhint">包含 Collection 的網址，例如 <code>https://tfs.example.com/tfs/DefaultCollection</code></p>
-      <p id="connectionHint" class="hint authline"><span class="ic i-person" aria-hidden="true"></span>使用目前的 Windows 帳號（整合驗證），不需填入密碼或 PAT；網址存放在資料中心。</p>
+      <p id="connectionHint" class="hint authline"><span class="ic i-person" aria-hidden="true"></span>使用目前的 Windows 帳號（整合驗證），不需填入密碼或 PAT；網址存放在資料中心。外掛平時只讀取 TFS，只有您在「PR 核准」按下確認時，才以這個帳號投下一張核准票。</p>
       <div class="row"><button type="button" id="connTest" class="btn small">測試連線</button><button type="submit" id="saveConnection" class="btn small primary">儲存並連線</button></div>
       <p id="connectionStatus" class="wzstatus" role="status" aria-live="polite"></p>
     </form>
@@ -291,6 +291,21 @@
     <p id="autoSyncSaved" class="as-saved" role="status" aria-live="polite"></p>
     <h4 class="as-head">目前狀態</h4>
     <dl id="autoSyncStatus" class="diag"></dl>
+    </div>
+    </details><details class="settingsection card" id="approvalSection" data-tone="green"><summary><span class="cardicon"><span class="ic i-check" aria-hidden="true"></span></span><span class="cardtext"><strong>PR 核准</strong><small>AI 審核通過後，以目前的 Windows 帳號核准 PR</small></span><span id="approvalState" class="cardstate" data-state="none">—</span></summary>
+    <div class="cardbody autosync">
+    <section class="as-group">
+      <label class="as-switch"><span class="as-text"><strong>AI 審核通過後顯示 PR 核准按鈕</strong><small>預設開啟；關閉後清單與詳情不顯示核准入口，外掛也會拒絕核准操作</small></span><input type="checkbox" role="switch" id="approvalEnabled"><span class="as-track" aria-hidden="true"></span></label>
+      <label class="as-switch"><span class="as-text"><strong>核准前要求使用者確認</strong><small>固定啟用，無法關閉</small></span><input type="checkbox" role="switch" id="approvalConfirm" checked disabled><span class="as-track" aria-hidden="true"></span></label>
+    </section>
+    <ul class="hint aplist">
+      <li>使用目前登入 Windows 的 AD 帳號（整合驗證）投下<strong>您自己的</strong>核准票，不需要也不保存密碼或 PAT；這是外掛唯一的 TFS 寫入，只在您確認後執行。</li>
+      <li>AI 審核通過不代表已取得正式核准：正式核准是您在 TFS 的投票，「AI 審核通過」與「我已核准」分開顯示。</li>
+      <li>核准前會重新讀取 TFS：有未解決的人工討論、審核者「等待作者修正」或「拒絕核准」、其他 Bot 審核未通過或審核版本已過期時，會列出原因並不提供快捷核准。</li>
+      <li>已啟用自動完成（Auto-complete）的 PR 不提供快捷核准；外掛不會變更該設定，請到 TFS PR 頁面處理。</li>
+      <li>外掛不會合併或完成 PR，不會修改其他人的投票、移除審核者或變更分支政策；您不在審核者名單時，會先提示「加入自己並核准」。</li>
+    </ul>
+    <p id="approvalSaved" class="as-saved" role="status" aria-live="polite"></p>
     </div>
     </details><details class="settingsection card" id="performanceSection" data-tone="amber"><summary><span class="cardicon"><span class="ic i-gauge" aria-hidden="true"></span></span><span class="cardtext"><strong>效能及快取</strong><small>記憶體快取大小與清除</small></span><span id="cacheState" class="cardstate" data-state="none">—</span></summary>
     <div class="cardbody">

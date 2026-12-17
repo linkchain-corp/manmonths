@@ -175,6 +175,27 @@ CREATE INDEX IF NOT EXISTS review_chats_chat ON review_chats(chat_id);`)
         db.exec('COMMIT')
       } catch (e) { try { db.exec('ROLLBACK') } catch {} throw e }
     }
+    // v0.10.0: the PR approval operations (approval-service.ts), the same way as review_chats: created with IF NOT EXISTS,
+    // user_version unchanged, so v0.9.x still opens the file (it never reads this table). One row per approval write the
+    // person confirmed; the partial unique index allows one write in progress per PR across every process.
+    const hasApprovals = () => !!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'pr_approvals'").get()
+    if (!hasApprovals()) {
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (!hasApprovals()) {
+          db.exec(`CREATE TABLE IF NOT EXISTS pr_approvals (
+  operation_id TEXT PRIMARY KEY, collection TEXT NOT NULL, project_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_id INTEGER NOT NULL, pr_key TEXT NOT NULL,
+  reviewer_id TEXT NOT NULL, reviewer_name TEXT NOT NULL, was_reviewer INTEGER NOT NULL, vote_before INTEGER,
+  basis_request_ids TEXT NOT NULL, source_sha TEXT NOT NULL, target_sha TEXT NOT NULL,
+  open_threads INTEGER NOT NULL, negative_votes INTEGER NOT NULL, acknowledged TEXT NOT NULL,
+  state TEXT NOT NULL, vote_after INTEGER, reason TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT) STRICT;
+CREATE INDEX IF NOT EXISTS pr_approvals_pr ON pr_approvals(pr_key, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS pr_approvals_writing ON pr_approvals(pr_key) WHERE state = 'writing';`)
+          db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('approvalsSchema', '1')
+        }
+        db.exec('COMMIT')
+      } catch (e) { try { db.exec('ROLLBACK') } catch {} throw e }
+    }
     db.exec('PRAGMA busy_timeout = 0')
   } catch (e) { try { db.close() } catch {} throw e }
 
@@ -425,6 +446,58 @@ CREATE INDEX IF NOT EXISTS review_chats_chat ON review_chats(chat_id);`)
     },
     list: (limit = 200) => (locked(() => q.chatList.all(Math.max(1, Math.min(5000, limit | 0)))) as any[]).map(chatOf),
   }
+  // ---- v0.10.0 PR approval operations (never a copy of the TFS vote: TFS stays the record of who approved) ----------
+  const APPROVAL_COLS = ['operation_id', 'collection', 'project_id', 'repository_id', 'pr_id', 'pr_key', 'reviewer_id', 'reviewer_name', 'was_reviewer', 'vote_before', 'basis_request_ids', 'source_sha', 'target_sha', 'open_threads', 'negative_votes', 'acknowledged', 'state', 'vote_after', 'reason', 'created_at', 'updated_at', 'finished_at']
+  const APPROVAL_STATES = ['writing', 'approved', 'needs_review', 'failed', 'unknown', 'not_applied']
+  const aq = {
+    insert: db.prepare('INSERT INTO pr_approvals (' + APPROVAL_COLS.join(',') + ') VALUES (' + APPROVAL_COLS.map(c => ':' + c).join(',') + ')'),
+    finish: db.prepare('UPDATE pr_approvals SET state = :state, vote_after = :vote_after, reason = :reason, updated_at = :updated_at, finished_at = :finished_at WHERE operation_id = :operation_id AND state = :from'),
+    get: db.prepare('SELECT * FROM pr_approvals WHERE operation_id = ?'),
+    forPr: db.prepare('SELECT * FROM pr_approvals WHERE pr_key = ? ORDER BY created_at DESC LIMIT ?'),
+    open: db.prepare("SELECT * FROM pr_approvals WHERE state IN ('writing', 'unknown') ORDER BY created_at DESC LIMIT 200"),
+    stale: db.prepare("UPDATE pr_approvals SET state = 'unknown', reason = :reason, updated_at = :updated_at WHERE state = 'writing' AND updated_at < :before"),
+    count: db.prepare('SELECT count(*) AS n FROM pr_approvals'),
+  }
+  const approvalOf = (row: any) => row ? {
+    operationId: row.operation_id, collection: row.collection, projectId: row.project_id, repositoryId: row.repository_id, prId: Number(row.pr_id), prKey: row.pr_key,
+    reviewerId: row.reviewer_id, reviewerName: row.reviewer_name, wasReviewer: row.was_reviewer === 1, voteBefore: row.vote_before === null ? null : Number(row.vote_before),
+    basisRequestIds: (() => { try { const v = JSON.parse(row.basis_request_ids); return Array.isArray(v) ? v.map(String) : [] } catch { return [] } })(),
+    sourceSha: row.source_sha, targetSha: row.target_sha, openThreads: Number(row.open_threads), negativeVotes: Number(row.negative_votes),
+    acknowledged: (() => { try { const v = JSON.parse(row.acknowledged); return Array.isArray(v) ? v.map(String) : [] } catch { return [] } })(),
+    state: row.state, voteAfter: row.vote_after === null ? null : Number(row.vote_after), reason: row.reason ?? null, createdAt: row.created_at, updatedAt: row.updated_at, finishedAt: row.finished_at ?? null,
+  } : null
+  const int = (v: any) => Number.isSafeInteger(v) ? v : null
+  const approvals = {
+    /**
+     * Records a confirmed approval before its write (state 'writing'). Throws when it cannot be stored durably, or with
+     * code 'approval_running' when another write of the same PR is in progress (any process): the write must not start.
+     */
+    begin: (a: any) => {
+      if (!a || !m.UUID.test(String(a.operationId)) || !m.UUID.test(String(a.reviewerId)) || !Number.isSafeInteger(a.prId) || !a.prKey) throw fail('invalid_approval')
+      const at = new Date().toISOString()
+      try {
+        locked(() => aq.insert.run({ operation_id: String(a.operationId).toLowerCase(), collection: str(a.collection), project_id: str(a.projectId), repository_id: str(a.repositoryId), pr_id: a.prId, pr_key: String(a.prKey),
+          reviewer_id: String(a.reviewerId).toLowerCase(), reviewer_name: str(a.reviewerName).slice(0, 200), was_reviewer: a.wasReviewer ? 1 : 0, vote_before: int(a.voteBefore),
+          basis_request_ids: JSON.stringify((Array.isArray(a.basisRequestIds) ? a.basisRequestIds : []).map(String).slice(0, 20)), source_sha: str(a.sourceSha), target_sha: str(a.targetSha),
+          open_threads: int(a.openThreads) ?? 0, negative_votes: int(a.negativeVotes) ?? 0, acknowledged: JSON.stringify((Array.isArray(a.acknowledged) ? a.acknowledged : []).map(String).slice(0, 20)),
+          state: 'writing', vote_after: null, reason: null, created_at: at, updated_at: at, finished_at: null }), spinMs, worker ? 2 : retries)
+      } catch (x: any) { if (/UNIQUE constraint failed: pr_approvals\.pr_key/i.test(String(x?.message || x?.errstr || ''))) throw fail('approval_running'); error('approval_begin', x); throw fail(x?.code === 'busy' ? 'busy' : 'approval_store') }
+      return approvalOf(aq.get.get(String(a.operationId).toLowerCase()))
+    },
+    /** Moves one operation from `from` to its result; false when it was not in `from` (another writer moved it). */
+    finish: (id: string, from: string, r: { state: string; voteAfter?: number | null; reason?: string | null }) => {
+      if (!APPROVAL_STATES.includes(r.state) || r.state === 'writing') throw fail('invalid_approval')
+      const at = new Date().toISOString(), final = r.state !== 'unknown'
+      try { return Number((locked(() => aq.finish.run({ operation_id: String(id).toLowerCase(), from, state: r.state, vote_after: int(r.voteAfter), reason: r.reason ? String(r.reason).slice(0, 300) : null, updated_at: at, finished_at: final ? at : null }), spinMs, worker ? 2 : retries) as any).changes) === 1 }
+      catch (x: any) { error('approval_finish', x); return false }
+    },
+    get: (id: string) => approvalOf(locked(() => aq.get.get(String(id).toLowerCase()))),
+    forPr: (prKey: string, limit = 20) => (locked(() => aq.forPr.all(String(prKey), Math.max(1, Math.min(200, limit | 0)))) as any[]).map(approvalOf),
+    open: () => (locked(() => aq.open.all()) as any[]).map(approvalOf),
+    /** Writes left 'writing' longer than `olderMs` (the process ended mid-write) become 'unknown': never written again. */
+    interrupted: (olderMs = 120000) => { try { return Number((locked(() => aq.stale.run({ reason: 'interrupted', updated_at: new Date().toISOString(), before: new Date(Date.now() - olderMs).toISOString() }), spinMs, worker ? 2 : retries) as any).changes) } catch (x: any) { error('approval_recover', x); return -1 } },
+    count: () => Number((locked(() => aq.count.get()) as any).n),
+  }
   const migrations: Record<string, any> = {}
   const migrateRelay = (dir: string) => {
     let imported = 0, unassociated = 0
@@ -478,7 +551,7 @@ CREATE INDEX IF NOT EXISTS review_chats_chat ON review_chats(chat_id);`)
     try { db.close() } catch {}
   }
   const diagnostics = () => ({ root, engine: 'sqlite', file, pending: held.size + outboxFiles().length, unsaved: held.size, outbox: outboxFiles().length, conflicts: m.names(p('conflicts')).filter((n: string) => n.endsWith('.json')).length, corrupt, lastError, migrations, stats: { ...stats } })
-  return { root, file, engine: 'sqlite' as const, db, chats, ingest, retry, drainOutbox, migrateRelay, coverage, query, stamp, load, listIds, importRecords, stats: stats_, checkpoint, integrity, close, diagnostics, get closed() { return closed } }
+  return { root, file, engine: 'sqlite' as const, db, chats, approvals, ingest, retry, drainOutbox, migrateRelay, coverage, query, stamp, load, listIds, importRecords, stats: stats_, checkpoint, integrity, close, diagnostics, get closed() { return closed } }
 }
 
 /** Node built-ins without `require` (the plugin worker has none): process.getBuiltinModule, Node ≥ 22.3. */

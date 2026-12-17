@@ -110,8 +110,11 @@ export function normalizePrefs(raw){
     autoSync:autoSyncPrefsOf(p.autoSync),
     updateCheck:updateCheckPrefsOf(p.updateCheck),
     collapsed:Array.isArray(p.collapsed)?[...new Set(p.collapsed.map(String).filter(x=>GROUP_KEY.test(x)).map(x=>x.toLowerCase()))].slice(-MAX_COLLAPSED):[],
+    approval:approvalPrefsOf(p.approval),
   })
 }
+/** v0.10.0 PR 快捷核准: shown after a passing AI review (default on). The confirmation before approving is always on. */
+export function approvalPrefsOf(raw){return {enabled:!(raw&&typeof raw==='object'&&raw.enabled===false)}}
 /** Keeps the v2 single fields in step (a downgrade to 0.5.0 still reads a sensible project and status). */
 export function mirrorLegacy(prefs){
   // Several statuses read as "all" in 0.5.0 (a superset, never fewer PRs).
