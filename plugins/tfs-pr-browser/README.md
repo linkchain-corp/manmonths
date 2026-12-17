@@ -1,4 +1,4 @@
-# TFS PR 清單 v0.9.2
+# TFS PR 清單 v0.9.3
 
 外掛 ID 維持 `tfs-pr-browser`。本外掛收錄於人月外掛庫：在 Orca「Settings → Plugins → Marketplace Sources」新增 `https://github.com/linkchain-corp/manmonths.git`（ref `main`）後即可安裝；本機開發可在「Local Development」指向 `plugins/tfs-pr-browser`。執行時無須 npm 套件或建置。
 

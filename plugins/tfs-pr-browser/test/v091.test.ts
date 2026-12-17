@@ -3,7 +3,7 @@
 // Mock tests only: fictional data (tfs.example.com), an in-memory Orca (fake-orca.ts), a fake GitHub fetch and SQLite
 // files in temporary folders. Nothing reaches TFS, GitHub or a real Orca.
 import { assert, test } from 'orca/testing'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSqliteHistory } from '../src/review-store'
@@ -528,5 +528,14 @@ test('v0.9.2 send: the continuation brief reaching the review chat asks to re-re
     assert.equal(h.chatReuse, 'reused'); assert.equal(h.chatId, a.chatId)
     assert.ok(userTexts(h.chatId, h.requestId).some((t: string) => t.includes(REREAD_TEXT)), 'Home Chat continuation')
   } finally { w.close() }
+})
+test('v0.9.3 目前安裝版本：Worker 版本取自 orca-plugin.json，與 package.json、更新紀錄最新一版一致，worker.ts 不再寫死版本號', async () => {
+  const read = (f: string) => readFileSync(new URL('../' + f, import.meta.url), 'utf8')
+  const manifest = JSON.parse(read('orca-plugin.json')), pkg = JSON.parse(read('package.json')), notes = JSON.parse(read('WHATS_NEW.json'))
+  const { VERSION } = await import('../src/worker')
+  assert.equal(VERSION, manifest.version)
+  assert.equal(pkg.version, manifest.version)
+  assert.equal(notes.releases[0].version, manifest.version)
+  assert.doesNotMatch(read('src/worker.ts'), /VERSION\s*(:\s*string\s*)?=\s*['"]\d/, 'no hand-kept version literal')
 })
 void BOT_B; void REUSE_SETTING
