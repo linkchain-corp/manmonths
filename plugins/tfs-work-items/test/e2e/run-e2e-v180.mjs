@@ -90,6 +90,8 @@ try {
   const [A, A2] = shopItems;
   const [E1, E2] = erpItems;
   const storageFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-wi-e2e180-')), 'storage.json');
+  // 1.10.0 起預設只準備草稿；這支腳本驗證直接送出流程，先開啟自動送出（草稿模式見最後的步驟）
+  fs.writeFileSync(storageFile, JSON.stringify({ 'chatDispatch.v1': { settings: { autoSubmit: true } } }));
   h = await startHarness({ items, storageFile });
   browser = await launchBrowser();
   await openPanel();
@@ -307,6 +309,35 @@ try {
       const o = await noOverflow();
       assert.ok(o.cd && o.view, `寬度 ${w}px 不溢出：${JSON.stringify(o)}`);
       await shot(`v180-15-width-${w}`);
+    }
+  });
+
+  await step('自動送出關閉（1.10.0 預設）：只準備草稿、不建立聊天；連續準備草稿不被防重複擋下', async () => {
+    const key = 'chatDispatch.v1';
+    const saved = h.state.storage.get(key);
+    h.state.storage.set(key, { ...saved, settings: { ...saved.settings, autoSubmit: false } });
+    try {
+      await openPanel();
+      await openItem(A.id);
+      await setMode('new-chat');
+      let s = await cd();
+      assert.equal(s.sendText, '準備草稿');
+      assert.match(s.status, /草稿/);
+      const before = h.orcaState().launched || 0;
+      for (let i = 0; i < 2; i++) {
+        await page.click('#chat-dispatch .cd-send');
+        await waitCd(`!q('.cd-status').classList.contains('is-busy') && /草稿已準備|已傳送過/.test(q('.cd-status').textContent)`, `第 ${i + 1} 次準備草稿`, 30000);
+        s = await cd();
+        assert.match(s.status, new RegExp(`#${A.id} 草稿已準備，尚未送出`), `第 ${i + 1} 次：${s.status}`);
+        assert.doesNotMatch(s.status, /已傳送過/);
+      }
+      const draft = await page.eval(`const t = document.querySelector('#chat-dispatch textarea[aria-label="待確認的聊天草稿"]'); return { shown: !t.closest('.field').classList.contains('hidden'), text: t.value };`);
+      assert.equal(draft.shown, true, '顯示草稿文字框');
+      assert.match(draft.text, new RegExp(`${A.id}`));
+      assert.equal(h.orcaState().launched || 0, before, '沒有建立聊天');
+      await shot('v180-17-draft-only');
+    } finally {
+      h.state.storage.set(key, saved);
     }
   });
 

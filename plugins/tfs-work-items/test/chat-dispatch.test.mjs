@@ -113,6 +113,83 @@ const itemOf = (w, project = 'ProjA') => { const it = w.items.find((x) => x.proj
 let rid = 0;
 const req = () => `req-${Date.now()}-${++rid}`;
 
+test('草稿與預覽保留描述的 Markdown 表格與圖片來源；同長度描述更新不會用到舊內容', async () => {
+  const w = await boot();
+  const item = { ...itemOf(w), descriptionLoaded: true,
+    description: '<table><tr><th>套件</th><th>狀態</th></tr><tr><td>Spire.PDF</td><td>通過</td></tr></table><img src="/image.png" alt="截圖">' };
+  const preview = await w.call('chat.preview', { item });
+  assert.ok(preview.chat.includes('| Spire.PDF | 通過 |'));
+  assert.ok(preview.chat.includes('![截圖]('));
+  assert.match(preview.chat, /尚未附加圖片檔/);
+  const draft = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: S1 } });
+  assert.equal(draft.draft, preview.chat);
+  assert.equal(draft.submitted, false);
+  const changed = { ...item, description: item.description.replace('通過', '待審') };
+  const updated = await w.call('chat.preview', { item: changed });
+  assert.ok(updated.chat.includes('| Spire.PDF | 待審 |'));
+  assert.ok(!updated.chat.includes('| Spire.PDF | 通過 |'));
+});
+
+test('聊天預設保留草稿：新安裝與舊設定都不啟動聊天或送出訊息', async () => {
+  for (const settings of [undefined, { defaultSendMode: 'mcp' }, { autoSubmit: 'true' }]) {
+    resetCli();
+    const w = await boot({ storage: settings ? { [DISPATCH_KEY]: { settings } } : {} });
+    assert.equal((await w.call('chat.settings.get')).autoSubmit, false);
+    assert.equal((await w.call('chat.capabilities')).autoSubmit, false);
+    const item = itemOf(w);
+    for (const target of [
+      { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' },
+      { kind: 'existing-chat', sessionId: S1 }
+    ]) {
+      const input = { requestId: req(), item, target, autoSubmit: true, task: 'analysis', sendMode: 'full' };
+      const preview = await w.call('chat.preview', input);
+      const r = await w.call('chat.dispatch', input);
+      assert.equal(r.submitted, false, '派送參數不能繞過已儲存的設定');
+      assert.equal(r.draft, preview.chat);
+      assert.equal(readState().launched, undefined);
+      assert.equal(readState().sent, undefined);
+      assert.equal(w.host.sent.length, 0);
+    }
+  }
+});
+
+test('準備草稿不列入防重複：連續準備草稿都會產生新內容；開啟自動送出後第一次送出不被擋', async () => {
+  resetCli();
+  const w = await boot();
+  const item = itemOf(w);
+  const target = { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' };
+  const a = await w.call('chat.dispatch', { requestId: req(), item, target, task: 'analysis' });
+  const b = await w.call('chat.dispatch', { requestId: req(), item, target, task: 'feature' });
+  assert.equal(typeof a.draft, 'string');
+  assert.equal(typeof b.draft, 'string');
+  assert.notEqual(a.draft, b.draft, '第二次草稿依新任務重新產生');
+  await w.call('chat.settings.set', { autoSubmit: true });
+  const sent = await w.call('chat.dispatch', { requestId: req(), item, target });
+  assert.equal(sent.submitted, true);
+  await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target }), (e) => e.code === 'duplicate', '實際送出後仍防重複');
+  assert.equal(readState().launched, 1);
+});
+
+test('自動送出需明確啟用，保存後生效；關閉後回到草稿，其他設定更新不重設此選項', async () => {
+  const w = await boot();
+  for (const value of ['true', 1, null, {}]) {
+    await assert.rejects(w.call('chat.settings.set', { autoSubmit: value }), (e) => e.code === 'invalid_params');
+  }
+  await w.call('chat.settings.set', { autoSubmit: true });
+  await w.call('chat.settings.set', { defaultSendMode: 'mcp' });
+  assert.equal(w.store.get(DISPATCH_KEY).settings.autoSubmit, true);
+  assert.equal((await w.call('chat.capabilities')).autoSubmit, true);
+  const item = itemOf(w);
+  const sent = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: S1 } });
+  assert.equal(sent.submitted, true);
+  assert.equal(readState().sent.length, 1);
+  await w.call('chat.settings.set', { autoSubmit: false });
+  const draft = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'existing-chat', sessionId: S2 } });
+  assert.equal(draft.submitted, false);
+  assert.equal(readState().sent.length, 1);
+  assert.equal((await w.call('chat.settings.get')).autoSubmit, false);
+});
+
 // ---------------------------------------------------------------- CLI 模組
 test('CLI：工作區選擇器、專案 ID、版本比較、模擬 CLI 只接受 .mjs', () => {
   assert.equal(worktreeSelector('op-a::C:/src/a'), 'id:op-a::C:/src/a');
@@ -239,6 +316,7 @@ test('專案對應：多個 Orca 專案關聯到同一個 TFS 專案時不自動
 // ---------------------------------------------------------------- 派送
 test('開新的聊天：以 --surface chat 在指定工作區建立、內容多行並由 Orca 送出、聊天以工項命名、記住派送方式與對應', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = itemOf(w);
   const r = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'identity:a-feature' }, remember: true });
   assert.equal(r.ok, true);
@@ -265,6 +343,7 @@ test('開新的聊天：以 --surface chat 在指定工作區建立、內容多�
 
 test('開新的聊天：Orca 回報 journaled（實測的正常值）不顯示警告；回報失敗時提示到聊天確認；Orca 改開終端機時說明', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = itemOf(w);
   const ok = await w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' } });
   assert.equal(ok.warning, '');
@@ -295,6 +374,7 @@ test('開新的 Claude／Codex CLI：沿用 Host API agent.launch，只放進輸
 
 test('既有聊天：清單含名稱、類型、所屬專案（含終端機 Agent）；傳送使用 agent send；已關閉的聊天不送出', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const list = await w.call('chat.listExisting', { force: true });
   const chat1 = list.chats.find((c) => c.sessionId === S1);
   assert.deepEqual([chat1.title, chat1.typeLabel, chat1.projectName, chat1.workspace], ['登入問題討論', 'Claude 聊天', 'repo-a', 'a-main']);
@@ -322,6 +402,7 @@ test('既有聊天：清單含名稱、類型、所屬專案（含終端機 Agen
 
 test('專案保護：目標屬於其他 Orca 專案時拒絕且不建立；勾選允許後才送出；面板的預期專案與 Worker 不同時拒絕', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   await w.call('chat.mapping.set', { tfsProject: 'ProjA', projectId: 'op-a', hostId: 'local' });
   const item = itemOf(w);
   await assert.rejects(
@@ -347,6 +428,7 @@ test('專案保護：目標屬於其他 Orca 專案時拒絕且不建立；勾�
 test('防重複：同一請求只執行一次；同一工項送往同一對象進行中時拒絕；剛完成的幾秒內不重送', async () => {
   resetCli({ delayMs: 400 });
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = itemOf(w);
   const target = { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' };
   const id = req();
@@ -369,9 +451,10 @@ test('防重複：同一請求只執行一次；同一工項送往同一對象�
 test('失敗處理：Orca 拒絕時帶回原因且不記住派送方式；工作區已移除時不送出', async () => {
   resetCli({ fail: { launch: 'agent_launch_failed' } });
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = itemOf(w);
   await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'agent_launch_failed');
-  assert.equal(w.store.get(DISPATCH_KEY), undefined);
+  assert.deepEqual(w.store.get(DISPATCH_KEY).prefs, {});
   await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-gone::x' } }), (e) => e.code === 'workspace_gone');
   await assert.rejects(w.call('chat.dispatch', { requestId: req(), item, target: { kind: 'new-cli', agent: 'gemini', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'invalid_params');
   await assert.rejects(w.call('chat.dispatch', { item, target: { kind: 'new-cli', agent: 'claude', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'invalid_params', '缺少請求編號');
@@ -388,7 +471,7 @@ test('逾時：建立聊天的回覆遺失時回報「結果不明」，不自�
   };
   const orca = {
     host: { has: () => true, call: async (m) => (m === 'project.list' ? { projects: PROJECTS } : m === 'workspace.list' ? { workspaces: WORKSPACES } : {}) },
-    storage: { get: async () => null, set: async () => {} }
+    storage: { get: async () => ({ settings: { autoSubmit: true } }), set: async () => {} }
   };
   const d = createChatDispatch(orca, { cli, getTfsUrl: async () => 'https://tfs.example.com/tfs/DefaultCollection', loadBrief: async () => ({ cleanDesc: '', projPart: '', ancestorText: '' }), launchCli: async () => ({}), sendTerminal: async () => {}, findWorkspaceOfTerminal: async () => null });
   await assert.rejects(d.dispatch({ requestId: req(), item: { id: 1, projectName: 'P' }, target: { kind: 'new-chat', agent: 'claude', workspaceId: 'op-a::C:/src/a' } }), (e) => e.code === 'unknown_outcome' && /未自動重試/.test(e.message));
@@ -411,7 +494,7 @@ test('儲存格式：未知欄位與不合法的值會被忽略', () => {
   const s = sanitizeStore({ prefs: { kind: 'hack', chatAgent: 'Bad Agent', cliAgent: 'gemini', existingScope: 'all' }, maps: { c: { x: { tfsProject: 'X', projectId: '', hostId: 1 }, y: { tfsProject: 'Y', projectId: 'p', hostId: 'local', name: 'n', at: 5 } } } });
   assert.deepEqual(s.prefs, { existingScope: 'all' });
   assert.deepEqual(Object.keys(s.maps.c), ['y']);
-  assert.deepEqual(sanitizeStore('x'), { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: 'full' } });
+  assert.deepEqual(sanitizeStore('x'), { prefs: {}, maps: {}, settings: { templates: {}, defaultSendMode: 'full', autoSubmit: false } });
 });
 
 // ---------------------------------------------------------------- v1.8.0-alpha.2：任務類型、Prompt 範本、傳送模式
@@ -441,6 +524,7 @@ test('Prompt 設定：六種任務與預設範本；修改、還原預設；變�
 
 test('預覽：與實際送出內容相同；臨時修改只用於這次、不改範本；變數替換；空白 Prompt 不送出', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = { ...itemOf(w), projectLabel: '甲專案' };
   const p = await w.call('chat.preview', { item, task: 'feature', sendMode: 'full' });
   assert.equal(p.task, 'feature');
@@ -468,6 +552,7 @@ test('預覽：與實際送出內容相同；臨時修改只用於這次、不�
 
 test('四種派送 × 兩種傳送模式：一般聊天、Claude CLI、Codex CLI、既有聊天、既有終端機；任務與模式記住', async () => {
   const w = await boot();
+  await w.call('chat.settings.set', { autoSubmit: true });
   const item = itemOf(w);
   await w.call('chat.settings.set', { templates: { review: '審查 {id}「{title}」' } });
   // 新聊天＋完整內容（多行、附加詳細資訊）

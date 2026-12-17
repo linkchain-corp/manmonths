@@ -42,7 +42,7 @@
 
 ## 二、自動化（Mock）
 
-- `orca plugin test .`：664 通過，0 失敗，0 略過（v0.9.2 為 632 項）。
+- `orca plugin test .`：665 通過，0 失敗，0 略過（合併 main 的 v0.9.3 後；v0.9.3 為 633 項）。
   - 有一次執行時，既有的 `history-ops.test.ts`「migration waits while a relay…」失敗（與檔案鎖的時間點有關），重跑後通過，與本版修改無關。
 - `orca plugin check .`：通過。`orca plugin validate .`：通過。權限與 v0.9.2 相同，沒有新增任何 Orca 權限。
 

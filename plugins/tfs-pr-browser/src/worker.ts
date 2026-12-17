@@ -24,10 +24,11 @@ import { listFolders } from './folders'
 import { NewPrTracker, TRACK_FILE } from './new-prs'
 import { migrateHistory, migration, backupHistory, listBackups, restoreHistory, exportJson, exportSuggestion, historyFigures, type HistoryHost } from './history-ops'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.10.0'
+/** v0.9.3: the installed version is the manifest's own (a hand-kept copy here fell behind in v0.9.2 and showed v0.9.1). */
+export const VERSION: string = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')).version
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']

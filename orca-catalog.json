@@ -366,9 +366,9 @@
       ],
       "releases": [
         {
-          "version": "1.9.0",
-          "commit": "bf244c84cc5b950c5e01a67ec4b78f18c26838c0",
-          "contentHash": "ca134edb59f25250a240197d89f2190a2eb684816728351d423770594871ee07",
+          "version": "1.10.0",
+          "commit": "3ffe13f01fbb9ad82b414bed96853866ae9f077c",
+          "contentHash": "6c0a6cec5f1ba8361171b844717ffe71f03ff254a7fd49fdea6bc8670ff455d5",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.259",
           "name": "Azure DevOps",

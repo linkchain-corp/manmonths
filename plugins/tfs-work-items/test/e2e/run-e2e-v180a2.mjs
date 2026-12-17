@@ -110,6 +110,8 @@ try {
   const [A, A2] = shopItems;
   const [E1] = erpItems;
   const storageFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-wi-e2e-a2-')), 'storage.json');
+  // 1.10.0 起預設只準備草稿；這支腳本驗證直接送出流程，先開啟自動送出（草稿模式另見 run-e2e-v180.mjs 最後的步驟）
+  fs.writeFileSync(storageFile, JSON.stringify({ 'chatDispatch.v1': { settings: { autoSubmit: true } } }));
   h = await startHarness({ items, storageFile });
   browser = await launchBrowser();
 
