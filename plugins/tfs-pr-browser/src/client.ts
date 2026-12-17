@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { requireBase, Gate, type JsonGet } from './core'
+import { requireBase, Gate, GUID, type JsonGet } from './core'
 /** At most four TFS requests at once for the whole worker; higher priority waits less. */
 export const gate = new Gate(4)
 /** Read-only GET with Windows integrated authentication (see NativeHttp). */
@@ -19,6 +19,23 @@ export function parseReply(reply: NativeReply): { body: any; token: string } {
   if (reply.status === 401) throw new Error('TFS HTTP 401（目前的 Windows 帳號未通過 TFS 驗證：請確認電腦已登入公司網域，且瀏覽器開啟 TFS 不需輸入密碼；未完成）')
   if (reply.status !== 200) throw new Error('TFS HTTP ' + reply.status + '（無權限或服務失敗，未完成）')
   try { return { body: JSON.parse(reply.body), token: reply.token } } catch { throw new Error('TFS JSON 無法解析（未完成）') }
+}
+/**
+ * v0.10.0 the one TFS write of the plugin: the logged-on person's own approval vote on one PR of the saved collection
+ * (PUT …/pullRequests/{id}/reviewers/{reviewerId}, api-version 7.1, body {"vote":10}). The method, path shape, API
+ * version and body are fixed here; the IDs must be GUIDs and a PR number, and the reviewer ID is the caller's
+ * connectionData identity (approval-service.ts). No other write and no general REST proxy exist. The answer is returned
+ * as it came (status and body): a lost answer is an error the caller treats as "result unknown" (never retried).
+ */
+export const APPROVE_BODY = '{"vote":10}'
+export type PutHttp = { put(url: string, body: string, signal: AbortSignal): Promise<NativeReply> }
+export async function approvePut(t: { projectId: string; repoId: string; prId: number; reviewerId: string }, signal: AbortSignal, http?: PutHttp): Promise<NativeReply> {
+  const base = requireBase()
+  if (![t.projectId, t.repoId, t.reviewerId].every(v => GUID.test(String(v))) || !Number.isSafeInteger(t.prId) || t.prId <= 0) throw new Error('核准目標不正確，未送出')
+  const url = new URL(base + '/' + t.projectId.toLowerCase() + '/_apis/git/repositories/' + t.repoId.toLowerCase() + '/pullRequests/' + t.prId + '/reviewers/' + t.reviewerId.toLowerCase())
+  url.searchParams.set('api-version', '7.1')
+  if (url.protocol !== 'https:') throw new Error('TFS 網址必須以 https:// 開頭')
+  return gate.run(() => (http ?? native).put(url.href, APPROVE_BODY, signal), 3)
 }
 export type ProbeGet = (base: string, path: string, params: Record<string, string>, signal: AbortSignal) => Promise<{ body: any; token: string }>
 /**
@@ -74,6 +91,8 @@ export const HELPER_SCRIPT = [
       " $rq = [Net.WebRequest]::Create($f[1]); $rq.Method = 'GET'; $rq.UseDefaultCredentials = $true; $rq.AllowAutoRedirect = $false;" +
       " $rq.Accept = 'application/json'; $rq.UserAgent = 'Orca-TFS-PR-Browser'; $rq.Timeout = 40000; $rq.ReadWriteTimeout = 40000;" +
       " $rq.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate;" +
+      // v0.10.0: a third field 'PUT' (the only other method) with a base64 JSON body: the reviewer vote of the PR approval.
+      " if ($f.Length -gt 2) { if ($f[2] -ne 'PUT') { throw 'method' }; $rq.Method = 'PUT'; $bb = [Convert]::FromBase64String($f[3]); $rq.ContentType = 'application/json; charset=utf-8'; $rq.ContentLength = $bb.Length; $ws = $rq.GetRequestStream(); try { $ws.Write($bb, 0, $bb.Length) } finally { $ws.Dispose() } };" +
       " try { $rs = $rq.GetResponse() } catch { $w = $_.Exception.InnerException; if ($w -is [Net.WebException] -and $null -ne $w.Response) { $rs = $w.Response } else { throw } };" +
       " try { $st = [int]$rs.StatusCode; $tk = [string]$rs.Headers['x-ms-continuationtoken']; $bd = '';" +
         " if ($st -eq 200) { $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), $u); try { $bd = $sr.ReadToEnd() } finally { $sr.Dispose() } } }" +
@@ -134,12 +153,14 @@ class Helper {
       this.die('Windows PowerShell 意外結束' + (line ? '：' + short(line) : code != null ? '（結束代碼 ' + code + '）' : '') + '；可能被公司原則或防毒軟體封鎖')
     })
   }
-  /** One GET; the caller waits for it before sending another. */
-  request(url: string): Promise<NativeReply> {
+  /** One request (GET, or the approval PUT with its JSON body); the caller waits for it before sending another. */
+  request(url: string, put?: string): Promise<NativeReply> {
     if (/[\t\r\n]/.test(url)) return Promise.reject(new Error('無效網址'))
     if (this.dead) return Promise.reject(new Error(FAIL + 'Windows PowerShell 已結束'))
     const id = String(this.next++)
-    return new Promise((resolve, reject) => { this.current = { id, resolve, reject }; this.child.stdin.write(id + T + url + '\n') })
+    // The body travels as base64 (ASCII, no tab or newline), never as part of the script.
+    const line = id + T + url + (put === undefined ? '' : T + 'PUT' + T + Buffer.from(put, 'utf8').toString('base64')) + '\n'
+    return new Promise((resolve, reject) => { this.current = { id, resolve, reject }; this.child.stdin.write(line) })
   }
   close() { if (!this.dead) { this.dead = true; this.child.stdin.end() } }
   kill(reason: string) { this.die(reason); try { this.child.kill() } catch {} }
@@ -176,7 +197,10 @@ export class NativeHttp {
   private idle: Helper[] = []
   spawned = 0
   constructor(private spawnFn: HelperSpawn = spawnHelper, private options: { timeoutMs?: number; idleMs?: number; platform?: string } = {}) {}
-  async get(url: string, signal: AbortSignal): Promise<NativeReply> {
+  async get(url: string, signal: AbortSignal): Promise<NativeReply> { return this.send(url, signal) }
+  /** v0.10.0: the reviewer-vote PUT of the PR approval (approvePut is its only caller). Never retried here. */
+  async put(url: string, body: string, signal: AbortSignal): Promise<NativeReply> { return this.send(url, signal, body) }
+  private async send(url: string, signal: AbortSignal, put?: string): Promise<NativeReply> {
     signal.throwIfAborted()
     if ((this.options.platform ?? process.platform) !== 'win32') throw new Error('Windows 整合驗證只支援 Windows')
     let h: Helper | undefined
@@ -186,7 +210,7 @@ export class NativeHttp {
     const onAbort = () => helper.kill('查詢已取消')
     const timer = setTimeout(() => helper.kill('超過 45 秒未回應，已中止'), this.options.timeoutMs ?? 45000)
     signal.addEventListener('abort', onAbort, { once: true })
-    try { return await helper.request(url) }
+    try { return await helper.request(url, put) }
     finally {
       clearTimeout(timer); signal.removeEventListener('abort', onAbort)
       if (!helper.dead) {

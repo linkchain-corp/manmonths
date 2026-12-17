@@ -8,6 +8,7 @@ import { createTaskEngine, prBlock, PRE_SEND, TERMINAL, ATTENTION_TEXT, type Cli
 import type { ReviewKind } from './review-protocol'
 import { PROFILES_KEY, PROFILE_LIMIT, profilesOf, migrateProfiles, profileView, typeLabel, isReviewType, scopeMatch, refCount, MODEL_RE, EFFORT_RE, REVIEW_TYPES, type ProfilesDoc, type BotProfile, type BotRefs } from './bot-profiles'
 import { isCompletedReview } from './review-history'
+import { aiGate, type AiGate } from './approval'
 import { REUSE_SETTING, REUSE_DEFAULT_LIMIT, REUSE_MAX_LIMIT, REOPEN_DEFAULT, HOME_REPORT_DEFAULT, reuseSettingsOf, reuseSettingsPatch, soulHashOf, soulTextOf, soulCompat, planToken, type ChatPolicy } from './chat-reuse'
 import { createHomeReporter, reportText, type HomeReporter } from './home-report'
 import { join } from 'node:path'
@@ -490,6 +491,32 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     if (!listed.some(c => c.id === rec.chatId)) return { opened: false, message: '這次審核的 chat 已不存在或已關閉；歷程內容仍可閱讀。' }
     try { await openChatOf({ id: rec.botId }, rec.chatId); return { opened: true } } catch (e) { return { opened: false, message: errorOf(e).message } }
   })
+  // ---- v0.10.0 PR approval: the AI side of one PR (approval.ts aiGate) --------------------------------------------------
+  const lowUrl = (row: PR) => row.web
+  /** Read now (the history itself, every task record, the legacy ledger): used right before an approval. Throws when unreadable. */
+  async function approvalAi(row: PR, latest: { sourceSha: string; targetSha: string }): Promise<AiGate> {
+    await historyReady
+    const h = d.history
+    if (!h || (h as any).closed) throw new CliError('審核歷程目前無法讀取，無法確認 AI 審核結果，未核准。', 'history_unavailable')
+    const records = h.query({ prUrl: lowUrl(row) })
+    const active = await engine.activeFor({ prKey: row.key, prUrl: row.web })
+    const legacy = (await ledger())[row.key]
+    return aiGate(records, latest, { active, legacyBusy: !!legacy && legacy.comm !== 2 && legacy.prUrl === row.web && IN_FLIGHT.includes(legacy.state) })
+  }
+  /** For list rows: cached history records and one read of the task records; never throws (an unreadable PR is left out). */
+  async function approvalAiCached(rows: PR[]): Promise<Map<string, AiGate>> {
+    await historyReady
+    const out = new Map<string, AiGate>()
+    let active: CliTask[] = [], all: Record<string, LedgerEntry> = {}
+    try { active = await engine.active(); all = await ledger() } catch { return out }
+    for (const row of rows) {
+      try {
+        const legacy = all[row.key]
+        out.set(row.key, aiGate(recordsOf(row.web), { sourceSha: row.sourceCommit, targetSha: row.targetCommit }, { active: active.filter(t => t.prKey === row.key || t.prUrl === row.web), legacyBusy: !!legacy && legacy.comm !== 2 && legacy.prUrl === row.web && IN_FLIGHT.includes(legacy.state) }))
+      } catch {}
+    }
+    return out
+  }
   handle('reviewHistory.retry', async () => { await historyReady; await migrateStorageHistory(); d.history?.retry(); return d.history?.diagnostics() ?? null })
   /**
    * v0.8.0 Orca's Bots, the global default and the associated Bots (each with the Bot as Orca lists it now). A settings
@@ -1037,5 +1064,5 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     const p = await writeProfiles(doc => { const key = lc(id); if (!doc.bots[key]) { const at = new Date(now()).toISOString(); doc.bots[key] = { botId: key, name: bot.name, reviewType: 'comprehensive', customType: '', mode: 'direct', model: '', effort: '', rev: 1, linkedAt: at, updatedAt: at, origin: 'import' } } return doc.bots[key] })
     await settings.set(BOT, lc(id)); await mirrorGlobal(p)
   }
-  return Object.assign(d, { sending: () => sendingKeys.size, engine, cli, legacyStatus, dispatchSettings, readProfiles, targetNow, importProfiles, importGlobal })
+  return Object.assign(d, { sending: () => sendingKeys.size, engine, cli, legacyStatus, dispatchSettings, readProfiles, targetNow, importProfiles, importGlobal, approvalAi, approvalAiCached })
 }

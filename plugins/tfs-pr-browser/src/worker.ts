@@ -5,7 +5,8 @@ import { writeClipboard, writeSettingsExport, writeSoulTemplate, writeSkillSnipp
 import { registerBotDispatch } from './bot-dispatch'
 import { loadSoulTemplates } from './soul'
 import { BotRoutingStore } from './bot-routing'
-import { get, probeConnection } from './client'
+import { get, probeConnection, approvePut } from './client'
+import { createApprovalService, type ApprovalStore } from './approval-service'
 import { BASE_SETTING, getBase, setBase, parseBase, GUID, lower, setAliasLookup } from './core'
 import { LayoutStore, LAYOUT_KEY, scopeOf } from './layout'
 import { collate } from './view'
@@ -26,7 +27,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const VERSION = '0.9.1'
+export const VERSION = '0.10.0'
 export const PREFS = 'prefs'
 /** v0.2.0 kept query summaries in storage; v0.3.0 keeps no PR data on disk. */
 const LEGACY_KEYS = ['lastQuerySummary', 'lastPeopleSummary', 'lastHistorySummary']
@@ -390,6 +391,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     route: async (pr, globalId) => { await routing.load(true); return routing.ready ? routing.route(getBase(), pr.projectId, pr.repoId, globalId) : null },
     paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停送審；完成後再送出。' : '' })
   stopTasks = () => dispatcher.engine.stop()
+  // ---- v0.10.0 PR 快捷核准 (approval-service.ts): the person's own approval vote, after a fresh check and confirmation ----
+  // The setting (prefs.approval.enabled, default on) is read from the data center on every request: turned off, the
+  // worker refuses every check and write (the panel hiding the button is not the protection).
+  const approvalEnabled = async () => { try { const p: any = await store.get(PREFS); return !(p && typeof p === 'object' && p.approval && p.approval.enabled === false) } catch { return false } }
+  const approvals = createApprovalService({
+    get, put: approvePut, base: getBase, findRow: key => engine.findRow(key),
+    ai: (row, latest) => dispatcher.approvalAi(row, latest), aiCached: rows => dispatcher.approvalAiCached(rows),
+    store: () => { const h: any = dispatcher.history; return !dataCenter.changing && h && h.engine === 'sqlite' && !h.closed && h.approvals ? h.approvals as ApprovalStore : null },
+    enabled: approvalEnabled,
+    paused: () => dataCenter.changing ? '資料儲存位置正在切換，暫停核准；完成後再操作。' : dataCenter.readOnly ? '資料中心目前為唯讀，無法保存核准紀錄，未核准。' : '',
+    refreshRow: async row => { await engine.fetchOne(row, 3) },
+    changed: key => { try { orca.panels.post('approval.changed', { key } as any) } catch {} },
+    counts: () => { void reviewCounter.refresh().catch(() => {}) },
+    log: m => orca.log(m),
+  })
+  const approvalCall = (fn: (input: any) => Promise<any>) => async (input: any) => { await ready; try { return plainJson(await fn(input)) } catch (e: any) { return plainJson({ result: 'error', code: String(e?.code || 'approval_failed'), message: String(e?.message || '核准檢查失敗').slice(0, 300) }) } }
+  const plainJson = (v: unknown) => JSON.parse(JSON.stringify(v ?? null))
+  orca.panels.handle('approval.list', approvalCall(input => approvals.list(input)))
+  orca.panels.handle('approval.check', approvalCall(input => approvals.check(input)))
+  orca.panels.handle('approval.confirm', approvalCall(input => approvals.confirm(input)))
+  orca.panels.handle('approval.recheck', approvalCall(input => approvals.recheck(input)))
+  orca.panels.handle('approval.history', approvalCall(input => approvals.history(input)))
   let wtCache: { at: number; value: ReturnType<typeof orcaCli.worktrees> } | null = null
   /** Review tasks of one Bot that may still run (an install or update of its Skill waits for them). */
   const skillTasks = async (botId: string) => (await dispatcher.engine.active()).filter(t => String(t.botId).toLowerCase() === botId && (t.task !== 'needs_attention' || t.watch)).length

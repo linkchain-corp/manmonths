@@ -56,7 +56,7 @@ export type Reviewer = { id: string; vote: number; group: boolean }
  * One PR as the list needs it: only the fields shown, filtered, sorted or sent to the Bot.
  * `at` is when this copy was read from TFS (worker clock); an older read never overwrites a newer one.
  */
-export type PR = { key: string; collection: string; id: number; projectId: string; project: string; projectName: string; repoId: string; repo: string; title: string; creator: Person; status: string; draft: boolean; created: string; closed: string; source: string; target: string; web: string; reviewers: Reviewer[]; sourceCommit: string; targetCommit: string; at: number }
+export type PR = { key: string; collection: string; id: number; projectId: string; project: string; projectName: string; repoId: string; repo: string; title: string; creator: Person; status: string; draft: boolean; created: string; closed: string; source: string; target: string; web: string; reviewers: Reviewer[]; sourceCommit: string; targetCommit: string; at: number; autoComplete?: boolean }
 export type Scope = 'all' | 'mine' | 'review'
 /** One TFS PR status; `Status` adds the legacy single-select `all`. */
 export type StatusOne = 'active' | 'completed' | 'abandoned'
@@ -139,6 +139,8 @@ export function normalize(raw: any, project: Project, collection: string, at = D
     source: String(raw.sourceRefName ?? ''), target: intern(raw.targetRefName ?? ''), web,
     reviewers: (raw.reviewers || []).map((r: any) => ({ id: intern(identityKey(r.id)), vote: Number(r.vote ?? 0), group: !!r.isContainer })),
     sourceCommit: /^[0-9a-f]{40}$/i.test(commit) ? commit.toLowerCase() : '', targetCommit: /^[0-9a-f]{40}$/i.test(targetCommit) ? targetCommit.toLowerCase() : '', at,
+    // v0.10.0: auto-complete as the list read it (only hides the approval button; the approval check reads the PR again).
+    ...(raw.autoCompleteSetBy?.id ? { autoComplete: true } : {}),
   }
 }
 export const wordsOf = (text: string) => lower(text).trim().split(/\s+/).filter(Boolean)

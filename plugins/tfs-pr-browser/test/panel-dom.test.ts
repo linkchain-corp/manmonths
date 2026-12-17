@@ -14,7 +14,7 @@ const chosen=(t:any,id:string)=>[...t.by(id).selectedOptions].map((o:any)=>o.val
 /** The last query as plain data of this realm (the panel's arrays belong to the jsdom window). */
 const lastQuery=(t:any)=>JSON.parse(JSON.stringify(t.callsOf('view.query').at(-1)!.input.query))
 const THREE=[{id:G(1),name:'DEMO-001',description:'範例一'},{id:G(2),name:'DEMO-002',description:'範例二'},{id:G(3),name:'DEMO-003',description:'範例三'}]
-type Opts={updatesUnavailable?:boolean;updates?:(store:any)=>any;storage?:Map<string,any>;legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any}
+type Opts={updatesUnavailable?:boolean;updates?:(store:any)=>any;storage?:Map<string,any>;legacyStorage?:Record<string,any>;storedPrefs?:any;bots?:any;introDismissed?:boolean;connection?:any;introWriteFails?:boolean;links?:any[];projects?:any[];virtualTimers?:boolean;orca?:any;storedRepoColors?:any;files?:any;setup?:any;soul?:any;comm?:any;skills?:(name:string,input:any)=>any;approval?:(name:string,input:any)=>any}
 async function setup(opts:Opts={}){
   const html=await readFile(new URL('../src/panel.html',import.meta.url),'utf8')
   const source=await readFile(new URL('../src/app.js',import.meta.url),'utf8')
@@ -148,6 +148,7 @@ async function setup(opts:Opts={}){
       if(name==='bot.update'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'Bot 設定已在其他地方變更，請重新讀取後再儲存。'}};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,reviewType:input.reviewType,customType:input.customType,rev:comm.settings.rev+1,origin:'user',explicit:true};return {ok:true,profile:comm.settings}}
       if(name==='bot.settings.set'){if(input.rev!==comm.settings.rev)return {ok:false,error:{code:'settings_stale',message:'派送設定已在其他地方變更，請重新讀取後再儲存。'},settings:comm.settings};comm.settings={ok:true,mode:input.mode,model:input.model,effort:input.effort,rev:comm.settings.rev+1,origin:'user',explicit:true};return comm.settings}
       if(name==='bot.cli')return comm.cli
+      if(name.startsWith('approval.')){const r=opts.approval?.(name,input);if(r!==undefined)return await r}
       if(name.startsWith('skills.')||name==='clipboard.writeSkillSnippet'){const r=opts.skills?.(name,input);if(r!==undefined)return await r}
       if(name==='bot.models')return comm.models
       if(name==='dispatch.resume'||name==='dispatch.cancel'||name==='dispatch.confirmSend')return comm.action
@@ -2483,7 +2484,7 @@ test('設定分頁：一般設定、審核 Bot、專案關聯、Soul 範本與�
   assert.deepEqual(tabs.map(b=>b.dataset.settings),['settingsPanel','botPanel','linksPanel','soulPanel','whatsNewPanel'])
   assert.deepEqual(tabs.map(b=>b.textContent.trim()),['一般設定','審核 Bot','專案關聯','Soul 範本','更新紀錄'])
   const cards=[...t.by('settingsPanel').querySelectorAll('details.card')] as any[]
-  assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','自動同步與通知','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
+  assert.deepEqual(cards.map(c=>c.querySelector('summary strong').textContent),['TFS 連線','資料儲存','自動同步與通知','PR 核准','效能及快取','個人偏好','專案與存放庫管理','匯出及匯入設定','診斷資訊'])
   for(const c of cards)assert.ok(c.querySelector('summary small')?.textContent,'each card has a short description')
   assert.equal(t.by('connState').textContent,'已連線');assert.equal(t.by('connState').dataset.state,'ok')
   assert.equal(t.by('cacheState').textContent,'平衡')
@@ -3492,9 +3493,9 @@ test('v0.8.7 單版本升級：更新前 → 目前版本、版本數、各版�
   assert.equal(t.by('management').hidden,false);assert.equal(t.by('whatsNewPanel').hidden,false);assert.equal(t.by('whatsNewPanel').tagName,'SECTION')
   assert.equal(t.by('pageTitle').getAttribute('aria-label'),'設定：更新紀錄')
   assert.equal(t.by('installedVersion').textContent,'目前安裝版本：v0.8.7')
-  // This panel runs as v0.8.7 (createWhatsNew above); the bundled list also has the newer v0.9.2, v0.9.1 and v0.9.0 first.
-  const all=[...t.by('releaseList').children] as any[],entries=all.slice(3)
-  assert.equal(all.length,38);assert.ok(all[0].textContent.includes('v0.9.2'));assert.ok(all[1].textContent.includes('v0.9.1'));assert.ok(all[2].textContent.includes('v0.9.0'));assert.equal(all[0].open,false);assert.equal(all[1].open,false);assert.equal(all[2].open,false)
+  // This panel runs as v0.8.7 (createWhatsNew above); the bundled list also has the newer v0.10.0, v0.9.2, v0.9.1 and v0.9.0 first.
+  const all=[...t.by('releaseList').children] as any[],entries=all.slice(4)
+  assert.equal(all.length,39);assert.ok(all[0].textContent.includes('v0.10.0'));assert.ok(all[1].textContent.includes('v0.9.2'));assert.ok(all[2].textContent.includes('v0.9.1'));assert.equal(all[0].open,false);assert.equal(all[1].open,false);assert.equal(all[2].open,false);assert.equal(all[3].open,false)
   assert.equal(entries[0].open,true);assert.equal(entries.slice(1).every(e=>!e.open),true,'the versions of this update are open')
   assert.equal(entries[0].querySelector('.release-current').textContent,'目前安裝')
   entries[1].open=true;assert.equal(entries[0].open,true)
@@ -3607,7 +3608,7 @@ test('v0.8.7 偏好無法讀寫時仍可查看內附更新紀錄，不消耗也�
  try{
   await t.complete();assert.equal(t.by('updateBanner').hidden,true)
   t.by('settingsBtn').click();t.win.document.querySelector('[data-settings="whatsNewPanel"]').click();await t.tick(0)
-  assert.equal(t.by('releaseList').children.length,38)
+  assert.equal(t.by('releaseList').children.length,39)
   assert.deepEqual(t.storage.get('prefs').updates,{lastUsedVersion:'0.8.4'})
  }finally{t.close()}
 })
@@ -3864,4 +3865,99 @@ test('DOM v0.9.1 normalizePrefs: updateCheck defaults (on, notify on, 1 hour); o
  assert.deepEqual(normalizePrefs(null).updateCheck,{enabled:true,notify:true,intervalMin:60})
  assert.deepEqual(updateCheckPrefsOf({enabled:false,notify:false,intervalMin:1440}),{enabled:false,notify:false,intervalMin:1440})
  assert.equal(updateCheckPrefsOf({intervalMin:5}).intervalMin,60)
+})
+
+// ---- v0.10.0 PR 快捷核准 (panel side; the worker's checks are in approval-v0100.test.ts) -------------------------------
+const AP_VIEW=(o:any={})=>({state:'ready',me:{id:G(101),name:'王小明'},wasReviewer:true,myVote:0,ai:{passed:[{botName:'PR 審核',scope:'綜合 PR 審核',requestId:G(900)}]},blockers:[],notices:[],threads:{total:2,open:[],unknown:[],resolved:2,system:3,deleted:0},negatives:[],sourceSha:'a'.repeat(40),targetSha:'b'.repeat(40),token:'tok-1',expiresAt:'2026-12-17T02:03:00Z',busy:false,lastOp:null,...o})
+async function approvalSetup(o:{items?:any;enabled?:boolean;check?:any;confirm?:any;recheck?:any;rows?:(t:any)=>void}={}){
+ const replies:any={check:o.check??{result:'checked',view:AP_VIEW()},confirm:o.confirm,recheck:o.recheck}
+ const t=await setup({introDismissed:true,approval:(name:string,input:any)=>{
+  if(name==='approval.list'){const items:any={};for(const k of input.keys)if(o.items?.[k]!==undefined)items[k]=o.items[k];else if(!o.items)items[k]={ai:'passed',reasons:[],passed:1,op:null,busy:false};return {enabled:o.enabled!==false,items}}
+  const r=replies[name.slice(9)];return typeof r==='function'?r(input):r
+ }})
+ o.rows?.(t)
+ await t.complete();await t.tick(0);await t.tick(0)
+ const btnOf=(id:number)=>t.by('rows').querySelector('[data-approve="'+t.state.rows.find((r:any)=>r.id===id).key+'"]') as any
+ const box=()=>t.by('rows').querySelector('.approvalbox') as any
+ return {...t,replies,btnOf,box}
+}
+test('DOM v0.10.0 PR 核准 button: shown only for an AI pass of an active non-draft PR; 我已核准 follows the TFS vote; auto-complete shows 未符合核准條件',async()=>{
+ const t=await approvalSetup({rows:t=>{t.state.rows.push(t.row(4,{myVote:10}),t.row(5,{autoComplete:true}),t.row(6,{rejections:1}))},items:{
+  ['c|'+G(1)+'|'+G(11)+'|1']:{ai:'passed',reasons:[],passed:1,op:null,busy:false},['c|'+G(1)+'|'+G(11)+'|4']:{ai:'passed',reasons:[],passed:1,op:null,busy:false},
+  ['c|'+G(1)+'|'+G(11)+'|5']:{ai:'passed',reasons:[],passed:1,op:null,busy:false},['c|'+G(1)+'|'+G(11)+'|6']:{ai:'passed',reasons:[],passed:1,op:null,busy:false},
+  ['c|'+G(1)+'|'+G(11)+'|3']:{ai:'passed',reasons:[],passed:1,op:null,busy:false},['c|'+G(1)+'|'+G(12)+'|2']:{ai:'none',reasons:[],passed:0,op:null,busy:false}}})
+ try{
+  assert.equal(t.btnOf(1).textContent,'PR 核准');assert.ok(t.btnOf(1).classList.contains('is-ready'))
+  assert.equal(t.btnOf(2),null,'no AI pass: no button');assert.equal(t.btnOf(3),null,'a draft: no button')
+  assert.equal(t.btnOf(4).textContent,'我已核准');assert.ok(t.btnOf(4).classList.contains('is-done'))
+  assert.equal(t.btnOf(5).textContent,'未符合核准條件');assert.match(t.btnOf(5).title,/自動完成/)
+  assert.equal(t.btnOf(6).textContent,'未符合核准條件');assert.match(t.btnOf(6).title,/等待作者修正或拒絕核准/)
+  assert.equal(t.callsOf('approval.check').length+t.callsOf('approval.confirm').length,0,'listing never checks or writes')
+ }finally{t.close()}
+})
+test('DOM v0.10.0 confirm block: 「PR 核准前確認」 with the checklist in the send-confirm style; 取消 sends nothing to TFS',async()=>{
+ const t=await approvalSetup()
+ try{
+  t.btnOf(1).click();await t.tick(0)
+  assert.equal(t.callsOf('approval.check').length,1);assert.deepEqual(JSON.parse(JSON.stringify(t.callsOf('approval.check')[0].input)),{key:t.state.rows[0].key})
+  const box=t.box();assert.ok(box.classList.contains('dispatch'),'same block style as 送出前請確認');assert.equal(t.win.document.querySelector('dialog[open]'),null,'no modal')
+  assert.equal(box.querySelector('.aphead').textContent,'PR 核准前確認')
+  const checks=[...box.querySelectorAll('.apchecks li')].map((li:any)=>li.textContent)
+  assert.equal(checks.length,5);assert.match(checks[0],/^AI 審核通過：「PR 審核」（綜合 PR 審核）/);assert.match(checks[1],/審核版本與目前 PR 版本一致/);assert.match(checks[2],/無未解決的有效討論/);assert.match(checks[3],/無其他審核者負面投票/);assert.match(checks[4],/核准帳號：王小明/)
+  assert.match(box.textContent,/本次僅執行核准投票，不會由外掛合併或完成 PR。/)
+  assert.equal(t.buttons(box,'確認核准').length,1);t.buttons(box,'取消')[0].click();await t.tick(0)
+  assert.equal(t.box(),null);assert.equal(t.callsOf('approval.confirm').length,0,'cancel: no TFS write')
+ }finally{t.close()}
+})
+test('DOM v0.10.0 not a reviewer: the add-self notice and 「加入自己並核准」; confirming sends only the key and the token; result 我已核准',async()=>{
+ const t=await approvalSetup({check:{result:'checked',view:AP_VIEW({wasReviewer:false,myVote:null,notices:[{code:'add_self',text:'您目前不在此 PR 的審核者名單中，核准後 TFS 將新增您為審核者，並投下核准票。'}]})},
+  confirm:(input:any)=>{t.state.rows[0].myVote=10;return {result:'approved',message:'已核准：TFS 已記錄您的核准票。',operation:{operationId:G(77),state:'approved',reviewerName:'王小明'},view:AP_VIEW({state:'approved',myVote:10,token:undefined})}}})
+ try{
+  t.btnOf(1).click();await t.tick(0)
+  const box=t.box();assert.match(box.querySelector('.chatwarn').textContent,/您目前不在此 PR 的審核者名單中，核准後 TFS 將新增您為審核者，並投下核准票。/)
+  assert.equal(t.buttons(box,'確認核准').length,0);t.buttons(box,'加入自己並核准')[0].click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(t.callsOf('approval.confirm').map(c=>JSON.parse(JSON.stringify(c.input))),[{key:t.state.rows[0].key,token:'tok-1'}])
+  assert.match(t.box().textContent,/已核准：TFS 已記錄您的核准票/)
+  await t.complete();await t.tick(0)
+  assert.equal(t.btnOf(1).textContent,'我已核准')
+ }finally{t.close()}
+})
+test('DOM v0.10.0 blocked: the reasons, the unresolved discussions with links to the original threads; no way to approve anyway',async()=>{
+ const url='https://tfs.example.com/tfs/DefaultCollection/x/pullrequest/1?_a=overview&discussionId=5'
+ const t=await approvalSetup({check:{result:'checked',view:AP_VIEW({state:'blocked',token:undefined,blockers:[{code:'negative_vote',text:'王工程師：等待作者修正。'},{code:'open_threads',text:'尚有 2 則未解決的討論。'},{code:'bot_changes',text:'「資安審核 Bot」（資安審核）需要修正（1 項）。'}],
+  threads:{total:3,open:[{id:5,status:'active',statusText:'作用中',author:'王工程師',summary:'請確認這段',file:'/src/a.ts',url},{id:6,status:'pending',statusText:'暫止',author:'陳工程師',summary:'x',file:'',url}],unknown:[],resolved:1,system:0,deleted:0}})}})
+ try{
+  t.btnOf(1).click();await t.tick(0)
+  const box=t.box();assert.match(box.querySelector('.aphead').textContent,/未符合核准條件/)
+  assert.deepEqual([...box.querySelectorAll('ul:not(.apchecks) > li')].slice(0,3).map((li:any)=>li.textContent),['王工程師：等待作者修正。','尚有 2 則未解決的討論。','「資安審核 Bot」（資安審核）需要修正（1 項）。'])
+  assert.match(box.querySelector('.apthreads summary').textContent,/未解決的討論（2 則）/)
+  for(const label of ['確認核准','加入自己並核准','仍要核准'])assert.equal(t.buttons(box,label).length,0,label)
+  t.buttons(box,'原始討論')[0].click();await t.tick(0)
+  assert.equal(t.callsOf('shell.openExternal').at(-1)!.input.url,url)
+  assert.equal(t.buttons(box,'查看 PR').length,1);assert.equal(t.callsOf('approval.confirm').length,0)
+ }finally{t.close()}
+})
+test('DOM v0.10.0 a lost answer shows 核准結果待確認 with 重新確認結果, which only re-reads (never resends)',async()=>{
+ const op={operationId:G(78),state:'unknown',reviewerName:'王小明'}
+ const t=await approvalSetup({confirm:{result:'unknown',message:'核准結果待確認：無法確認 TFS 是否已記錄投票，不會自動重送。',operation:op},recheck:{result:'not_applied',message:'TFS 沒有您的核准票。',operation:{...op,state:'not_applied'}}})
+ try{
+  t.btnOf(1).click();await t.tick(0);t.buttons(t.box(),'確認核准')[0].click();await t.tick(0);await t.tick(0)
+  assert.match(t.box().textContent,/核准結果待確認/)
+  t.buttons(t.box(),'重新確認結果')[0].click();await t.tick(0);await t.tick(0)
+  assert.deepEqual(t.callsOf('approval.recheck').map(c=>JSON.parse(JSON.stringify(c.input))),[{key:t.state.rows[0].key,operationId:G(78)}])
+  assert.equal(t.callsOf('approval.confirm').length,1,'never resent');assert.match(t.box().textContent,/TFS 沒有您的核准票/)
+ }finally{t.close()}
+})
+test('DOM v0.10.0 settings: 「PR 核准」 on by default, 要求確認 fixed on; turning it off hides every entry and is saved',async()=>{
+ const t=await approvalSetup()
+ try{
+  assert.ok(t.btnOf(1))
+  assert.equal(t.by('approvalEnabled').checked,true);assert.equal(t.by('approvalConfirm').checked,true);assert.equal(t.by('approvalConfirm').disabled,true)
+  assert.match(t.by('approvalSection').textContent,/Windows/);assert.match(t.by('approvalSection').textContent,/不會合併或完成/)
+  t.by('approvalEnabled').checked=false;t.by('approvalEnabled').dispatchEvent(new t.win.Event('change'));await t.tick(0)
+  assert.equal(t.btnOf(1),null);await new Promise(r=>setTimeout(r,400));await t.tick(0)
+  assert.deepEqual(t.storage.get('prefs').approval,{enabled:false})
+ }finally{t.close()}
+ const off=await approvalSetup({enabled:false})
+ try{assert.equal(off.btnOf(1),null,'the worker reports the setting off: no entry')}finally{off.close()}
 })
