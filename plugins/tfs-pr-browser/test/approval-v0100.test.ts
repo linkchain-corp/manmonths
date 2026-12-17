@@ -108,6 +108,27 @@ test('v0.10.0 AI gate: several Bots and scopes are judged apart; one pass never 
   // Bots that never reviewed are not required: one passing Bot is enough when nothing else stands.
   assert.deepEqual(aiGate([rec()], now).passed.map(b => b.scope), ['綜合 PR 審核'])
 })
+test('v0.10.0 AI gate (PR #43 review): a later round ending in ⚪ 無法完成審核 for this version withdraws the earlier pass', () => {
+  const now = { sourceSha: SRC, targetSha: TGT }
+  const pass = rec({ at: '2026-12-17T01:00:00Z', sent: '2026-12-17T00:50:00Z' })
+  // The reviewer's case: same Bot, scope and SHA; passed at 01:00, then the Bot reports failure at 05:00.
+  const unable = (o: any = {}) => rec({ state: 'failed', verdict: null, at: null, sent: '2026-12-17T04:50:00Z', extra: { failureReason: 'bot_reported_failure', completedAt: null, resultReceivedAt: '2026-12-17T05:00:00Z', sentSourceSha: SRC, sentTargetSha: TGT, reviewedSourceSha: null, reviewedTargetSha: null, ...o } })
+  const g = aiGate([pass, unable()], now)
+  assert.equal(g.state, 'none'); assert.equal(g.passed.length, 0); assert.equal(g.blockers[0].code, 'bot_unable'); assert.match(g.blockers[0].text, /無法完成審核/)
+  // ⚪ as an incomplete verdict (structured report) blocks the same way.
+  assert.equal(aiGate([pass, rec({ verdict: 'incomplete', at: '2026-12-17T05:00:00Z', sent: '2026-12-17T04:50:00Z', extra: { failureReason: 'bot_reported_incomplete' } })], now).blockers[0].code, 'bot_unable')
+  // A ⚪ whose version cannot be confirmed blocks as unknown.
+  assert.equal(aiGate([pass, unable({ sentSourceSha: null, sentTargetSha: null })], now).blockers[0].code, 'bot_unknown_version')
+  // A ⚪ of an earlier version, or one sent before the pass, does not withdraw it.
+  assert.equal(aiGate([pass, unable({ sentSourceSha: SRC2 })], now).state, 'passed')
+  assert.equal(aiGate([pass, unable({}), rec({ id: G(77), at: '2026-12-17T06:00:00Z', sent: '2026-12-17T05:50:00Z' })], now).state, 'passed', 'a pass re-reviewed after the ⚪ counts again')
+  assert.equal(aiGate([rec({ at: '2026-12-17T06:00:00Z', sent: '2026-12-17T05:30:00Z' }), unable()], now).state, 'passed', 'the ⚪ was sent before the pass')
+  // Dispatch failures and timeouts are not reviews: they never withdraw a pass.
+  for (const failureReason of ['relay_timeout', 'dispatch_failed', 'dispatch_expired']) assert.equal(aiGate([pass, unable({ failureReason })], now).state, 'passed', failureReason)
+  // Another Bot's ⚪ for this version blocks too (a scope that took part and could not finish).
+  const other = rec({ bot: BOT2, name: '資安 Bot', scope: 'security', state: 'failed', verdict: null, at: null, extra: { failureReason: 'bot_reported_failure', completedAt: null, sentSourceSha: SRC, sentTargetSha: TGT } })
+  assert.match(aiGate([pass, other], now).blockers.map(b => b.text).join(), /資安 Bot.*無法完成審核/)
+})
 test('v0.10.0 AI gate: an open task, a legacy send in flight and an unconfirmed STATUS conflict block', () => {
   const now = { sourceSha: SRC, targetSha: TGT }
   assert.equal(aiGate([rec()], now, { active: [{ requestId: G(9), botName: 'PR 審核', task: 'reviewing' }] }).blockers[0].code, 'task_open')

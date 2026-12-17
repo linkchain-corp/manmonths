@@ -7,7 +7,8 @@ import { REVIEW_TYPES, isReviewType } from './bot-profiles'
  * data read just now (TFS) and the local review history; approval-service.ts does the reading, the confirmation token
  * and the one write. Nothing here guesses: anything that cannot be read or recognised blocks the approval.
  *
- * - AI review (aiGate): per Bot and review scope, its newest completed review. A pass counts only when it is a
+ * - AI review (aiGate): per Bot and review scope, its newest completed review; a later round of the same Bot and scope
+ *   that the Bot itself ended as ⚪ 無法完成審核 for this version (or an unconfirmed one) blocks instead. A pass counts only when it is a
  *   structured result for exactly the current Source/Target SHA. Any scope whose newest result for this version (or a
  *   version that cannot be confirmed) needs changes blocks; a result of an earlier version does not (superseded by the
  *   push, and Bots that never took part are not required). A task still open, an unconfirmed STATUS conflict or a
@@ -34,6 +35,13 @@ export function scopeText(r: { scopeType?: string | null; scopeLabel?: string | 
 const scopeKey = (r: any) => (isReviewType(r.scopeType) ? r.scopeType : 'legacy') + (r.scopeType === 'custom' ? '|' + lc(r.scopeLabel) : '')
 const botLabel = (r: any) => '「' + (r.botName || '未知 Bot') + '」（' + scopeText(r) + '）'
 const FINAL = (r: any) => r && r.botState === 'completed' && (r.verdict === 'passed' || r.verdict === 'changes')
+/** A Bot's own ⚪ 無法完成審核 (reported as failed, or an incomplete verdict); dispatch failures and timeouts are not reviews. */
+const UNABLE = (r: any) => !!r && (r.failureReason === 'bot_reported_failure' || r.failureReason === 'bot_reported_incomplete' || r.verdict === 'incomplete')
+/** Review rounds in the order they were sent (a later send is a later round, whenever its result came). */
+const sentOrder = (r: any) => String(r?.sentAt || newest(r))
+/** The version a round was about: the reviewed SHAs, else the SHAs it was sent for. */
+const roundVersion = (r: any, latest: { sourceSha?: string | null; targetSha?: string | null }) =>
+  versionState({ reviewedSourceSha: r?.reviewedSourceSha || r?.sentSourceSha, reviewedTargetSha: r?.reviewedTargetSha || r?.sentTargetSha }, latest)
 
 /**
  * The AI side of one PR. `records`: every history record of the PR (any Bot); `active`: its unfinished review tasks;
@@ -51,6 +59,16 @@ export function aiGate(records: any[], latest: { sourceSha?: string | null; targ
   }
   for (const list of groups.values()) {
     const last = list.filter(FINAL).sort((a, b) => newest(b).localeCompare(newest(a)))[0]
+    // A later round of the same Bot and scope that ended in ⚪ for this version (or one that cannot be confirmed)
+    // withdraws the earlier conclusion: the last word on this version is "could not review".
+    const unable = list.filter(r => UNABLE(r) && (!last || sentOrder(r) > sentOrder(last)) && roundVersion(r, latest) !== 'outdated')
+      .sort((a, b) => sentOrder(b).localeCompare(sentOrder(a)))[0]
+    if (unable) {
+      blockers.push(roundVersion(unable, latest) === 'current'
+        ? { code: 'bot_unable', text: 'AI 審核 ' + botLabel(unable) + '對目前版本的最新一輪為「無法完成審核」，較早的結果不再作為依據。' }
+        : { code: 'bot_unknown_version', text: 'AI 審核 ' + botLabel(unable) + '最新一輪為「無法完成審核」，且無法確認審核版本。' })
+      continue
+    }
     if (!last) continue
     const v = versionState(last, latest)
     if (v === 'outdated') continue
