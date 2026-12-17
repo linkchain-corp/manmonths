@@ -1,9 +1,9 @@
 /* 工項詳情底部的「傳送至聊天」（v1.8.0）。
  *
  * 傳送對象依 Worker 回報的 Orca 能力顯示（chat.capabilities）；不支援的選項停用並說明原因。
- *   開新的聊天          Orca CLI 建立聊天，內容由 Orca 直接送出
+ *   開新的聊天          預設保留草稿；設定開啟自動送出後才透過 Orca CLI 派送
  *   開新的 Claude／Codex CLI  Host API 開新終端機，內容只放進輸入框（沿用 v1.7）
- *   傳送至既有聊天      聊天（Orca CLI agent send）或終端機 Agent（只放進輸入框）
+ *   傳送至既有聊天      聊天預設保留草稿，啟用後才 agent send；終端機 Agent 只放進輸入框
  * 專案保護：
  *   - 開啟工項時重新解析對應（chat.resolveTarget），切換工項就清除上一筆的對象選擇
  *   - 送出時帶工項編號與預期的 Orca 專案；Worker 再確認一次，不同就拒絕
@@ -153,7 +153,25 @@
 
     const pop = el('div', 'cd-pop hidden');
     pop.setAttribute('role', 'dialog');
-    root.append(head, row, targetBtn, taskRow, mcpNote, promptBox, crossWrap, status, pop);
+    const draftBox = el('div', 'field hidden');
+    const draftInput = el('textarea', 'control');
+    draftInput.rows = 8;
+    draftInput.spellcheck = false;
+    draftInput.setAttribute('aria-label', '待確認的聊天草稿');
+    const copyDraft = el('button', 'btn btn-sm', '複製草稿');
+    copyDraft.type = 'button';
+    copyDraft.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(draftInput.value);
+        setStatus('ok', '草稿已複製，請貼到聊天輸入框，確認後再送出。');
+      } catch {
+        draftInput.focus();
+        draftInput.select();
+        setStatus('warn', '請按 Ctrl+C 複製草稿，再貼到聊天輸入框。');
+      }
+    });
+    draftBox.append(el('span', 'label', '聊天草稿（Markdown，尚未送出）'), draftInput, copyDraft);
+    root.append(head, row, targetBtn, taskRow, mcpNote, promptBox, crossWrap, draftBox, status, pop);
 
     // ---------------------------------------------------------------- 狀態顯示
     function setStatus(kind, text) {
@@ -166,11 +184,13 @@
       status.appendChild(el('span', 'cd-status-text', text));
     }
     const modeKind = () => (S.mode === 'existing' ? (S.chatSel?.kind === 'terminal' ? 'terminal' : 'chat') : S.mode.startsWith('new-cli') ? 'new-cli' : S.mode);
+    const draftOnly = () => S.caps?.autoSubmit !== true && ['new-chat', 'chat'].includes(modeKind());
+    const modeHint = () => draftOnly() ? '產生草稿供你確認與複製；目前 Orca 尚不支援直接填入聊天輸入框。可在外掛設定開啟自動送出。' : MODE_HINT[modeKind()] || '';
     function idleStatus() {
       const opt = currentOption();
       if (!S.caps) setStatus('', '偵測 Orca 聊天功能中…');
       else if (!opt || !opt.available) setStatus('warn', opt?.reason || '目前沒有可用的傳送方式。');
-      else setStatus('', MODE_HINT[modeKind()] || '');
+      else setStatus('', modeHint());
     }
 
     function optionKey(o) { return o.kind === 'new-cli' ? `new-cli:${o.agent}` : o.kind; }
@@ -372,7 +392,8 @@
       btnSend.disabled = !S.item || busy || !ready;
       btnSend.classList.toggle('is-loading', Boolean(busy));
       sendLabel.textContent = busy ? '傳送中…' : '傳送';
-      btnSend.title = MODE_HINT[modeKind()] || '';
+      btnSend.title = modeHint();
+      if (!busy && draftOnly()) sendLabel.textContent = '準備草稿';
     }
 
     // ---------------------------------------------------------------- 資料載入
@@ -625,7 +646,7 @@
       const foot = el('div', 'cd-pop-foot hint');
       foot.textContent = S.caps?.options?.find((o) => o.kind === 'existing')?.chats === false
         ? '這個 Orca 版本無法列出聊天，只列出終端機 Agent。'
-        : '聊天由 Orca 直接送出；終端機 Agent 只放進輸入框。';
+        : S.caps?.autoSubmit === true ? '聊天由 Orca 直接送出；終端機 Agent 只放進輸入框。' : '聊天先保留草稿供確認與複製；終端機 Agent 只放進輸入框。';
       pop.append(top, list, foot);
       fill();
       if (focusSearch) box.focus();
@@ -666,13 +687,15 @@
       S.busy.add(item.id);
       closePop();
       render();
-      setStatus('busy', S.mode === 'new-chat' ? '建立聊天並送出內容中…' : S.mode.startsWith('new-cli') ? '開啟 CLI 中，就緒後放入內容…' : '傳送中…');
+      setStatus('busy', draftOnly() ? '準備聊天草稿中…' : S.mode === 'new-chat' ? '建立聊天並送出內容中…' : S.mode.startsWith('new-cli') ? '開啟 CLI 中，就緒後放入內容…' : '傳送中…');
       try {
         const r = await callWorker('chat.dispatch', input, { timeoutMs: 120000 });
         // Orca 只把固定幾種錯誤碼傳給面板；派送失敗的原因由 Worker 以結果回傳（v1.8.0 修正）
         if (r && r.ok === false && r.dispatchError) throw Object.assign(new Error(r.dispatchError.message || '傳送失敗'), { code: r.dispatchError.code, data: r.dispatchError.data });
         const msg = resultText(item, r);
         if (seq === S.seq) {
+          draftBox.classList.toggle('hidden', typeof r.draft !== 'string');
+          draftInput.value = r.draft || '';
           setStatus(r.warning ? 'warn' : 'ok', r.warning ? `${msg}（${r.warning}）` : msg);
           if (r.remembered) refreshTargetSilently(item, seq);
           if (S.mode === 'existing' || r.mode === 'new-chat') S.chats = null; // 清單已改變，下次開啟時重新讀取
@@ -712,6 +735,7 @@
       return tag ? `${base}（${tag}）` : base;
     }
     function resultBase(item, r) {
+      if (typeof r.draft === 'string') return `#${item.id} 草稿已準備，尚未送出。請複製後貼到聊天輸入框，確認後再送出。`;
       const where = `${r.projectName && r.projectName !== r.workspaceName ? `${r.projectName} › ` : ''}${r.workspaceName || ''}`;
       const name = (S.caps?.agents || []).find((a) => a.id === r.agent)?.name || r.agent || '';
       if (r.mode === 'new-chat') {
@@ -809,6 +833,8 @@
       S.query = '';
       S.promptDraft = null; // 臨時修改只對當次工項有效
       S.preview = null;
+      draftInput.value = '';
+      draftBox.classList.add('hidden');
       previewBody.textContent = '';
       closePop();
       if (!S.item) { render(); return; }
@@ -835,6 +861,7 @@
         }
         chooseTaskAndMode();
         render();
+        idleStatus();
         schedulePreview(0);
       } catch { /* 下次開啟工項時再讀取 */ }
     }
@@ -933,11 +960,12 @@
     let error = '';
     const drafts = new Map(); // task -> 未儲存的範本文字
     let modeDraft = null;     // 未儲存的預設傳送模式
+    let autoSubmitDraft = null;
     let cur = 'chat';
 
     const savedOf = (id) => data?.tasks?.find((t) => t.id === id) || null;
     const textOf = (id) => (drafts.has(id) ? drafts.get(id) : savedOf(id)?.template || '');
-    const isDirty = () => drafts.size > 0 || (modeDraft !== null && modeDraft !== data?.defaultSendMode);
+    const isDirty = () => drafts.size > 0 || (modeDraft !== null && modeDraft !== data?.defaultSendMode) || (autoSubmitDraft !== null && autoSubmitDraft !== (data?.autoSubmit === true));
 
     async function load() {
       try {
@@ -957,11 +985,13 @@
       for (const [k, v] of drafts) templates[k] = v.trim() === savedOf(k)?.defaultTemplate ? '' : v;
       const res = await callWorker('chat.settings.set', {
         ...(drafts.size ? { templates } : {}),
-        ...(modeDraft !== null ? { defaultSendMode: modeDraft } : {})
+        ...(modeDraft !== null ? { defaultSendMode: modeDraft } : {}),
+        ...(autoSubmitDraft !== null ? { autoSubmit: autoSubmitDraft } : {})
       });
       data = { ...data, ...res };
       drafts.clear();
       modeDraft = null;
+      autoSubmitDraft = null;
       render();
       return res;
     }
@@ -1054,11 +1084,19 @@
         vars.appendChild(chip);
       }
       taskField.append(tl, tSel, ta, tools, vars);
-      root.append(modeField, taskField);
+      const submitField = el('div', 'field');
+      const submitLabel = el('label', 'check');
+      const submitBox = el('input');
+      submitBox.type = 'checkbox';
+      submitBox.checked = autoSubmitDraft ?? data.autoSubmit === true;
+      submitBox.addEventListener('change', () => { autoSubmitDraft = submitBox.checked; });
+      submitLabel.append(submitBox, el('span', '', '傳送至聊天時自動送出'));
+      submitField.append(submitLabel, el('div', 'hint', '預設關閉，先保留草稿供你檢查與複製。目前 Orca 尚不支援由外掛直接填入聊天輸入框；開啟後會直接送出並啟動 AI。CLI 終端機仍只填入輸入框。按「儲存設定」後生效。'));
+      root.append(submitField, modeField, taskField);
       sync();
     }
 
-    return { load, save, isDirty, render, discard: () => { drafts.clear(); modeDraft = null; render(); }, get state() { return { data, drafts, modeDraft, cur }; } };
+    return { load, save, isDirty, render, discard: () => { drafts.clear(); modeDraft = null; autoSubmitDraft = null; render(); }, get state() { return { data, drafts, modeDraft, autoSubmitDraft, cur }; } };
   }
 
   window.TfsChatDispatch = { create, createMappingSettings, createPromptSettings };

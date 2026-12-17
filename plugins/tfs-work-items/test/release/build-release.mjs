@@ -15,6 +15,10 @@ export const RELEASE_ROOTS = ['orca-plugin.json', 'README.md', 'CHANGELOG.md', '
 export const ZIP_FOLDER = 'tfs-work-items';
 // 出貨檔案中允許出現的網址主機（範例網址、授權條款、SVG 命名空間、repo）
 export const ALLOWED_HOSTS = new Set(['tfs.company.com', 'tfs.example.com', 'github.com', 'www.w3.org', 'www.apache.org']);
+const VENDOR_HOSTS = {
+  'worker/vendor/domino-LICENSE.txt': new Set(['angular.dev']), // 上游授權來源
+  'worker/vendor/turndown.cjs': new Set(['www.ibm.com']) // DOM parser 的歷史 HTML DTD 識別字串，不會連線
+};
 
 /** 出貨的檔案（相對路徑，/ 分隔，排序固定） */
 export function releaseFiles(dir = PLUGIN_DIR) {
@@ -35,7 +39,7 @@ export function releaseFiles(dir = PLUGIN_DIR) {
   return out.sort();
 }
 
-const TEXT = /\.(mjs|js|json|html|css|md|txt|ps1|svg)$/i;
+const TEXT = /\.(mjs|cjs|js|json|html|css|md|txt|ps1|svg)$/i;
 /** 出貨檔案的敏感內容檢查：回傳問題清單（空陣列＝通過） */
 export function scanSensitive(files, read) {
   const problems = [];
@@ -48,7 +52,7 @@ export function scanSensitive(files, read) {
     if (/Authorization:\s*(Basic|Bearer)\s+[A-Za-z0-9+/=._-]{16,}/i.test(text)) problems.push(`${f}：含 Authorization 標頭值`);
     if (/\b[\w.+-]+@(?!example\.)[\w-]+\.(tw|com|net|org)\b/i.test(text.replace(/@(anthropic|types|orca)[\w./-]*/gi, ''))) problems.push(`${f}：含電子郵件地址`);
     for (const m of text.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)) {
-      if (!ALLOWED_HOSTS.has(m[1].toLowerCase())) problems.push(`${f}：含未列入允許清單的網址主機 ${m[1]}`);
+      if (!ALLOWED_HOSTS.has(m[1].toLowerCase()) && !VENDOR_HOSTS[f]?.has(m[1].toLowerCase())) problems.push(`${f}：含未列入允許清單的網址主機 ${m[1]}`);
     }
   }
   return problems;
