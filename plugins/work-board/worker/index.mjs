@@ -1,11 +1,8 @@
-import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { runCli } from './orca-cli.mjs';
 import { buildBoard } from './model.mjs';
 import { createHistory } from './history.mjs';
 import { assignColors, colorOf } from './colors.mjs';
 
-const BOARD_FILE = '工作總覽.orcaboard';
 const MAX_TEXT = 8000;
 const CACHE_MS = 1500;
 const HISTORY_KEY = 'history.v1';
@@ -70,10 +67,7 @@ export default function activate(orca, { cli = runCli } = {}) {
     return s;
   };
 
-  orca.panels.handle('board.get', async (input, context) => ({
-    ...(await load(input?.force === true)).board,
-    surface: context?.panel?.surface ?? 'panel'
-  }));
+  orca.panels.handle('board.get', async (input) => (await load(input?.force === true)).board);
 
   orca.panels.handle('job.focus', async (input) => {
     const j = await job(input?.id);
@@ -94,24 +88,6 @@ export default function activate(orca, { cli = runCli } = {}) {
     await cli(args, 90000);
     loadedAt = 0;
     return { ok: true };
-  });
-
-  // 寬版：Orca 的外掛面板只能在右側欄，主畫面分頁要靠自訂編輯器開一個檔案。
-  // 檔案放在 .git 資料夾裡，不會出現在版本控制的變更清單。
-  orca.panels.handle('board.openWide', async () => {
-    const context = await orca.host.call('workspace.readContext').catch(() => null);
-    const { workspaces } = await orca.host.call('workspace.list', { includeStatus: false });
-    const local = workspaces.filter((w) => !w.hostId || w.hostId === 'local');
-    const current = (w) => (w.id === context?.workspaceId || (context && w.branch === context.branch && w.name === context.displayName) ? 0 : 1);
-    local.sort((a, b) => current(a) - current(b));
-    for (const w of local) {
-      const git = join(w.path, '.git');
-      if (!(await stat(git).catch(() => null))?.isDirectory()) continue;
-      await writeFile(join(git, BOARD_FILE), '這個檔案由「工作總覽」外掛使用，可以刪除。\n', 'utf8');
-      await orca.host.call('editor.open', { workspaceId: w.id, path: `.git/${BOARD_FILE}` });
-      return { ok: true };
-    }
-    throw new Error('找不到可以開啟大畫面的本機 Git 專案。');
   });
 
   orca.events.on('agent.status.changed', () => {
