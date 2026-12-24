@@ -29,6 +29,7 @@
 | **`linkchain-corp.ai-resource-center`** | [`plugins/ai-resource-center`](./plugins/ai-resource-center) | `panel` / `worker` | AI 資源中心面板：連到你有權使用的資源市集，在 Orca 內獨立登入，瀏覽 Skills、Agents、MCP 與組合包，一鍵安裝、更新與補裝到相容 AI 工具的全域位置，並提供新版提醒 |
 | **`linkchain-corp.office-preview`** | [`plugins/office-preview`](./plugins/office-preview) | `editor` | Office 文件預覽：Word（`.docx` / `.doc`）、Excel（`.xlsx` / `.xls` / `.ods` 等）、PowerPoint（`.pptx`）離線唯讀預覽，不需任何權限（`.doc` 僅顯示純文字） |
 | **`linkchain-corp.tfs-pr-browser`** | [`plugins/tfs-pr-browser`](./plugins/tfs-pr-browser) | `panel` / `worker` | TFS／Azure DevOps Server PR 清單：依專案與存放庫瀏覽、搜尋與篩選 PR，掌握待審核與處理狀態；可選用 AI Bot 協助審核及 Orca 專案關聯 |
+| **`linkchain-corp.work-board`** | [`plugins/work-board`](./plugins/work-board) | `panel` / `editor` / `worker` | 工作總覽：以專案視角看所有 Agent 的進度，需要你處理的排最前面，每個 Agent 一條時間軸，點一下就切到那個工作 |
 
 ---
 

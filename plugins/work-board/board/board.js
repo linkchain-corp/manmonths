@@ -1,0 +1,250 @@
+(() => {
+  'use strict';
+  const orca = window.orca;
+  const $ = (id) => document.getElementById(id);
+  const HOUR = 3600000;
+  const QUIET_MS = 12 * HOUR;
+  const POLL_MS = 10000;
+  const RANK = { wait: 0, unread: 1, run: 2, idle: 3 };
+  const LABEL = { wait: '等你回覆', unread: '完成，還沒看', run: '執行中', idle: '已看過' };
+  const SORTS = [['need', '需要我的'], ['recent', '最近有動靜'], ['long', '跑最久'], ['name', '名稱']];
+
+  let board = null;
+  let sort = 'need';
+  let hours = 12;
+  let creating = ''; // 正在填「開新工作」的專案
+  let form = null; // 重畫時沿用同一份表單，保留輸入
+  let quietOpen = '';
+  let refreshing = false;
+  let again = false;
+  let loadFailed = false;
+  const drafts = new Map();
+
+  function el(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+      else if (k in node) node[k] = v;
+      else node.setAttribute(k, v);
+    }
+    node.append(...children.filter((c) => c != null));
+    return node;
+  }
+  const request = (name, input) => orca.plugin.request(name, input);
+  const errorText = (e) => e?.message || '操作失敗。';
+  function notice(message) { $('notice').textContent = message || ''; $('notice').hidden = !message; }
+
+  function span(ms) {
+    const min = Math.max(0, Math.floor(ms / 60000));
+    return min < 1 ? '' : min < 60 ? `${min} 分鐘` : min < 1440 ? `${Math.floor(min / 60)} 小時` : `${Math.floor(min / 1440)} 天`;
+  }
+  function timeText(j, now) {
+    if (!j.since) return '';
+    const t = span(now - j.since);
+    if (j.status === 'run') return t ? `已跑 ${t}` : '剛開始';
+    if (j.status === 'wait') return t ? `等了 ${t}` : '剛剛';
+    return t ? `${t}前` : '剛剛';
+  }
+
+  const top = (p) => Math.min(...p.jobs.map((j) => RANK[j.status]));
+  const recent = (p, now) => Math.max(...p.jobs.map((j) => (j.status === 'run' ? now : j.since)));
+  const longest = (p, now) => Math.max(0, ...p.jobs.filter((j) => j.status === 'run').map((j) => now - j.since));
+  const byRecent = (now) => (a, b) => recent(b, now) - recent(a, now);
+  function sorter(now) {
+    const r = byRecent(now);
+    return {
+      need: (a, b) => top(a) - top(b) || r(a, b),
+      recent: r,
+      long: (a, b) => longest(b, now) - longest(a, now) || r(a, b),
+      name: (a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })
+    }[sort];
+  }
+
+  function bar(j, now) {
+    const from = now - hours * HOUR;
+    // 現在在最左邊，越往右越久以前
+    const pct = (t) => `${(100 * (now - Math.max(t, from))) / (now - from)}%`;
+    const node = el('span', { className: 'bar', 'aria-hidden': 'true' });
+    for (const [s, e, kind] of j.segs) {
+      const end = Math.min(e ?? now, now);
+      if (end <= from) continue;
+      const i = el('i', { className: `${kind === 'w' ? 'w' : ''} ${e === null && kind === 'r' ? 'live' : ''}`.trim() });
+      i.style.left = pct(end);
+      i.style.width = `${(100 * (end - Math.max(s, from))) / (now - from)}%`;
+      node.append(i);
+    }
+    if (j.status === 'unread' && j.since > from) {
+      const m = el('i', { className: 'mark' });
+      m.style.left = pct(j.since);
+      node.append(m);
+    }
+    return node;
+  }
+
+  async function go(j, button) {
+    button.classList.add('busy');
+    try { await request('job.focus', { id: j.id }); notice(''); } catch (e) { notice(errorText(e)); } finally { button.classList.remove('busy'); }
+  }
+
+  function toggleCreate(id) {
+    creating = creating === id ? '' : id;
+    form = null;
+    render(true);
+    if (creating) $('draft')?.focus();
+  }
+
+  // 顏色只代表專案；Agent 用圖形區分，才不會和狀態色混在一起
+  const GLYPHS = {
+    claude: 'M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2',
+    codex: 'M8 1.3l5.8 3.35v6.7L8 14.7l-5.8-3.35v-6.7zM5.6 6l2.2 2-2.2 2M8.8 10.2h2',
+    antigravity: 'M1.8 14C5 13 5.6 2.2 8 2.2S11 13 14.2 14',
+    other: 'M2.5 2.5h11v11h-11z'
+  };
+  function glyph(id) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    const path = document.createElementNS(ns, 'path');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('class', 'glyph');
+    svg.setAttribute('aria-hidden', 'true');
+    path.setAttribute('d', Object.hasOwn(GLYPHS, id) ? GLYPHS[id] : GLYPHS.other);
+    svg.append(path);
+    return svg;
+  }
+
+  /** 名稱縮寫：「3. 開發」取編號，中文取第一個字，其餘取前兩段的字首 */
+  function initials(name) {
+    const number = /^(\d{1,2})\./.exec(name);
+    if (number) return number[1];
+    const parts = name.split(/[\s_\-.]+/).filter(Boolean).map((w) => [...w][0]);
+    return /^[\u3400-\u9fff]/.test(name) ? parts[0] : parts.slice(0, 2).join('').toUpperCase();
+  }
+  function badge(p) {
+    const node = el('span', { className: 'badge', 'aria-hidden': 'true', textContent: initials(p.name) });
+    node.style.background = p.color;
+    return node;
+  }
+
+  function agentRow(j, now, showBranch) {
+    return el('button', { type: 'button', className: `agent line is-${j.status}`, 'data-key': `job:${j.id}`, title: '切到這個工作', onclick: (e) => go(j, e.currentTarget) },
+      el('span', { className: 'who' }, el('b', {}, glyph(j.agentId), showBranch && j.branch ? `${j.agent}，${j.branch}` : j.agent), el('small', { textContent: j.title })),
+      el('span', { className: 'now' },
+        el('small', {}, el('b', { className: `s-${j.status}`, textContent: LABEL[j.status] }), timeText(j, now)),
+        el('span', { className: 'act', textContent: j.progress })),
+      bar(j, now));
+  }
+
+  function projectRow(p, now) {
+    const branches = new Set(p.jobs.map((j) => j.branch));
+    const kind = ['wait', 'unread', 'run', 'idle'][top(p)];
+    const isCreating = creating === p.id;
+    if (isCreating) form ??= createForm(p);
+    return el('section', { className: `project ${kind}` },
+      el('div', { className: 'head' }, badge(p),
+        el('div', {}, el('h2', { textContent: p.name }),
+          branches.size === 1 ? el('p', { className: 'branch', textContent: p.jobs[0].branch }) : null),
+        el('button', { type: 'button', className: 'new', textContent: '＋', title: '開新工作', 'data-key': `new:${p.id}`, 'aria-label': `在 ${p.name} 開新工作`, 'aria-expanded': String(isCreating), onclick: () => toggleCreate(p.id) })),
+      el('div', {}, isCreating ? form : null, ...p.jobs.map((j) => agentRow(j, now, branches.size > 1))));
+  }
+
+  function choice(list, current, pick) {
+    return list.map(([k, label]) => el('button', { type: 'button', 'data-key': `pick:${k}`, 'aria-pressed': String(k === current), textContent: label, onclick: () => { pick(k); render(true); } }));
+  }
+
+  function render(force) {
+    if (!board) return;
+    // 正在輸入時不重畫，避免打斷中文輸入法；離開輸入框後會補上
+    if (!force && document.activeElement?.id === 'draft') return;
+    const now = Date.now();
+    const focused = document.activeElement?.dataset?.key;
+
+    const all = board.projects.flatMap((p) => p.jobs);
+    const isQuiet = (p) => top(p) === RANK.idle && now - recent(p, now) > QUIET_MS;
+    const active = board.projects.filter((p) => !isQuiet(p)).sort(sorter(now));
+    const quiet = board.projects.filter(isQuiet).sort(sort === 'name' ? sorter(now) : byRecent(now));
+    const count = (s) => board.projects.filter((p) => p.jobs.some((j) => j.status === s)).length;
+    const running = all.filter((j) => j.status === 'run').length;
+
+    $('headline').textContent = count('wait') ? `${count('wait')} 個專案在等你`
+      : count('unread') ? `${count('unread')} 個專案有新結果` : running ? '都在順利進行' : '目前沒有需要你的事';
+    $('summary').textContent = !all.length ? '在 Orca 開啟 Agent 後會出現在這裡。' : [
+      running ? `${running} 個 Agent 正在執行` : '沒有 Agent 在執行',
+      count('wait') && count('unread') ? `${count('unread')} 個專案有完成的結果還沒看` : '',
+      quiet.length ? `${quiet.length} 個專案沒有動靜` : ''].filter(Boolean).join('，');
+    $('sorts').replaceChildren(...choice(SORTS, sort, (k) => { sort = k; }));
+    $('ranges').replaceChildren(...choice([[4, '4 小時'], [12, '12 小時'], [24, '24 小時']], hours, (k) => { hours = k; }));
+    $('ticks').replaceChildren(...[0, 0.25, 0.5, 0.75, 1].map((f) => {
+      const t = el('span', { textContent: f ? `${hours * f} 小時前` : '現在' });
+      t.style.left = `${100 * f}%`;
+      return t;
+    }));
+    $('axis').hidden = !active.length;
+    $('active').replaceChildren(...active.map((p) => projectRow(p, now)));
+
+    $('quiet').hidden = !quiet.length;
+    $('quiet-list').replaceChildren(...quiet.map((p) => el('button', {
+      type: 'button', 'data-key': `quiet:${p.id}`, title: p.jobs.length === 1 ? '切到這個工作' : `${p.jobs.length} 個工作`,
+      ...(p.jobs.length > 1 ? { 'aria-expanded': String(quietOpen === p.id) } : {}),
+      onclick: (e) => {
+        if (p.jobs.length === 1) { go(p.jobs[0], e.currentTarget); return; }
+        quietOpen = quietOpen === p.id ? '' : p.id; render(true); if (quietOpen) $('quiet-open').scrollIntoView({ block: 'nearest' });
+      }
+    }, badge(p), el('span', { className: 'name', textContent: p.name, title: p.name }), el('span', { className: 'when', textContent: `${span(now - recent(p, now))}前` }))));
+    const shown = quiet.find((p) => p.id === quietOpen);
+    $('quiet-open').replaceChildren(...(shown ? [projectRow(shown, now)] : []));
+
+    if (focused) [...document.querySelectorAll('[data-key]')].find((n) => n.dataset.key === focused)?.focus({ preventScroll: true });
+  }
+
+  async function run(button, task, done) {
+    button.disabled = true;
+    try { await task(); notice(done || ''); } catch (e) { notice(errorText(e)); return false; } finally { button.disabled = false; }
+    refresh(true);
+    return true;
+  }
+
+  const draftBox = (key, placeholder) => el('textarea', {
+    id: 'draft', rows: 3, placeholder, value: drafts.get(key) || '',
+    oninput: (e) => drafts.set(key, e.target.value), onblur: () => setTimeout(render, 150)
+  });
+  function createForm(p) {
+    const box = draftBox(`new:${p.id}`, '可以留空，開啟後再輸入');
+    const agent = el('select', { id: 'agent' }, ...board.installed.map((a) => el('option', { value: a.id, textContent: a.name })));
+    const tree = el('select', { id: 'tree' }, ...p.worktrees.map((w) => el('option', { value: w.id, textContent: w.branch || p.name })));
+    const start = el('button', { type: 'submit', className: 'go', textContent: '開始工作' });
+    return el('div', { className: 'create' }, el('form', {
+      onsubmit: async (e) => {
+        e.preventDefault();
+        if (await run(start, () => request('job.create', { projectId: p.id, agent: agent.value, worktreeId: tree.value, text: box.value }), '已開新工作。')) {
+          drafts.delete(`new:${p.id}`); creating = ''; form = null; render(true);
+        }
+      }
+    }, el('label', { htmlFor: 'agent', textContent: 'Agent' }), agent, el('label', { htmlFor: 'tree', textContent: '分支' }), tree,
+    el('label', { htmlFor: 'draft', textContent: '要交代的內容' }), box, start));
+  }
+
+  async function refresh(force) {
+    if (refreshing) { again = again || force === true; return; }
+    refreshing = true;
+    try {
+      board = await request('board.get', { force: force === true });
+      if (loadFailed || $('notice').dataset.first) { loadFailed = false; delete $('notice').dataset.first; notice(''); }
+      $('wide').hidden = board.surface !== 'panel'; // 大畫面分頁本身不需要這個按鈕
+      render();
+    } catch (e) {
+      loadFailed = true;
+      notice(`讀取工作失敗：${errorText(e)}`);
+    } finally {
+      refreshing = false;
+      if (again) { again = false; refresh(true); }
+    }
+  }
+
+  $('wide').addEventListener('click', (e) => run(e.currentTarget, () => request('board.openWide')));
+  orca.plugin.on?.('board.changed', () => { if (!document.hidden) refresh(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+  $('notice').dataset.first = '1';
+  notice('正在讀取工作…');
+  refresh();
+})();

@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "work-board",
+  "publisher": "linkchain-corp",
+  "name": "工作總覽",
+  "version": "0.2.0",
+  "description": "以專案視角看所有 Agent 的進度：越需要你的專案越大塊，每個 Agent 一條時間軸，點一下就切到那個工作，也可以直接開新工作。",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "工作總覽：越需要你的專案越大塊，一眼看完所有 Agent 的進度"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/01-overview.png",
+      "alt": "工作總覽大畫面：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
+      "caption": "專案進度：等你回覆的排最前面，每個 Agent 一條時間軸（示範資料）"
+    }
+  ],
+  "author": { "name": "人月", "url": "https://github.com/fuevaco" },
+  "repository": "https://github.com/linkchain-corp/manmonths",
+  "engines": { "orca": ">=1.4.308" },
+  "pluginApi": 1,
+  "main": "worker/index.mjs",
+  "contributes": {
+    "panels": [
+      { "id": "work-board", "title": "工作總覽", "icon": { "path": "M3 3h5v5H3z M10 3h11v5H10z M3 10h5v4H3z M10 10h11v4H10z M3 16h5v5H3z M10 16h11v5H10z", "viewBox": "0 0 24 24", "mode": "fill" }, "entry": "board/index.html", "ui": "html" }
+    ],
+    "customEditors": [
+      {
+        "id": "work-board-wide",
+        "title": "工作總覽",
+        "extensions": [".orcaboard"],
+        "filenames": [],
+        "entry": "board/index.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "events": [{ "on": "agent.status.changed" }]
+  },
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" }
+  ]
+}
