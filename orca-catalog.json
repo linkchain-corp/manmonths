@@ -410,6 +410,86 @@
       ]
     },
     {
+      "id": "linkchain-corp.work-board",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/linkchain-corp/manmonths.git",
+        "ref": "main",
+        "path": "plugins/work-board"
+      },
+      "description": "以專案視角看所有 Agent 的進度：越需要你的專案越大塊，每個 Agent 一條時間軸，點一下就切到那個工作，也可以直接開新工作。",
+      "categories": [
+        "tools"
+      ],
+      "releases": [
+        {
+          "version": "0.2.0",
+          "commit": "8c2fe89f7db7337eda3feaaa1f92194e3b42d198",
+          "contentHash": "5323fd7b769ea223f1e9e35613cbb2a78a6beda94386fc32414aec7a91804074",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.308",
+          "name": "工作總覽",
+          "types": [
+            "panel",
+            "editor",
+            "worker"
+          ],
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "工作總覽"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "customEditors",
+              "name": "工作總覽",
+              "detail": ".orcaboard"
+            }
+          ],
+          "capabilities": [
+            "agent:read",
+            "workspace:read",
+            "workspace:write",
+            "storage:own"
+          ],
+          "fileTypes": [
+            "orcaboard"
+          ],
+          "editorFileTypes": [
+            "orcaboard"
+          ],
+          "images": {
+            "icon": {
+              "path": "plugins/work-board/assets/icon.png",
+              "alt": "工作總覽",
+              "sha256": "d3fb4c6fab82037c58a5691e670572cd37101eed6b14598dffcee262420107d6",
+              "width": 256,
+              "height": 256
+            },
+            "cover": {
+              "path": "plugins/work-board/assets/cover.png",
+              "alt": "工作總覽：越需要你的專案越大塊，一眼看完所有 Agent 的進度",
+              "sha256": "96760f4c33f6186db918e7e831e60422e5b1d69bafc0beb2a931febbca5abf0b",
+              "width": 1200,
+              "height": 750
+            },
+            "screenshots": [
+              {
+                "path": "plugins/work-board/assets/screenshots/01-overview.png",
+                "alt": "工作總覽大畫面：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
+                "sha256": "8cc5eb91406e005ab2a535b1c6a65ccf9fdc197cc3949d709203008aa2e6cff9",
+                "width": 1280,
+                "height": 800
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "linkchain-corp.zh-tw",
       "source": {
         "kind": "git",
