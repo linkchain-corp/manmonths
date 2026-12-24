@@ -46,6 +46,16 @@
     return t ? `${t}前` : '剛剛';
   }
 
+  /** 時間的顏色：執行超過 30 分鐘提醒，剛完成的亮、放久的淡 */
+  function timeTone(j, now) {
+    const min = (now - j.since) / 60000;
+    if (j.status === 'run') return min >= 30 ? 't-long' : 't-run';
+    if (j.status === 'wait') return 't-wait';
+    return min < 60 ? 't-fresh' : '';
+  }
+  /** 畫面每次更新都會重建元素，用時鐘對齊動畫進度才不會跳動 */
+  function inStep(node, ms) { node.style.animationDelay = `-${Date.now() % ms}ms`; return node; }
+
   const top = (p) => Math.min(...p.jobs.map((j) => RANK[j.status]));
   const recent = (p, now) => Math.max(...p.jobs.map((j) => (j.status === 'run' ? now : j.since)));
   const longest = (p, now) => Math.max(0, ...p.jobs.filter((j) => j.status === 'run').map((j) => now - j.since));
@@ -69,6 +79,7 @@
       const end = Math.min(e ?? now, now);
       if (end <= from) continue;
       const i = el('i', { className: `${kind === 'w' ? 'w' : ''} ${e === null && kind === 'r' ? 'live' : ''}`.trim() });
+      if (i.classList.contains('live')) inStep(i, 2000);
       i.style.left = pct(end);
       i.style.width = `${(100 * (end - Math.max(s, from))) / (now - from)}%`;
       node.append(i);
@@ -129,7 +140,8 @@
     return el('button', { type: 'button', className: `agent line is-${j.status}`, 'data-key': `job:${j.id}`, title: '切到這個工作', onclick: (e) => go(j, e.currentTarget) },
       el('span', { className: 'who' }, el('b', {}, glyph(j.agentId), showBranch && j.branch ? `${j.agent}，${j.branch}` : j.agent), el('small', { textContent: j.title })),
       el('span', { className: 'now' },
-        el('small', {}, el('b', { className: `s-${j.status}`, textContent: LABEL[j.status] }), timeText(j, now)),
+        el('small', {}, j.status === 'run' ? inStep(el('i', { className: 'spin', 'aria-hidden': 'true' }), 1000) : null,
+          el('b', { className: `s-${j.status}`, textContent: LABEL[j.status] }), el('span', { className: `time ${timeTone(j, now)}`, textContent: timeText(j, now) })),
         el('span', { className: 'act', textContent: j.progress })),
       bar(j, now));
   }
@@ -229,7 +241,6 @@
     try {
       board = await request('board.get', { force: force === true });
       if (loadFailed || $('notice').dataset.first) { loadFailed = false; delete $('notice').dataset.first; notice(''); }
-      $('wide').hidden = board.surface !== 'panel'; // 大畫面分頁本身不需要這個按鈕
       render();
     } catch (e) {
       loadFailed = true;
@@ -240,7 +251,6 @@
     }
   }
 
-  $('wide').addEventListener('click', (e) => run(e.currentTarget, () => request('board.openWide')));
   orca.plugin.on?.('board.changed', () => { if (!document.hidden) refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);

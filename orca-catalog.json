@@ -423,15 +423,14 @@
       ],
       "releases": [
         {
-          "version": "0.2.0",
-          "commit": "8c2fe89f7db7337eda3feaaa1f92194e3b42d198",
-          "contentHash": "5323fd7b769ea223f1e9e35613cbb2a78a6beda94386fc32414aec7a91804074",
+          "version": "0.2.1",
+          "commit": "87c255f670da23516df0f734c166eeb2effb8e90",
+          "contentHash": "228a493c063255997090accce355c70dc7e32f315a74cfca83699b0a3aa2d74f",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.308",
           "name": "工作總覽",
           "types": [
             "panel",
-            "editor",
             "worker"
           ],
           "contributes": [
@@ -442,24 +441,11 @@
             {
               "kind": "events",
               "name": "agent.status.changed"
-            },
-            {
-              "kind": "customEditors",
-              "name": "工作總覽",
-              "detail": ".orcaboard"
             }
           ],
           "capabilities": [
             "agent:read",
-            "workspace:read",
-            "workspace:write",
             "storage:own"
-          ],
-          "fileTypes": [
-            "orcaboard"
-          ],
-          "editorFileTypes": [
-            "orcaboard"
           ],
           "images": {
             "icon": {
@@ -472,17 +458,17 @@
             "cover": {
               "path": "plugins/work-board/assets/cover.png",
               "alt": "工作總覽：越需要你的專案越大塊，一眼看完所有 Agent 的進度",
-              "sha256": "96760f4c33f6186db918e7e831e60422e5b1d69bafc0beb2a931febbca5abf0b",
+              "sha256": "f9483acd88d44c248b799e4ec528df90dbc17cb479f6c9c961bd5e4f034cd2bd",
               "width": 1200,
               "height": 750
             },
             "screenshots": [
               {
                 "path": "plugins/work-board/assets/screenshots/01-overview.png",
-                "alt": "工作總覽大畫面：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
-                "sha256": "8cc5eb91406e005ab2a535b1c6a65ccf9fdc197cc3949d709203008aa2e6cff9",
+                "alt": "工作總覽側欄：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
+                "sha256": "b0d6f2baca627c01b6d266195177b82ba3ef9b059636929b9e4f268da1a6f694",
                 "width": 1280,
-                "height": 800
+                "height": 1600
               }
             ]
           }
