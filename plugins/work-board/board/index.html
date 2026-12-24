@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工作總覽</title>
+<link rel="stylesheet" href="board.css">
+</head>
+<body>
+<header>
+  <div id="lead"><h1 id="headline">工作總覽</h1><p id="summary"></p></div>
+  <button id="wide" type="button" class="pill" hidden>開成大畫面</button>
+  <div id="sorts" role="group" aria-label="排序方式"></div>
+</header>
+<p id="notice" role="status" hidden></p>
+<div id="axis" class="line" hidden>
+  <div id="ranges" role="group" aria-label="時間範圍"></div>
+  <div id="now-title">現在的進度</div>
+  <div id="ticks" aria-hidden="true"></div>
+</div>
+<main id="active"></main>
+<section id="quiet" hidden>
+  <h2>超過 12 小時沒有動靜</h2>
+  <div id="quiet-list"></div>
+  <div id="quiet-open"></div>
+</section>
+<script src="board.js"></script>
+</body>
+</html>
