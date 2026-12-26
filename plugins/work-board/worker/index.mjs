@@ -2,6 +2,7 @@ import { runCli } from './orca-cli.mjs';
 import { buildBoard } from './model.mjs';
 import { createHistory } from './history.mjs';
 import { assignColors, colorOf } from './colors.mjs';
+import { createSeats } from './seats.mjs';
 
 const MAX_TEXT = 8000;
 const CACHE_MS = 1500;
@@ -16,6 +17,7 @@ export default function activate(orca, { cli = runCli } = {}) {
   let loading = null;
   let names = null;
   let dirtyTimer = null;
+  const seats = createSeats();
   const history = orca.storage.get(HISTORY_KEY).catch(() => null).then((saved) => createHistory(saved));
   const saveHistory = (h) => orca.storage.set(HISTORY_KEY, h.serialize()).catch((e) => orca.log(`時間軸無法儲存：${e?.message || e}`));
 
@@ -44,6 +46,7 @@ export default function activate(orca, { cli = runCli } = {}) {
       }
       snapshot = buildBoard(await cli(['worktree', 'ps', '--limit', '500']), names ?? {});
       snapshot.board.installed = Object.entries(names ?? {}).map(([id, name]) => ({ id, name }));
+      seats.arrange(snapshot.board.projects);
       await paint(snapshot.board.projects);
       const h = await history;
       const jobs = snapshot.board.projects.flatMap((p) => p.jobs);

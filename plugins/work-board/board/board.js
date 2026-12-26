@@ -57,13 +57,16 @@
   function inStep(node, ms) { node.style.animationDelay = `-${Date.now() % ms}ms`; return node; }
 
   const top = (p) => Math.min(...p.jobs.map((j) => RANK[j.status]));
-  const recent = (p, now) => Math.max(...p.jobs.map((j) => (j.status === 'run' ? now : j.since)));
+  // 剛停下來的專案先留在執行中的位置（held），執行中的依固定座位（seat）排，卡片才不會一直互換
+  const place = (p) => (p.held && top(p) === RANK.idle ? RANK.run : top(p));
+  const bySeat = (a, b) => (a.seat ?? 1e9) - (b.seat ?? 1e9) || (a.id < b.id ? -1 : 1);
+  const recent = (p, now) => (p.held ? now : Math.max(...p.jobs.map((j) => (j.status === 'run' ? now : j.since))));
   const longest = (p, now) => Math.max(0, ...p.jobs.filter((j) => j.status === 'run').map((j) => now - j.since));
-  const byRecent = (now) => (a, b) => recent(b, now) - recent(a, now);
+  const byRecent = (now) => (a, b) => recent(b, now) - recent(a, now) || bySeat(a, b);
   function sorter(now) {
     const r = byRecent(now);
     return {
-      need: (a, b) => top(a) - top(b) || r(a, b),
+      need: (a, b) => place(a) - place(b) || r(a, b),
       recent: r,
       long: (a, b) => longest(b, now) - longest(a, now) || r(a, b),
       name: (a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })

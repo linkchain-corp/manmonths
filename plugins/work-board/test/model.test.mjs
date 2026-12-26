@@ -4,6 +4,7 @@ import activate from '../worker/index.mjs';
 import { PALETTE, assignColors, colorOf } from '../worker/colors.mjs';
 import { createHistory } from '../worker/history.mjs';
 import { buildBoard, statusOf } from '../worker/model.mjs';
+import { HOLD_MS, KEEP_MS, createSeats } from '../worker/seats.mjs';
 import { progressOf } from '../worker/progress.mjs';
 
 const agent = (id, over = {}) => ({ orcaSessionId: id, agentType: 'claude', state: 'done', address: `term_${id}`, stateStartedAt: 1, conversationName: id, activity: {}, ...over });
@@ -103,4 +104,39 @@ test('專案顏色：不重複分配、固定不變、尊重 Orca 設定', () =>
   assert.deepEqual(saved, before);
   assert.equal(colorOf(1, '#737373'), PALETTE[1]);
   assert.equal(colorOf(1, '#22c55e'), '#22c55e');
+});
+
+test('執行中的順序固定，短暫停下不會換位置', () => {
+  const seats = createSeats();
+  const run = (since) => ({ state: 'working', stateStartedAt: since });
+  const look = (now, ...list) => {
+    const { projects } = buildBoard({ worktrees: list.map(([id, over]) => tree(id, 'main', [agent(id, over)])) }).board;
+    seats.arrange(projects, now);
+    return Object.fromEntries(projects.map((p) => [p.id.slice(6), p]));
+  };
+  let r = look(1000, ['b', run(200)], ['a', run(100)]);
+  assert.ok(r.a.seat < r.b.seat, '先開始的在前');
+  const [a, b] = [r.a.seat, r.b.seat];
+  r = look(2000, ['c', run(1900)], ['b', run(1950)], ['a', {}]);
+  assert.deepEqual([r.a.seat, r.a.held, r.b.seat], [a, true, b]);
+  assert.ok(r.c.seat > b, '新的排在後面');
+  r = look(2000 + HOLD_MS, ['a', {}], ['b', run(1950)]);
+  assert.equal(r.a.held, false);
+  r = look(2000 + KEEP_MS, ['a', run(9)], ['b', run(1950)]);
+  assert.equal(r.a.seat, a, '短時間內再開始會回到原位');
+  look(3000 + KEEP_MS, ['a', {}], ['b', run(1950)]);
+  r = look(3001 + 2 * KEEP_MS, ['a', run(9)], ['b', run(1950)]);
+  assert.ok(r.a.seat > b, '隔很久才重新入座');
+});
+
+test('同專案執行中的 Agent 不因新一輪開始而互換', () => {
+  const seats = createSeats();
+  const order = (x, y) => {
+    const { projects } = buildBoard({ worktrees: [tree('a', 'main', [agent('x', { state: 'working', stateStartedAt: x }), agent('y', { state: 'working', stateStartedAt: y })])] }).board;
+    seats.arrange(projects, 1000);
+    return projects[0].jobs.map((j) => j.id);
+  };
+  assert.deepEqual(order(1, 2), ['x', 'y']);
+  assert.deepEqual(order(50, 2), ['x', 'y']);
+  assert.deepEqual(order(50, 90), ['x', 'y']);
 });
