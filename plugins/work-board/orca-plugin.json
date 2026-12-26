@@ -4,7 +4,7 @@
   "id": "work-board",
   "publisher": "linkchain-corp",
   "name": "工作總覽",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "以專案視角看所有 Agent 的進度：越需要你的專案越大塊，每個 Agent 一條時間軸，點一下就切到那個工作，也可以直接開新工作。",
   "icon": "assets/icon.png",
   "cover": {
