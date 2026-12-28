@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync, renameSync, readdirSync, statSync, rmSync } f
 import { join } from 'node:path'
 import { CliError, newOperationId, resolveBotTarget, UUID, READ_LIMIT_MAX, type OrcaCli, type BotTarget } from './orca-cli'
 import { reviewBrief, homeBrief, findResult, findDelegation, briefState, holdsBrief, homeMark, chatTitle, roundOf, BRIEF_MAX, type ReviewKind, type Entry, type SkillUse, type FinalResult } from './review-protocol'
+import { fitEntries, storeBytes, STORAGE_LIMIT } from './storage-fit'
 import { bindingKey, collectionKey, planChat, chatBusy, skillTag, blockNote, fill, modelKey, NEW_CHAT_TEXT, CONFIRM_TEXT, REUSE_DEFAULT_LIMIT, type ChatStore, type ChatBinding, type Fingerprint, type ChatPolicy } from './chat-reuse'
 
 /**
@@ -238,6 +239,13 @@ const TRANSIENT = ['timeout', 'no_cli', 'invalid_json', 'output_too_large', 'inv
 const errorOf = (e: unknown) => ({ code: e instanceof CliError ? e.code : 'error', message: String((e as Error)?.message || '未知錯誤').slice(0, 300) })
 export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
 const ZERO: Required<Attempts> = { launch: 0, send: 0, errors: 0, reads: 0, sendChecks: 0, verify: 0, delegation: 0, sha: 0, streak: 0 }
+/** v0.10.1 the task record could not be written to Orca storage (nothing of that step was kept). */
+export type SaveIssue = { at: string; since: string; code: 'storage_full' | 'storage_write'; message: string; count: number }
+const SAVE_TEXT = {
+  storage_full: '外掛儲存空間不足，審核進度或結果尚未保存；外掛會自動重試，不會重送審核。請先處理其他需要確認或尚未結束的審核任務，以釋放空間。',
+  storage_write: '無法寫入外掛儲存空間，審核進度或結果尚未保存；外掛會自動重試，不會重送審核。',
+}
+const isSaveError = (e: unknown) => e instanceof CliError && (e.code === 'storage_full' || e.code === 'storage_write')
 const lower = (v: unknown) => /^[0-9a-f]{40}$/i.test(String(v ?? '')) ? String(v).toLowerCase() : ''
 
 /** Serializes async work; each call runs after the previous one settles. */
@@ -306,13 +314,16 @@ export function createTaskEngine(deps: TaskDeps) {
   let stopped = false
   const stats = { steps: 0, resumed: 0, completed: 0, failed: 0, attention: 0, staleWrites: 0, lastStepAt: '' }
 
+  /** v0.10.1 tasks whose last write failed (this worker only): shown on the task until a write of it succeeds. */
+  const saveIssues = new Map<string, SaveIssue>()
+
   // ---- Durable task records ------------------------------------------------------------------------------------
   const readAll = async (): Promise<Record<string, CliTask>> => { const v = await deps.storage.get(TASKS_KEY); return v && typeof v === 'object' && !Array.isArray(v) ? v : {} }
   /** A private copy: two steps (or a step and a cancel) never share one object, so the seq check always holds. */
   const get = async (id: string): Promise<CliTask | undefined> => { const t = (await readAll())[String(id).toLowerCase()]; return t ? clean(t) : undefined }
   /**
    * Writes a task unless a newer write of it exists (compare-and-set on `seq`), then drops old finished tasks (the
-   * review history keeps them). `written: false` means another writer (a cancel, another step) got there first.
+   * review history keeps them) and keeps the value under Orca's size limit (storage-fit.ts; unfinished tasks are never cut). `written: false` means another writer (a cancel, another step) got there first.
    */
   const put = (task: CliTask) => lock(() => putNow(task))
   /** put() without the lock, for callers already holding it. */
@@ -325,7 +336,16 @@ export function createTaskEngine(deps: TaskDeps) {
     const limit = now() - T.keepDays * 86400000
     const keep = Object.values(all).filter(t => !TERMINAL.includes(t.task) || Date.parse(t.updatedAt) >= limit).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
     const active = keep.filter(t => !TERMINAL.includes(t.task)), done = keep.filter(t => TERMINAL.includes(t.task)).slice(0, Math.max(0, T.keepMax - active.length))
-    await deps.storage.set(TASKS_KEY, clean(Object.fromEntries([...active, ...done].map(t => [t.requestId, t]))))
+    const list = [...active, ...done].map(t => [t.requestId, t] as [string, CliTask])
+    const kept = fitEntries(list, t => t.requestId === task.requestId || !TERMINAL.includes(t.task))
+    try { await deps.storage.set(TASKS_KEY, clean(Object.fromEntries(kept))) } catch (e) {
+      // Orca's own message goes to the log only; the size decides which of the two it is.
+      const code = storeBytes(kept) > STORAGE_LIMIT ? 'storage_full' : 'storage_write', old = saveIssues.get(task.requestId)
+      saveIssues.set(task.requestId, { at: iso(), since: old?.since ?? iso(), code, message: SAVE_TEXT[code], count: (old?.count ?? 0) + 1 })
+      log('[TFSPR] 審核任務無法存檔（' + code + '）：' + errorOf(e).message)
+      throw new CliError(SAVE_TEXT[code], code)
+    }
+    saveIssues.delete(task.requestId)
     return { saved: all[task.requestId], written: true }
   }
   /** Delivery state the per-PR ledger and the history keep for this task state. */
@@ -415,7 +435,8 @@ export function createTaskEngine(deps: TaskDeps) {
       next = await step(t)
     } catch (e) {
       log('[TFSPR] 審核任務步驟失敗（' + errorOf(e).code + '）')
-      next = T.errorBaseMs
+      // v0.10.1 a failed write is retried more and more slowly (it was every 5 seconds without end).
+      next = isSaveError(e) ? backoff(saveIssues.get(id)?.count ?? 1) : T.errorBaseMs
     } finally { running.delete(id) }
     if (next !== null) schedule(id, next)
   }
@@ -1117,7 +1138,12 @@ export function createTaskEngine(deps: TaskDeps) {
   async function enqueue(task: CliTask, o: { allowConfirmed?: boolean } = {}) {
     const r = await lock(async () => {
       const blocked = Object.values(await readAll()).find(x => x && x.requestId !== task.requestId && samePr(x, task) && blocks(x, task.botId, !!o.allowConfirmed))
-      return blocked ? { blocked } : putNow({ ...task, seq: 0 })
+      if (blocked) return { blocked }
+      try { return await putNow({ ...task, seq: 0 }) } catch (e) {
+        // Never stored, so nothing retries it: the send itself fails with the reason.
+        saveIssues.delete(task.requestId)
+        throw isSaveError(e) ? new CliError((e as CliError).code === 'storage_full' ? '外掛儲存空間不足，未建立新的審核，也沒有送出。請先處理其他需要確認或尚未結束的審核任務。' : '無法寫入外掛儲存空間，未建立新的審核，也沒有送出；請稍後再試。', (e as CliError).code) : e
+      }
     })
     if ('blocked' in r) throw Object.assign(new CliError('這個 PR 已有可能仍在執行的審核任務（Bot「' + r.blocked.botName + '」，請求 ' + r.blocked.requestId + '），未建立新的審核。', 'pr_busy'), { task: clean(r.blocked) })
     const t = r.saved
@@ -1132,7 +1158,8 @@ export function createTaskEngine(deps: TaskDeps) {
     let delay = 500
     for (const t of all) {
       stats.resumed++
-      if (t.task !== 'queued') { t.recovering = true; await commit(t, {}) }
+      // v0.10.1 one task that cannot be written never keeps the others from continuing.
+      if (t.task !== 'queued') { t.recovering = true; try { await commit(t, {}) } catch {} }
       schedule(t.requestId, delay); delay += 400
     }
     return all.length
@@ -1195,11 +1222,12 @@ export function createTaskEngine(deps: TaskDeps) {
     const all = await list(), by: Record<string, number> = {}, routes: Record<string, number> = {}
     for (const t of all) { by[t.task] = (by[t.task] || 0) + 1; const r = dispatchRoute(t) || (t.mode === 'home' ? 'home' : 'direct'); routes[r] = (routes[r] || 0) + 1 }
     const inDispatch = all.filter(t => DISPATCH_STATES.includes(t.task) && !preflight.has(t.requestId)).length
-    return { tasks: all.length, byState: by, byRoute: routes, scheduled: timers.size, running: running.size, dispatching: inDispatch + preflight.size, preflight: preflight.size,
+    return { tasks: all.length, storage: { bytes: storeBytes(all.map(t => [t.requestId, t])), limit: STORAGE_LIMIT, unsaved: saveIssues.size }, byState: by, byRoute: routes, scheduled: timers.size, running: running.size, dispatching: inDispatch + preflight.size, preflight: preflight.size,
       limits: { dispatchSlots: T.dispatchSlots, dispatchStates: DISPATCH_STATES, launchAttempts: T.launchAttempts, sendAttempts: T.sendAttempts, sendCheckAttempts: T.sendCheckAttempts, errorLimit: T.errorLimit, shaAttempts: T.shaAttempts, delegationGraceMs: T.delegationGraceMs, resultGraceMs: T.resultGraceMs, trackLimitMs: T.trackLimitMs },
       ...stats, cli: deps.cli.stats }
   }
-  return { enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, activeFor, cleanup, stop, diagnostics, run, deliveryOf, historyInput, previewChat, resolveConflict, acceptPrevious }
+  const saveIssue = (id: string) => saveIssues.get(String(id).toLowerCase())
+  return { saveIssue, enqueue, resume, resumeTask, confirmSend, cancel, get, list, active, activeFor, cleanup, stop, diagnostics, run, deliveryOf, historyInput, previewChat, resolveConflict, acceptPrevious }
 }
 export type TaskEngine = ReturnType<typeof createTaskEngine>
 /**

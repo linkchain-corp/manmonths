@@ -12,6 +12,7 @@ import { aiGate, type AiGate } from './approval'
 import { REUSE_SETTING, REUSE_DEFAULT_LIMIT, REUSE_MAX_LIMIT, REOPEN_DEFAULT, HOME_REPORT_DEFAULT, reuseSettingsOf, reuseSettingsPatch, soulHashOf, soulTextOf, soulCompat, planToken, type ChatPolicy } from './chat-reuse'
 import { createHomeReporter, reportText, type HomeReporter } from './home-report'
 import { join } from 'node:path'
+import { fitEntries, fullerReplies, slimReplies, storeBytes, STORAGE_BUDGET } from './storage-fit'
 
 const LEDGER = 'dispatchLedger', BOT_LEDGER = 'dispatchBotLedger', BOT = 'dispatchBot'
 /** v0.7.2 dispatch settings (data center bots.json): mode, optional Model / Effort, and a revision the panel echoes. */
@@ -145,6 +146,17 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     d.migrateHistory?.()
   }
   const historyReady = migrateStorageHistory()
+  /**
+   * v0.10.1 a ledger under Orca's size limit (storage-fit.ts). Never touched: the record being written, a task the engine
+   * still has unfinished, and an old relay request that may still get its answer. The engine is asked rather than the
+   * ledger's own copy, which stays behind when an earlier mirror write failed.
+   */
+  async function fitLedger(entries: [string, LedgerEntry][], writing: string): Promise<[string, LedgerEntry][]> {
+    if (storeBytes(entries) <= STORAGE_BUDGET) return entries
+    const open = await engine.active().then(l => new Set(l.map(t => t.requestId)), () => null)
+    const relayOpen = (e: LedgerEntry) => IN_FLIGHT.includes(e.state) || e.state === 'accepted' && !FINAL_PHASES.includes(phaseOf(e)) && now() - Date.parse(e.at) < 24 * 3600000
+    return fitEntries(entries, e => e.requestId === writing || (e.comm === 2 ? open ? open.has(e.requestId) : !TERMINAL.includes(e.task as any) : relayOpen(e)))
+  }
   /** Read-merge-write of one entry under the ledger lock; the newest updatedAt wins for that PR. */
   const save = (entry: LedgerEntry) => ledgerLock(async () => {
     await historyReady
@@ -159,17 +171,20 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       if (!IN_FLIGHT.includes(current.state) && IN_FLIGHT.includes(entry.state)) { entry.state = current.state; for (const k of ['messageId', 'reason', 'code'] as const) { if (current[k]) entry[k] = current[k]; else delete entry[k] } }
       if (!entry.chatId && current.chatId) { entry.chatId = current.chatId; entry.chatTitle = current.chatTitle; delete entry.chatsBefore }
       if ((current.replies?.length ?? 0) > (entry.replies?.length ?? 0)) entry.replies = current.replies
+      const known = entry.replies
       if (current.refreshedFor === entry.requestId && entry.refreshedFor !== entry.requestId) { entry.refreshedFor = current.refreshedFor; delete entry.refreshError; delete entry.refreshTriedAt }
       if (!entry.watch && current.watch) entry.watch = current.watch
       // v0.7.2 CLI tasks: the engine's newer record (higher seq) wins for every task field.
       if (entry.comm === 2 && (current.seq ?? 0) > (entry.seq ?? 0)) { const keep = { refreshedFor: entry.refreshedFor, refreshError: entry.refreshError, refreshTriedAt: entry.refreshTriedAt }; Object.assign(entry, current, Object.fromEntries(Object.entries(keep).filter(([, v]) => v !== undefined))) }
+      // v0.10.1 the full text of a reply is never replaced by its cut copy.
+      entry.replies = fullerReplies(fullerReplies(entry.replies, current.replies), known)
     }
     byBot[key] = clean(entry)
     const botKeep = Object.entries(byBot).sort((a, b) => Date.parse(b[1].updatedAt) - Date.parse(a[1].updatedAt)).slice(0, 500)
-    await orca.storage.set(BOT_LEDGER, clean(Object.fromEntries(botKeep)))
+    await orca.storage.set(BOT_LEDGER, clean(Object.fromEntries(await fitLedger(botKeep, entry.requestId))))
     if (!all[entry.prKey] || all[entry.prKey].requestId === entry.requestId || Date.parse(all[entry.prKey].at) <= Date.parse(entry.at)) all[entry.prKey] = clean(entry)
     const keep = Object.values(all).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 500)
-    await orca.storage.set(LEDGER, clean(Object.fromEntries(keep.map(e => [e.prKey, e]))))
+    await orca.storage.set(LEDGER, clean(Object.fromEntries(await fitLedger(keep.map(e => [e.prKey, e]), entry.requestId))))
     return entry
   })
 
@@ -325,6 +340,10 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     return live && (live.seq ?? 0) > (entry.seq ?? 0) ? { ...entry, ...(live as unknown as LedgerEntry), refreshedFor: entry.refreshedFor, ...(entry.refreshError ? { refreshError: entry.refreshError, refreshTriedAt: entry.refreshTriedAt } : {}) } : entry
   }
 
+  /** v0.10.1 a status read never fails because its ledger copy could not be written (the engine's record is the live one). */
+  const saveRead = (entry: LedgerEntry) => save(entry).catch(e => { try { orca.log?.('[TFSPR] 派送紀錄無法存檔：' + errorOf(e).message.slice(0, 200)) } catch {} return entry })
+  /** v0.10.1 the entry as the panel gets it: with the task's failed write, if any (never stored). */
+  const withSaveIssue = (entry: LedgerEntry): LedgerEntry => { const issue = entry.comm === 2 ? engine.saveIssue(entry.requestId) : undefined; return issue ? { ...entry, saveError: issue } as LedgerEntry : entry }
   /** Pull the relay's result and the Bot's replies into the ledger entry. */
   async function refresh(entry: LedgerEntry): Promise<LedgerEntry> {
     let changed = false
@@ -334,7 +353,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       const live = await liveTask(entry)
       if (live !== entry) { entry = live; changed = true }
       if (TERMINAL.includes(entry.task as any) && entry.savedAt) await refreshPr(entry, stamp)
-      return changed ? save(entry) : entry
+      return changed ? saveRead(entry) : entry
     }
     if (IN_FLIGHT.includes(entry.state)) {
       const r = d.result(entry.requestId)
@@ -348,7 +367,9 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     }
     if (entry.messageId) {
       const replies = d.replies(entry.messageId)
-      if (JSON.stringify(replies) !== JSON.stringify(entry.replies ?? [])) { entry.replies = replies; stamp() }
+      // A record whose replies were cut to save space is not filled again from the relay files (only new answers are).
+      const same = JSON.stringify(entry.replies ?? [])
+      if (JSON.stringify(replies) !== same && JSON.stringify(slimReplies(replies as any[])) !== same) { entry.replies = replies; stamp() }
     }
     if (entry.chatMode === 'review') {
       // The review chat Home Chat opened: from its own status line, or found by the relay through the request ID in its title.
@@ -364,7 +385,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       }
     }
     await refreshPr(entry, stamp)
-    return changed ? save(entry) : entry
+    return changed ? saveRead(entry) : entry
   }
   /**
    * Once a review is really completed or failed, read that one PR again (status, commits) instead of the whole list.
@@ -994,7 +1015,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
     }
     for (const key of keys) if (all[key]) {
       const entry = await refresh(all[key])
-      out[key] = entry.state === 'accepted' && !entry.chatId && (entry.chatMode === 'home' || entry.chatsBefore) ? await findChat(entry, 1) : entry
+      out[key] = entry.state === 'accepted' && !entry.chatId && (entry.chatMode === 'home' || entry.chatsBefore) ? await findChat(entry, 1) : withSaveIssue(entry)
     }
     return out
   })
@@ -1006,7 +1027,7 @@ export function registerBotDispatch(orca: OrcaWorkerApi, deps: DispatchDeps, opt
       const key = String(it?.key ?? ''), bot = String(it?.botId ?? '').toLowerCase()
       if (!key || !UUID.test(bot)) continue
       const own = all[key]?.botId === bot ? all[key] : byBot[botKey(key, bot)]
-      if (own) out[key] = await refresh(own)
+      if (own) out[key] = withSaveIssue(await refresh(own))
     }
     return out
   })

@@ -856,7 +856,7 @@ function sendLook(row,full){
     if(b&&b.task&&entry.state!=='failed'){
       if(b.newCommit)return {label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送'+to+'複審'+pickNote}
       const look={ok:'ok',warn:'warn',bad:'bad',sending:'ok'}[b.task.tone]||'warn'
-      return {label:full?b.task.label+' · 再送一次':b.task.label,state:look,icon:b.task.key==='completed'?'check':'send',disabled:false,title:'目前任務：'+b.task.label+'（'+entry.botName+'）'+(entry.taskNote?'\n'+entry.taskNote:'')+'\n再按會先確認是否建立新的審核請求'+pickNote}
+      return {label:full?b.task.label+' · 再送一次':b.task.label,state:look,icon:b.task.key==='completed'?'check':'send',disabled:false,title:'目前任務：'+b.task.label+'（'+entry.botName+'）'+(b.task.key==='unsaved'?'\n'+entry.saveError.message:entry.taskNote?'\n'+entry.taskNote:'')+'\n再按會先確認是否建立新的審核請求'+pickNote}
     }
     if(entry.state==='accepted')return b&&b.newCommit?{label:full?'送複審（有新 Commit）':'送複審',state:'warn',icon:'send',disabled:false,title:'送出後 PR 有新的 Commit；再按直接送出複審'+pickNote}
       :{label:full?'已送達 · 再送一次':'已送達',state:'ok',icon:'check',disabled:false,title:'已送達'+to+'（Orca 已接受）。只代表 Bot 已收到，不代表審核完成；再按會先確認是否重送'+pickNote}
@@ -1377,7 +1377,7 @@ function taskLine(row,entry){
   else if(entry.state!=='queued'&&entry.state!=='sending')hint('可再按「送 Bot 審核」。')
   return box
 }
-const TASK_TONE={queued:'reviewing',dispatching:'reviewing',reviewing:'reviewing',recovering:'reviewing',waiting:'incomplete',attention:'incomplete',completed:'delivered',failed:'incomplete'}
+const TASK_TONE={queued:'reviewing',dispatching:'reviewing',reviewing:'reviewing',recovering:'reviewing',waiting:'incomplete',attention:'incomplete',unsaved:'incomplete',completed:'delivered',failed:'incomplete'}
 const TASK_HINT={queued:'等待派送；Worker 會在派送前再次確認 Bot 與設定。',dispatching:'正在建立審核 Chat 並送出審核內容。',reviewing:'Bot 正在審核。關閉面板或切換專案不影響追蹤。',recovering:'Worker 重新啟動後正在接續追蹤同一個審核 Chat，不會重新建立或重送。',waiting:'AI 回合已結束，正在等候並驗證結構化結果；回合結束不代表審核完成。',completed:'結果已驗證並保存到審核歷程。'}
 const modeText=m=>m==='home'?'Home Chat 主控':'直接派送'
 /** v0.7.2 CLI task: state, what it means, the actions it allows, and the IDs and errors in a collapsed diagnostics area. */
@@ -1389,6 +1389,7 @@ function cliTaskLine(row,entry,box,head,bot,hint){
   hint((routeText(entry)||modeText(entry.mode))+' · '+(entry.reviewKind==='initial'?'審核':'複審')+' · Agent '+(snap.agent||'—')+(entry.mode==='home'?'':' · Model '+(snap.model||'Orca 預設')+(snap.effort?' · Effort '+snap.effort:'')))
   // v0.9.0: continued or new review chat, and why a new one was made (compatibility, the limit, or the person's choice).
   const ci=chatInfo(entry);if(ci)box.append(node('p',ci,'aitask-hint aitask-chat'+(entry.chatReuse==='new'&&entry.newChatReason&&!['first','user_new'].includes(entry.newChatReason)?' warn':'')))
+  if(entry.saveError){box.append(node('p',entry.saveError.message,'aitask-hint warn'));hint('從 '+fullTime(entry.saveError.since)+' 起已失敗 '+entry.saveError.count+' 次，最近一次 '+fullTime(entry.saveError.at)+'。')}
   if(entry.taskNote)hint(entry.taskNote)
   else if(TASK_HINT[t.key])hint(TASK_HINT[t.key])
   if(t.key==='failed'&&entry.sendState!=='sent')hint('審核內容沒有送出，可再按「送 Bot 審核」。')
@@ -1466,7 +1467,10 @@ function fillReply(li,{r,hkey}){
   grip.tabIndex=0;grip.setAttribute('role','separator');grip.setAttribute('aria-orientation','horizontal');grip.setAttribute('aria-label','拖曳調整此則回覆的高度（↑／↓ 鍵也可調整）');grip.title='拖曳調整此則回覆的高度'
   const h=det?.ui.replyH.get(hkey);if(h){body.style.height=h+'px';body.style.maxHeight='none';li.classList.add('sized')}else li.classList.remove('sized')
   replyGrip(grip,body,li,hkey)
-  li.append(head,body,grip)
+  li.append(head,body)
+  // v0.10.1 the long text of an old reply was dropped to stay within Orca's storage limit (storage-fit.ts).
+  if(r.trimmed)li.append(node('div','為節省空間，這則舊回覆只保留結論；全文請到審核 Chat 或 TFS 留言查看。','aitask-hint rtrimmed'))
+  li.append(grip)
 }
 function drawReplies(el,entry){
   const ui=det.ui,list=entry&&Array.isArray(entry.replies)?entry.replies:[]
@@ -1478,7 +1482,7 @@ function drawReplies(el,entry){
   }
   box.querySelector('.dfold-meta').textContent=list.length+' 則'
   const items=list.map((r,i)=>({r,hkey:String(entry.requestId||'')+':'+String(r.id||'#'+i)}))
-  reconcile(box.querySelector('.rmsgs'),items,x=>x.hkey,()=>node('li',undefined,'rmsg'),fillReply,x=>JSON.stringify([x.r.phase,x.r.at,x.r.body,x.r.subject,x.r.system]))
+  reconcile(box.querySelector('.rmsgs'),items,x=>x.hkey,()=>node('li',undefined,'rmsg'),fillReply,x=>JSON.stringify([x.r.phase,x.r.at,x.r.body,x.r.subject,x.r.system,x.r.trimmed]))
   const later=window.requestAnimationFrame||(f=>setTimeout(f,0));later(()=>{if(box.isConnected&&box.open)measureReplies(box)})
 }
 /** The keyed sections of the open detail, in display order; `sig` decides whether a section is drawn again. A section
@@ -1590,7 +1594,7 @@ function detailSections(){
     const manual=manualCopies.get(row.key);if(manual)el.append(manualBox(row,manual))
   })
   // 4b. The current task's Bot replies as they came (collapsed by default; patched in place, see drawReplies).
-  add('replies',[entry?.requestId||'',(entry?.replies||[]).map(r=>[r.id,r.phase,r.at,r.body,r.subject,r.system])],el=>drawReplies(el,entry),true)
+  add('replies',[entry?.requestId||'',(entry?.replies||[]).map(r=>[r.id,r.phase,r.at,r.body,r.subject,r.system,r.trimmed])],el=>drawReplies(el,entry),true)
   // 5. Review history and trend (this computer only).
   add('history',[det.history,det.historyError,det.historyLoading,ui.history,[...ui.entries],[...ui.issues].filter(k=>k.startsWith('h:')),row.sourceCommit,row.targetCommit],el=>drawHistory(el,row))
   // 6. Reviewers: name on the left, the vote on the right.
@@ -2466,7 +2470,7 @@ async function loadDiagnostics(){
     add('命中率','即時快取 '+(d.cache.swrHitRate??'—')+'%（'+d.cache.swrHits+'/'+(d.cache.swrHits+d.cache.swrMisses)+'）· 輔助資料 '+(d.cache.auxHitRate??'—')+'%')
     add('開啟中的清單',d.lists.open+' 個 · 持有 '+d.lists.rowsHeld.toLocaleString()+' 筆'+(d.lists.uniqueRows!==undefined&&d.lists.uniqueRows!==d.lists.rowsHeld?'（不重複 '+d.lists.uniqueRows.toLocaleString()+'）':'')+' · 讀取中 '+d.lists.readsInFlight+(d.lists.readRows?'（暫存 '+d.lists.readRows.toLocaleString()+' 筆）':''))
     add('Worker 記憶體','Heap '+d.memory.heapUsedMiB+' MiB · RSS '+d.memory.rssMiB+' MiB（整個 Worker 行程，不等於快取大小）')
-    if(d.cliTasks){const t=d.cliTasks,by=t.byState||{};add('審核派送（Orca CLI）',t.tasks+' 筆任務'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':'')+' · CLI 呼叫 '+(t.cli?.calls??0)+' 次，失敗 '+(t.cli?.failures??0)+'、逾時 '+(t.cli?.timeouts??0)+(t.cli?.lastError?'，最後錯誤 '+t.cli.lastError.code+'（'+t.cli.lastError.command+'）':''))}
+    if(d.cliTasks){const t=d.cliTasks,by=t.byState||{};add('審核派送（Orca CLI）',t.tasks+' 筆任務'+(Object.keys(by).length?'（'+Object.entries(by).map(([k,n])=>k+' '+n).join('、')+'）':'')+' · CLI 呼叫 '+(t.cli?.calls??0)+' 次，失敗 '+(t.cli?.failures??0)+'、逾時 '+(t.cli?.timeouts??0)+(t.cli?.lastError?'，最後錯誤 '+t.cli.lastError.code+'（'+t.cli.lastError.command+'）':'')+(t.storage?' · 任務紀錄 '+Math.round(t.storage.bytes/1024)+'／'+Math.round(t.storage.limit/1024)+' KB'+(t.storage.unsaved?'，'+t.storage.unsaved+' 筆存檔失敗':''):''))}
     add('舊版中繼',(d.legacyRelay?.pending?'待接收 '+d.legacyRelay.pending+' 筆 · ':'沒有待接收的請求 · ')+(d.relay.running?'執行中':d.relay.pendingCreate?'建立結果不明':'未執行'))
     if(d.relayCleanup)add('中繼清理',d.relayCleanup.error?'失敗：'+d.relayCleanup.error:fullTime(d.relayCleanup.at)+' · 移除結果 '+d.relayCleanup.results+'、回覆 '+d.relayCleanup.replies)
     if(d.newPrs){const n=d.newPrs,st={ready:'運作中',idle:'待讀取',unavailable:'資料中心無法使用，暫停',error:'無法讀取追蹤資料'}[n.state]||n.state;add('新 PR 追蹤',st+' · 已建立基準 '+n.scopes+' 個專案／存放庫 · 未讀 '+n.unread+'、已讀 '+n.read+'、已結束 '+n.retired+(n.pendingReads?' · 待寫入已讀 '+n.pendingReads:'')+(n.lastError?' · 最後錯誤 '+n.lastError.code:''))}
@@ -3067,7 +3071,7 @@ function dispatchBox(row,full,noChat=false,notesOnly=false){
   if(!entry)return box
   const chatBtn=()=>{if(noChat)return;const b=btn(chatLabel(entry),'small');b.onclick=()=>openChat(row,b);const bar=node('div',undefined,'row');bar.append(b);box.append(bar)}
   const at=' · '+fullTime(entry.at),bot=botState(entry,row)
-  if(bot&&bot.task){const t=bot.task;if(t.tone==='ok')box.classList.add('ok');else if(t.tone!=='sending')box.classList.add('bad');line(t.label+'（'+entry.botName+'）'+at);line(entry.taskNote||TASK_HINT[t.key]||'',  'hint');if(entry.chatId)chatBtn();return box}
+  if(bot&&bot.task){const t=bot.task;if(t.tone==='ok')box.classList.add('ok');else if(t.tone!=='sending')box.classList.add('bad');line(t.label+'（'+entry.botName+'）'+at);line(t.key==='unsaved'?entry.saveError.message:entry.taskNote||TASK_HINT[t.key]||'',  'hint');if(entry.chatId)chatBtn();return box}
   if(entry.state==='queued'||entry.state==='sending')line('送出中（'+entry.botName+'）'+at)
   else if(entry.state==='accepted'){box.classList.add('ok');line('已送達「'+entry.botName+'」（Orca 已接受）'+at+'。這只代表 Bot 已收到，不代表審核已完成。');if(bot&&bot.newCommit)line('送出之後 PR 有新的 Commit，需要時可再送一次複審。','hint');const replies=entry.replies||[];if(replies.length){const last=replies[replies.length-1];line('Bot 回覆（'+bot.replies+'）：','hint');box.append(node('div',last.body||last.subject,'reply'))}else line('等待 Bot 回覆…','hint');const w=entry.watch;if(w&&w.alerts)line('中繼於 '+fullTime(w.lastAlertAt)+' 提醒 Home Chat 追問審核狀態（共 '+w.alerts+' 次）；不會自動重新派發。','hint');chatBtn()}
   else if(entry.state==='unknown'){box.classList.add('bad');line('結果不明'+at+'：'+(entry.reason||'無法確認 Bot 是否收到')+' 請先到 Bot chat 確認，再決定是否重送。');chatBtn()}

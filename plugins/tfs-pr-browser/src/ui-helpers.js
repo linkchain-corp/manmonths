@@ -218,17 +218,20 @@ const overdue=(entry,now)=>entry.state==='accepted'&&(entry.chatMode==='home'||e
  * v0.7.2 CLI tasks (comm 2): what the worker's task engine is doing, in the eight states the list and the detail show.
  * Kept apart from the AI's own claims: only the worker's validated, saved result reads 審核完成.
  */
-export const TASK_LABELS={queued:['sending','排隊中'],dispatching:['sending','派送中'],reviewing:['sending','審核中'],waiting:['warn','等待結果'],recovering:['sending','恢復追蹤中'],attention:['warn','需要確認'],completed:['ok','審核完成'],failed:['bad','執行失敗']}
+export const TASK_LABELS={queued:['sending','排隊中'],dispatching:['sending','派送中'],reviewing:['sending','審核中'],waiting:['warn','等待結果'],recovering:['sending','恢復追蹤中'],attention:['warn','需要確認'],unsaved:['warn','存檔失敗'],completed:['ok','審核完成'],failed:['bad','執行失敗']}
 const TASK_GROUP={queued:'queued',launching:'dispatching',launched:'dispatching',sending:'dispatching',delegating:'dispatching',sent:'reviewing',delegated:'reviewing',reviewing:'reviewing',awaiting_result:'waiting',validating:'waiting',saving:'waiting',needs_confirmation:'attention',needs_attention:'attention',completed:'completed',failed:'failed'}
 export const isCliTask=entry=>!!entry&&entry.comm===2
 const CLI_SUMMARY={queued:{key:'delivered',label:'排隊中',icon:'send',note:'等待派送；Worker 會在派送前再次確認 Bot 與設定。'},dispatching:{key:'delivered',label:'派送中',icon:'send',note:'正在建立審核 Chat 並送出審核內容。'},
   reviewing:{key:'reviewing',label:'審核中',icon:'clock',note:'Bot 正在審核，尚未取得結果。'},recovering:{key:'reviewing',label:'恢復追蹤中',icon:'clock',note:'Worker 重新啟動後正在接續追蹤同一個審核 Chat。'},
   waiting:{key:'reviewing',label:'等待結果',icon:'clock',note:'AI 回合已結束，正在等候並驗證結構化結果；回合結束不代表審核完成。'},
+  unsaved:{key:'incomplete',label:'存檔失敗',icon:'warn',note:'審核進度或結果尚未保存；外掛會自動重試，不會重送審核。'},
   attention:{key:'incomplete',label:'需要確認',icon:'warn',note:'需要你確認後才能繼續；不會自動重送。'},failed:{key:'incomplete',label:'執行失敗',icon:'warn',note:'這次審核任務沒有完成。'}}
 export function taskLabel(entry){
   if(!isCliTask(entry))return null
   const group=TASK_GROUP[entry.task]||'attention'
-  const key=entry.recovering&&group!=='completed'&&group!=='failed'?'recovering':group
+  const open=group!=='completed'&&group!=='failed'
+  // v0.10.1 saveError: the worker could not write this task (e.g. the plugin storage is full); it keeps retrying.
+  const key=open&&entry.saveError?'unsaved':open&&entry.recovering?'recovering':group
   const [tone,label]=TASK_LABELS[key]
   return {key,tone,label,task:entry.task}
 }
@@ -469,7 +472,7 @@ export function reviewSummary(entry,row,digest=null,now=Date.now()){
   const task=taskLabel(entry)
   if(task&&task.key!=='completed'&&!(task.key==='failed'&&(phase==='failed'||phase==='completed'))){
     const c=CLI_SUMMARY[task.key]
-    s=task.key==='attention'||task.key==='failed'?{...c,note:entry.taskNote||c.note,reason:String(entry.taskCode||'')}:{...c}
+    s=task.key==='attention'||task.key==='failed'?{...c,note:entry.taskNote||c.note,reason:String(entry.taskCode||'')}:task.key==='unsaved'?{...c,note:entry.saveError.message||c.note,reason:String(entry.saveError.code||'')}:{...c}
   }
   // Completed (validated and saved) but the saved result is not read yet: never "已送達".
   // (v0.8.0: also when the task's own phase is final: a CLI task's result is in the history only, never in reply text.)
