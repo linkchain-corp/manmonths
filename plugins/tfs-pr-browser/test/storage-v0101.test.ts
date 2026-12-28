@@ -16,9 +16,10 @@ import { BASE, harness, sleep } from './task-harness'
 import { removeTemp } from './temp-dir'
 
 const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8')
-/** Orca storage as it is: a value over the limit is refused and the old one stays. */
+/** Orca storage as it is: a read gives a copy, a value over the limit is refused and the old one stays. */
 class OrcaStore extends Map<string, unknown> {
   refused = 0; failAll = false
+  get(k: string): any { const v = super.get(k); return v === undefined ? v : JSON.parse(JSON.stringify(v)) }
   set(k: string, v: unknown) { if (this.failAll) throw new Error('disk error'); if (size(v) > STORAGE_LIMIT) { this.refused++; throw new Error('value exceeds 262144 bytes') } return super.set(k, v) }
 }
 const REPLY = '🔴 審核未通過\n此版本仍有問題需要修正\n🔴 嚴重：0　🟠 高：1　🟡 中：2　🔵 低：0\n問題總數：3\n' + '說明文字'.repeat(260)
@@ -134,10 +135,12 @@ test('v0.10.1 both dispatch ledgers stay under the limit; a running task keeps i
   const G = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
   const row: any = { key: 'c|' + G(1) + '|' + G(11) + '|42', collection: 'c', id: 42, projectId: G(1), repoId: G(11), status: 'active', draft: false, web: BASE + '/' + G(1) + '/_git/' + G(11) + '/pullrequest/42', sourceCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40) }
   const root = mkdtempSync(join(tmpdir(), 'tfspr-led-')), store = new OrcaStore(), handlers = new Map<string, any>(), fo = fakeOrca()
-  const list = nearlyFull(); list.splice(-3)
+  const list = nearlyFull(); list.splice(-7)
   // The oldest record is of a task the engine still has open; another one only looks open (its last mirror write failed).
   const open = old(900, 9000, { task: 'needs_attention', taskCode: 'chat_missing', watch: false }), stale = old(901, 9001, { task: 'reviewing' })
-  const records = [...list, open, stale]
+  // Requests of the old relay (no comm): one may still get its answer within 24 hours, one is past that, one has its final answer, one is not accepted yet.
+  const relay = (n: number, hours: number, phase: string, state = 'accepted') => { const e = old(n, hours * 60, { state, task: undefined, savedAt: undefined }); delete e.comm; e.replies[0].phase = phase; return e }
+  const records = [...list, relay(902, 23, 'reviewing'), relay(903, 25, 'reviewing'), relay(904, 23, 'completed'), relay(905, 25, 'accepted', 'sending'), open, stale]
   store.set('dispatchLedger', Object.fromEntries(records.map(e => [e.prKey, e])))
   store.set('dispatchBotLedger', Object.fromEntries(records.map(e => [JSON.stringify([e.prKey, e.botId]), e])))
   store.set(TASKS_KEY, byId([open, { ...stale, task: 'completed', seq: 10 }]))
@@ -166,6 +169,8 @@ test('v0.10.1 both dispatch ledgers stay under the limit; a running task keeps i
       assert.ok(size(all) <= STORAGE_BUDGET, name + ' ' + size(all))
       assert.equal(one(42).task, 'completed'); assert.equal(JSON.stringify(all).includes('saveError'), false)
       assert.equal(one(900).replies[0].body, REPLY, 'the engine still has it open'); assert.equal(one(901).replies[0].trimmed, true, 'finished as the engine knows')
+      assert.equal(one(902).replies[0].body, REPLY, 'the old relay may still answer'); assert.equal(one(905).replies[0].body, REPLY, 'still being sent')
+      assert.equal(one(903).replies[0].trimmed, true, 'no answer after 24 hours'); assert.equal(one(904).replies[0].trimmed, true, 'already answered')
     }
     assert.equal((await handlers.get('dispatch.status')({ keys: [row.key] }))[row.key].saveError, undefined)
   } finally { api.engine.stop(); removeTemp(root) }
