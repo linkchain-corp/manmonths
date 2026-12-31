@@ -423,9 +423,9 @@
       ],
       "releases": [
         {
-          "version": "0.2.3",
-          "commit": "6471f3c24bff46489be543fb26e57b2e93de20e7",
-          "contentHash": "563b7924c15b682c4e9e3d346ef31bb7810bf94390cc53d00a3bd40312491781",
+          "version": "0.2.4",
+          "commit": "f1986f032f3a781c8315512dd8f0c488ea84081d",
+          "contentHash": "71818b9b6df40869e58ef00b90598d4be651cd5504f944d956771f0ad0c2b13d",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.308",
           "name": "工作總覽",
@@ -458,7 +458,7 @@
             "cover": {
               "path": "plugins/work-board/assets/cover.png",
               "alt": "工作總覽：越需要你的專案越大塊，一眼看完所有 Agent 的進度",
-              "sha256": "f9483acd88d44c248b799e4ec528df90dbc17cb479f6c9c961bd5e4f034cd2bd",
+              "sha256": "47735eaa19a7dccc00355a9a85d9f00141eb0d2939833720dbef1b2322da8d61",
               "width": 1200,
               "height": 750
             },
@@ -466,9 +466,16 @@
               {
                 "path": "plugins/work-board/assets/screenshots/01-overview.png",
                 "alt": "工作總覽側欄：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
-                "sha256": "b0d6f2baca627c01b6d266195177b82ba3ef9b059636929b9e4f268da1a6f694",
+                "sha256": "47c6ae705eea0748843f86c86584b01da8eb123981b07a0350bf0271852b74a7",
                 "width": 1280,
                 "height": 1600
+              },
+              {
+                "path": "plugins/work-board/assets/screenshots/02-wide.png",
+                "alt": "工作總覽寬螢幕：專案名稱在工作清單上方，已暫停的 Bot 以琥珀橘標示",
+                "sha256": "562ed415f3c232170c7deea96d282f9c5b7ecb363440b5442678abb9d0d428a3",
+                "width": 1800,
+                "height": 1140
               }
             ]
           }
