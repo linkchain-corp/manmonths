@@ -11,6 +11,7 @@
 
   let board = null;
   let sort = 'need';
+  let showPaused = null; // 第一次讀到資料時沿用上次的選擇
   let hours = 12;
   let creating = ''; // 正在填「開新工作」的專案
   let form = null; // 重畫時沿用同一份表單，保留輸入
@@ -56,6 +57,8 @@
   /** 畫面每次更新都會重建元素，用時鐘對齊動畫進度才不會跳動 */
   function inStep(node, ms) { node.style.animationDelay = `-${Date.now() % ms}ms`; return node; }
 
+  /** 已暫停且沒有事要處理的 Bot，剛停下來的先留在原位 */
+  const isPaused = (j) => Boolean(j.paused) && j.status === 'idle' && !j.held;
   const top = (p) => Math.min(...p.jobs.map((j) => RANK[j.status]));
   // 剛停下來的專案先留在執行中的位置（held），執行中的依固定座位（seat）排，卡片才不會一直互換
   const place = (p) => (p.held && top(p) === RANK.idle ? RANK.run : top(p));
@@ -148,7 +151,7 @@
         j.title === name ? null : el('small', { textContent: j.title })),
       el('span', { className: 'now' },
         el('small', {}, j.status === 'run' ? inStep(el('i', { className: 'spin', 'aria-hidden': 'true' }), 1000) : null,
-          el('b', { className: `s-${j.status}`, textContent: LABEL[j.status] }), el('span', { className: `time ${timeTone(j, now)}`, textContent: timeText(j, now) })),
+          el('b', { className: isPaused(j) ? 's-paused' : `s-${j.status}`, textContent: isPaused(j) ? '已暫停' : LABEL[j.status] }), el('span', { className: `time ${timeTone(j, now)}`, textContent: timeText(j, now) })),
         el('span', { className: 'act', textContent: j.progress })),
       bar(j, now));
   }
@@ -161,7 +164,8 @@
     return el('section', { className: `project ${kind}` },
       el('div', { className: 'head' }, badge(p),
         el('div', {}, el('h2', { textContent: p.name }),
-          branches.size === 1 ? el('p', { className: 'branch', textContent: p.jobs[0].branch }) : null),
+          // 只剩一個 Bot 時，工作區名稱就是下面那一列的名稱，不重複顯示
+          branches.size === 1 && p.jobs.some((j) => j.title !== j.branch) ? el('p', { className: 'branch', textContent: p.jobs[0].branch }) : null),
         el('button', { type: 'button', className: 'new', textContent: '＋', title: '開新工作', 'data-key': `new:${p.id}`, 'aria-label': `在 ${p.name} 開新工作`, 'aria-expanded': String(isCreating), onclick: () => toggleCreate(p.id) })),
       el('div', {}, isCreating ? form : null, ...p.jobs.map((j) => agentRow(j, now, branches.size > 1))));
   }
@@ -177,11 +181,14 @@
     const now = Date.now();
     const focused = document.activeElement?.dataset?.key;
 
-    const all = board.projects.flatMap((p) => p.jobs);
+    const paused = board.projects.flatMap((p) => p.jobs).filter(isPaused).length;
+    const projects = showPaused ? board.projects
+      : board.projects.map((p) => ({ ...p, jobs: p.jobs.filter((j) => !isPaused(j)) })).filter((p) => p.jobs.length);
+    const all = projects.flatMap((p) => p.jobs);
     const isQuiet = (p) => top(p) === RANK.idle && now - recent(p, now) > QUIET_MS;
-    const active = board.projects.filter((p) => !isQuiet(p)).sort(sorter(now));
-    const quiet = board.projects.filter(isQuiet).sort(sort === 'name' ? sorter(now) : byRecent(now));
-    const count = (s) => board.projects.filter((p) => p.jobs.some((j) => j.status === s)).length;
+    const active = projects.filter((p) => !isQuiet(p)).sort(sorter(now));
+    const quiet = projects.filter(isQuiet).sort(sort === 'name' ? sorter(now) : byRecent(now));
+    const count = (s) => projects.filter((p) => p.jobs.some((j) => j.status === s)).length;
     const running = all.filter((j) => j.status === 'run').length;
 
     $('headline').textContent = count('wait') ? `${count('wait')} 個專案在等你`
@@ -190,6 +197,9 @@
       running ? `${running} 個 Agent 正在執行` : '沒有 Agent 在執行',
       count('wait') && count('unread') ? `${count('unread')} 個專案有完成的結果還沒看` : '',
       quiet.length ? `${quiet.length} 個專案沒有動靜` : ''].filter(Boolean).join('，');
+    $('paused').hidden = !paused;
+    $('paused-label').textContent = `顯示已暫停的 Bot（${paused}）`;
+    $('show-paused').checked = showPaused;
     $('sorts').replaceChildren(...choice(SORTS, sort, (k) => { sort = k; }));
     $('ranges').replaceChildren(...choice([[4, '4 小時'], [12, '12 小時'], [24, '24 小時']], hours, (k) => { hours = k; }));
     $('ticks').replaceChildren(...[0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -247,6 +257,7 @@
     refreshing = true;
     try {
       board = await request('board.get', { force: force === true });
+      showPaused ??= board.showPaused === true;
       if (loadFailed || $('notice').dataset.first) { loadFailed = false; delete $('notice').dataset.first; notice(''); }
       render();
     } catch (e) {
@@ -258,6 +269,11 @@
     }
   }
 
+  $('show-paused').addEventListener('change', (e) => {
+    showPaused = e.target.checked;
+    render(true);
+    request('paused.show', { on: showPaused }).catch((err) => notice(errorText(err)));
+  });
   orca.plugin.on?.('board.changed', () => { if (!document.hidden) refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);

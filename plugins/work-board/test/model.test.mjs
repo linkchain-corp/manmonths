@@ -69,7 +69,7 @@ test('時間軸：重新啟動後，還在跑的接回去，已停的不算關�
   assert.deepEqual(h.of('dead'), [[T, T + 100, 'r']]);
 });
 
-function start(worktrees, { fail = () => false, show, folders = async () => new Map() } = {}) {
+function start(worktrees, { fail = () => false, show, bots, saved = {}, folders = async () => new Map() } = {}) {
   const handlers = {};
   const calls = [];
   const cli = async (args) => {
@@ -77,9 +77,10 @@ function start(worktrees, { fail = () => false, show, folders = async () => new 
     if (fail(args)) throw new Error('is a chat session, not a terminal');
     if (args[1] === 'installed') return { agents: [{ id: 'claude', name: 'Claude' }] };
     if (args[1] === 'ps') return { worktrees };
+    if (args[0] === 'bot' && args[1] === 'list') return { bots };
     return {};
   };
-  activate({ panels: { handle: (n, f) => { handlers[n] = f; }, post() {} }, events: { on() {} }, host: {}, log() {}, storage: { get: async () => null, set: async () => {} } }, { cli, show: show ?? (async (...a) => { calls.push(['show', ...a]); }), folders });
+  activate({ panels: { handle: (n, f) => { handlers[n] = f; }, post() {} }, events: { on() {} }, host: {}, log() {}, storage: { get: async (k) => saved[k] ?? null, set: async (k, v) => { saved[k] = v; } } }, { cli, show: show ?? (async (...a) => { calls.push(['show', ...a]); }), folders });
   return { handlers, calls, sent: () => calls.filter((c) => c[1] === 'launch') };
 }
 
@@ -118,6 +119,31 @@ test('Bot 標上分類，讀不到時不影響總覽', async () => {
   const find = async (o) => Object.fromEntries((await start(trees, o).handlers['board.get']()).projects.flatMap((p) => p.jobs).map((j) => [j.id, j.folder]));
   assert.deepEqual(await find({ folders: async () => new Map([['folder:w1', '管理類']]) }), { t: undefined, c: '管理類', d: '' });
   assert.deepEqual(await find({ folders: async () => { throw new Error('gone'); } }), { t: undefined, c: '', d: '' });
+});
+
+const listed = async (o, trees) => Object.fromEntries((await start(trees, o).handlers['board.get']()).projects.flatMap((p) => p.jobs).map((j) => [j.id, j.paused]));
+
+test('從沒對話過的 Bot 不列出，招呼語還沒看或對話過就列出', async () => {
+  const bot = (id, over, w) => tree('b', '', [agent(id, { address: `orca_session_id:${id}`, prompt: 'Getting set up', ...over })], { bot: id, worktreeId: `folder:${id}`, ...w });
+  const trees = [bot('new'), bot('unread', { activity: { unread: true } }), bot('busy', { state: 'working' }), bot('talked', { prompt: '查一下' }), tree('a', 'main', [agent('git', { prompt: 'Getting set up' })])];
+  assert.deepEqual(Object.keys(await listed({}, trees)).sort(), ['busy', 'git', 'talked', 'unread']);
+  assert.deepEqual((await start([bot('new')]).handlers['board.get']()).projects, [], '沒有工作的專案不留空卡片');
+});
+
+test('標出已暫停的 Bot，其他主機的同名 Bot 不套用，讀不到時照常列出', async () => {
+  const trees = [tree('b', '', [chat('p')], { bot: '甲', worktreeId: 'folder:1' }), tree('b', '', [chat('q')], { bot: '乙', worktreeId: 'folder:2' }), tree('b', '', [chat('r')], { bot: '甲', worktreeId: 'folder:3', hostId: 'ssh:x' })];
+  const bots = [{ name: '甲', paused: true }, { name: '乙', paused: false }];
+  assert.deepEqual(await listed({ bots }, trees), { p: true, q: false, r: false });
+  assert.deepEqual(await listed({ fail: (a) => a[0] === 'bot' }, trees), { p: false, q: false, r: false });
+});
+
+test('記住是否顯示已暫停的 Bot', async () => {
+  const saved = {};
+  const { handlers } = start([], { saved });
+  assert.equal((await handlers['board.get']()).showPaused, false);
+  await handlers['paused.show']({ on: true });
+  assert.equal((await handlers['board.get']()).showPaused, true);
+  assert.equal((await start([], { saved }).handlers['board.get']()).showPaused, true);
 });
 
 test('切換失敗時顯示中文提示，不帶出 CLI 的英文', async () => {
