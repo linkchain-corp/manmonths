@@ -423,9 +423,9 @@
       ],
       "releases": [
         {
-          "version": "0.2.2",
-          "commit": "938fa15b149ecf72a6d750216644ec0c4f42a9a4",
-          "contentHash": "6125e24e34d16f80c34236ff9af95e9c8116667c45397837426f5379a1941111",
+          "version": "0.2.3",
+          "commit": "6471f3c24bff46489be543fb26e57b2e93de20e7",
+          "contentHash": "563b7924c15b682c4e9e3d346ef31bb7810bf94390cc53d00a3bd40312491781",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.308",
           "name": "工作總覽",

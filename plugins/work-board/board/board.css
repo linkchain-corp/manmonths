@@ -55,13 +55,20 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
 .head { padding-top: 6px; display: flex; align-items: flex-start; gap: 10px; }
 .badge { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; }
 .glyph { width: 14px; height: 14px; margin-right: 6px; vertical-align: -2px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.glyph.brand { width: 15px; height: 15px; stroke: none; fill: var(--brand, var(--fg)); vertical-align: -3px; }
+.project.wait .glyph.brand { fill: currentColor; }
 .head > div { flex: 1; }
 .branch { margin-top: 2px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
 .new { flex: none; width: 32px; height: 32px; margin-top: -4px; padding: 0; border-radius: 8px; font-size: 16px; color: var(--sub); }
 .new:hover, .agent:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
 
 .agent { width: 100%; min-height: 50px; padding: 3px 0; border-radius: 8px; text-align: left; }
+/* 間隔線獨立畫在工作之間，不影響滑過時的圓角底色 */
+.agent { position: relative; }
+.agent + .agent { margin-top: 5px; }
+.agent + .agent::before { content: ''; position: absolute; top: -3px; left: 0; right: 0; height: 1px; background: color-mix(in srgb, currentColor 14%, transparent); }
 .wait .agent { min-height: 58px; }
+.tag { display: inline-block; flex: none; max-width: 100%; padding: 1px 8px; border-radius: 9px; background: color-mix(in srgb, currentColor 14%, transparent); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .who { padding-left: 8px; }
 .who b, .who small, .now small, .act { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .who small { font-size: 13px; color: var(--sub); }
@@ -128,9 +135,15 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
   .head h2 { flex: 0 1 auto; }
   .branch { flex: 1 1 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .new { width: 28px; height: 26px; margin: 0; }
-  .agent.line, .wait .agent.line { grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; min-height: 0; padding: 3px 6px 4px; }
+  .agent.line, .wait .agent.line { grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; min-height: 0; padding: 7px 6px; }
   .who { padding: 0; display: flex; align-items: baseline; gap: 7px; }
   .who b { flex: none; max-width: 50%; }
+  .who b:last-child { max-width: 100%; }
+  /* 有分類時名稱優先，放不下就把分類換到下一行 */
+  .who:has(.tag) { flex-wrap: wrap; row-gap: 2px; }
+  .who:has(.tag) b { max-width: 100%; }
+  .who .tag { flex: 0 1 auto; }
+  .who .tag + small { flex: 1 1 0; }
   .now { display: contents; }
   .now small b { margin-right: 5px; }
   .act { grid-column: 1 / -1; font-size: 13px; }
@@ -143,3 +156,4 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
   #quiet { padding: 18px 8px 0; }
   #quiet-open { margin-inline: -8px; }
 }
+@media (max-width: 320px) { .who .tag { display: none; } }

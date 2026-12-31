@@ -97,7 +97,7 @@
 
   async function go(j, button) {
     button.classList.add('busy');
-    try { await request('job.focus', { id: j.id }); notice(''); } catch (e) { notice(errorText(e)); } finally { button.classList.remove('busy'); }
+    try { const r = await request('job.focus', { id: j.id }); notice(r?.message); } catch (e) { notice(errorText(e)); } finally { button.classList.remove('busy'); }
   }
 
   function toggleCreate(id) {
@@ -107,21 +107,21 @@
     if (creating) $('draft')?.focus();
   }
 
-  // 顏色只代表專案；Agent 用圖形區分，才不會和狀態色混在一起
-  const GLYPHS = {
-    claude: 'M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2',
-    codex: 'M8 1.3l5.8 3.35v6.7L8 14.7l-5.8-3.35v-6.7zM5.6 6l2.2 2-2.2 2M8.8 10.2h2',
-    antigravity: 'M1.8 14C5 13 5.6 2.2 8 2.2S11 13 14.2 14',
-    other: 'M2.5 2.5h11v11h-11z'
-  };
-  function glyph(id) {
+  // Agent 用平台標誌區分；沒有標誌的平台顯示方框並保留名稱
+  const ICONS = window.AGENT_ICONS;
+  const iconOf = (id) => (Object.hasOwn(ICONS, id) ? ICONS[id] : null);
+  function glyph(j) {
     const ns = 'http://www.w3.org/2000/svg';
+    const icon = iconOf(j.agentId);
+    const { box, d, color, line } = icon ?? { box: 16, line: true, d: 'M2.5 2.5h11v11h-11z' };
     const svg = document.createElementNS(ns, 'svg');
     const path = document.createElementNS(ns, 'path');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('class', 'glyph');
-    svg.setAttribute('aria-hidden', 'true');
-    path.setAttribute('d', Object.hasOwn(GLYPHS, id) ? GLYPHS[id] : GLYPHS.other);
+    svg.setAttribute('viewBox', `0 0 ${box} ${box}`);
+    svg.setAttribute('class', `glyph${line ? '' : ' brand'}`);
+    if (icon) { svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', j.agent); } else svg.setAttribute('aria-hidden', 'true');
+    if (color) svg.style.setProperty('--brand', color);
+    path.setAttribute('d', d);
+    path.setAttribute('fill-rule', 'evenodd');
     svg.append(path);
     return svg;
   }
@@ -140,8 +140,12 @@
   }
 
   function agentRow(j, now, showBranch) {
-    return el('button', { type: 'button', className: `agent line is-${j.status}`, 'data-key': `job:${j.id}`, title: '切到這個工作', onclick: (e) => go(j, e.currentTarget) },
-      el('span', { className: 'who' }, el('b', {}, glyph(j.agentId), showBranch && j.branch ? `${j.agent}，${j.branch}` : j.agent), el('small', { textContent: j.title })),
+    const name = showBranch && j.branch ? j.branch : j.title;
+    return el('button', { type: 'button', className: `agent line is-${j.status}`, 'data-key': `job:${j.id}`, title: `${j.agent}，切到這個工作`, onclick: (e) => go(j, e.currentTarget) },
+      el('span', { className: 'who' }, el('b', {}, glyph(j), iconOf(j.agentId) ? name : `${j.agent}，${name}`),
+        j.folder ? el('span', { className: 'tag', textContent: j.folder }) : null,
+        // Bot 主聊天的標題就是 Bot 名稱，不重複顯示
+        j.title === name ? null : el('small', { textContent: j.title })),
       el('span', { className: 'now' },
         el('small', {}, j.status === 'run' ? inStep(el('i', { className: 'spin', 'aria-hidden': 'true' }), 1000) : null,
           el('b', { className: `s-${j.status}`, textContent: LABEL[j.status] }), el('span', { className: `time ${timeTone(j, now)}`, textContent: timeText(j, now) })),
@@ -204,7 +208,7 @@
         if (p.jobs.length === 1) { go(p.jobs[0], e.currentTarget); return; }
         quietOpen = quietOpen === p.id ? '' : p.id; render(true); if (quietOpen) $('quiet-open').scrollIntoView({ block: 'nearest' });
       }
-    }, badge(p), el('span', { className: 'name', textContent: p.name, title: p.name }), el('span', { className: 'when', textContent: `${span(now - recent(p, now))}前` }))));
+    }, badge(p), el('span', { className: 'name', textContent: p.name, title: p.name }), el('span', { className: 'tag', textContent: `${p.jobs.length} 個未處理`, title: '還沒關閉的工作' }), el('span', { className: 'when', textContent: `${span(now - recent(p, now))}前` }))));
     const shown = quiet.find((p) => p.id === quietOpen);
     $('quiet-open').replaceChildren(...(shown ? [projectRow(shown, now)] : []));
 

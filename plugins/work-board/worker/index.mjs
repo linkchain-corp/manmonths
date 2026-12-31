@@ -1,4 +1,5 @@
 import { runCli } from './orca-cli.mjs';
+import { readBotFolders, showChat } from './orca-chat.mjs';
 import { buildBoard } from './model.mjs';
 import { createHistory } from './history.mjs';
 import { assignColors, colorOf } from './colors.mjs';
@@ -10,8 +11,9 @@ const HISTORY_KEY = 'history.v1';
 const COLORS_KEY = 'colors.v1';
 const ALIVE_MS = 60000;
 const BADGES_MS = 5 * 60000;
+const FOLDERS_MS = 30000;
 
-export default function activate(orca, { cli = runCli } = {}) {
+export default function activate(orca, { cli = runCli, show = showChat, folders = readBotFolders } = {}) {
   let snapshot = null;
   let loadedAt = 0;
   let loading = null;
@@ -24,6 +26,19 @@ export default function activate(orca, { cli = runCli } = {}) {
   const colors = orca.storage.get(COLORS_KEY).catch(() => null).then((saved) => ({ ...saved }));
   let badges = {};
   let badgesAt = 0;
+  let botFolders = new Map();
+  let foldersAt = 0;
+
+  /** 標上 Bot 的分類；讀不到時沿用上次的結果，不影響其他功能 */
+  async function label({ board, details }) {
+    const bots = board.projects.flatMap((p) => p.jobs).filter((j) => details.get(j.id).bot);
+    if (!bots.length) return;
+    if (Date.now() - foldersAt > FOLDERS_MS) {
+      foldersAt = Date.now();
+      botFolders = await folders().catch((e) => { orca.log(`讀取 Bot 分類失敗：${e?.message || e}`); return botFolders; });
+    }
+    for (const j of bots) j.folder = botFolders.get(details.get(j.id).worktreeId) || '';
+  }
 
   async function paint(projects) {
     if (Date.now() - badgesAt > BADGES_MS) {
@@ -48,6 +63,7 @@ export default function activate(orca, { cli = runCli } = {}) {
       snapshot.board.installed = Object.entries(names ?? {}).map(([id, name]) => ({ id, name }));
       seats.arrange(snapshot.board.projects);
       await paint(snapshot.board.projects);
+      await label(snapshot);
       const h = await history;
       const jobs = snapshot.board.projects.flatMap((p) => p.jobs);
       if (h.record(jobs)) await saveHistory(h);
@@ -74,9 +90,23 @@ export default function activate(orca, { cli = runCli } = {}) {
 
   orca.panels.handle('job.focus', async (input) => {
     const j = await job(input?.id);
-    if (j.terminal) await cli(['terminal', 'switch', '--terminal', j.terminal]);
-    else await cli(['worktree', 'activate', '--worktree', `id:${j.worktreeId}`]);
-    return { ok: true };
+    // CLI 的錯誤是寫給 Agent 看的英文，只留在紀錄裡
+    const open = (args, message) => cli(args).catch((e) => {
+      orca.log(`切換失敗：${e?.message || e}`);
+      throw new Error(message);
+    });
+    if (j.terminal) {
+      await open(['terminal', 'switch', '--terminal', j.terminal], '無法切到這個終端機，請從 Orca 左側欄開啟。');
+      return { ok: true };
+    }
+    if (j.chat && j.bot) {
+      await open(['bot', 'chats', 'open', j.chat, '--bot', j.bot, '--focus'], '無法開啟這個 Bot 的聊天，請從 Orca 左側欄開啟。');
+      return { ok: true };
+    }
+    // 先開啟工作區再選聊天分頁，順序相反會被 Orca 還原成上次的分頁
+    await open(['worktree', 'activate', '--worktree', `id:${j.worktreeId}`], '無法開啟這個工作區，請從 Orca 左側欄開啟。');
+    const picked = !j.chat || await show(j.chat, j.worktreeId).then(() => true, (e) => { orca.log(`切到聊天分頁失敗：${e?.message || e}`); return false; });
+    return { ok: true, message: picked ? '' : '已開啟工作區，但無法切到這個聊天，請在上方分頁選取。' };
   });
 
   orca.panels.handle('job.create', async (input) => {
