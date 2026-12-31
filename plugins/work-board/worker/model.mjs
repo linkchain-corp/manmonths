@@ -16,6 +16,9 @@ export function statusOf(agent) {
   return agent.activity?.unread ? 'unread' : 'idle';
 }
 
+// 新 Bot 自動打招呼時，Orca 把那次的提問記成這段文字，使用者開口後就會換掉。這是 Orca 的內部用字，改掉時只會多列出 Bot，不會少列。
+const GREETING = 'Getting set up';
+
 // 聊天的位址是 orca_session_id:…，不能當成終端機切換
 const CHAT = 'orca_session_id:';
 const addressOf = (address) => (address?.startsWith(CHAT) ? { terminal: '', chat: address.slice(CHAT.length) } : { terminal: address || '', chat: '' });
@@ -53,6 +56,8 @@ export function buildBoard(ps, agentNames = {}) {
       details.set(id, {
         ...addressOf(a.address),
         bot: w.bot || '',
+        local: !w.hostId || w.hostId === 'local',
+        untouched: Boolean(w.bot) && a.prompt === GREETING,
         worktreeId: w.worktreeId
       });
     }

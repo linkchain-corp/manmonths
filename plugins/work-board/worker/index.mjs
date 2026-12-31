@@ -9,9 +9,10 @@ const MAX_TEXT = 8000;
 const CACHE_MS = 1500;
 const HISTORY_KEY = 'history.v1';
 const COLORS_KEY = 'colors.v1';
+const PAUSED_KEY = 'showPaused.v1';
 const ALIVE_MS = 60000;
 const BADGES_MS = 5 * 60000;
-const FOLDERS_MS = 30000;
+const BOTS_MS = 30000;
 
 export default function activate(orca, { cli = runCli, show = showChat, folders = readBotFolders } = {}) {
   let snapshot = null;
@@ -27,17 +28,34 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
   let badges = {};
   let badgesAt = 0;
   let botFolders = new Map();
-  let foldersAt = 0;
+  let pausedBots = new Set();
+  let botsAt = 0;
+  let showPaused = orca.storage.get(PAUSED_KEY).catch(() => null).then((saved) => saved === true);
 
-  /** 標上 Bot 的分類；讀不到時沿用上次的結果，不影響其他功能 */
+  /** 標上 Bot 的分類與是否暫停；讀不到時沿用上次的結果，不影響其他功能 */
   async function label({ board, details }) {
     const bots = board.projects.flatMap((p) => p.jobs).filter((j) => details.get(j.id).bot);
     if (!bots.length) return;
-    if (Date.now() - foldersAt > FOLDERS_MS) {
-      foldersAt = Date.now();
-      botFolders = await folders().catch((e) => { orca.log(`讀取 Bot 分類失敗：${e?.message || e}`); return botFolders; });
+    if (Date.now() - botsAt > BOTS_MS) {
+      botsAt = Date.now();
+      [botFolders, pausedBots] = await Promise.all([
+        folders().catch((e) => { orca.log(`讀取 Bot 分類失敗：${e?.message || e}`); return botFolders; }),
+        cli(['bot', 'list']).then((r) => (r?.bots ? new Set(r.bots.filter((b) => b.paused).map((b) => b.name)) : pausedBots),
+          (e) => { orca.log(`讀取 Bot 暫停狀態失敗：${e?.message || e}`); return pausedBots; })
+      ]);
     }
-    for (const j of bots) j.folder = botFolders.get(details.get(j.id).worktreeId) || '';
+    for (const j of bots) {
+      const d = details.get(j.id);
+      j.folder = botFolders.get(d.worktreeId) || '';
+      // bot list 只列這台電腦的 Bot，其他主機的同名 Bot 不能套用
+      j.paused = d.local && pausedBots.has(d.bot);
+    }
+  }
+
+  /** 從沒對話過的 Bot 不列出，有動靜或招呼語還沒看時例外 */
+  function dropUntouched({ board, details }) {
+    for (const p of board.projects) p.jobs = p.jobs.filter((j) => j.status !== 'idle' || j.held || !details.get(j.id).untouched);
+    board.projects = board.projects.filter((p) => p.jobs.length);
   }
 
   async function paint(projects) {
@@ -68,6 +86,7 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
       const jobs = snapshot.board.projects.flatMap((p) => p.jobs);
       if (h.record(jobs)) await saveHistory(h);
       for (const j of jobs) j.segs = h.of(j.id);
+      dropUntouched(snapshot);
       loadedAt = Date.now();
       return snapshot;
     })().finally(() => { loading = null; });
@@ -86,7 +105,14 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
     return s;
   };
 
-  orca.panels.handle('board.get', async (input) => (await load(input?.force === true)).board);
+  orca.panels.handle('board.get', async (input) => ({ ...(await load(input?.force === true)).board, showPaused: await showPaused }));
+
+  orca.panels.handle('paused.show', async (input) => {
+    const on = input?.on === true;
+    showPaused = Promise.resolve(on);
+    await orca.storage.set(PAUSED_KEY, on).catch((e) => orca.log(`顯示設定無法儲存：${e?.message || e}`));
+    return { ok: true };
+  });
 
   orca.panels.handle('job.focus', async (input) => {
     const j = await job(input?.id);

@@ -12,8 +12,9 @@
   --run-text: #8dbbff;
   --done-text: #7fdcb8;
   --long-text: #f2cf5b;
+  --paused-text: #e8a33d;
 }
-:root.light { color-scheme: light; --run: #2f74d8; --wait-text: #a93c14; --run-text: #1a57b0; --done-text: #17694c; --long-text: #7a5b00; }
+:root.light { color-scheme: light; --run: #2f74d8; --wait-text: #a93c14; --run-text: #1a57b0; --done-text: #17694c; --long-text: #7a5b00; --paused-text: #8a5200; }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
 body { margin: 0; padding: 0 clamp(8px, 1.2vw, 20px) 28px; background: var(--bg); color: var(--fg); font: 14px/1.45 var(--orca-font-sans, "Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", sans-serif); }
@@ -26,7 +27,11 @@ h1, h2, h3, p { margin: 0; }
 header { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 24px; padding: 22px 16px 14px; }
 #lead { flex: 1 1 320px; }
 h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
-#summary { margin-top: 6px; font-size: 15px; color: var(--muted); }
+#sub { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 16px; }
+#summary { font-size: 15px; color: var(--muted); }
+#paused { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+#paused:hover { color: var(--fg); }
+#paused input { width: 15px; height: 15px; margin: 0; accent-color: var(--run); }
 #sorts { display: flex; flex-wrap: wrap; gap: 4px; }
 #sorts button { min-height: 38px; padding: 0 14px; border-radius: 19px; font-weight: 500; white-space: nowrap; }
 #sorts button:not([aria-pressed=true]):hover { background: var(--card-bg); }
@@ -34,10 +39,10 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
 #notice { margin: 0 0 8px; padding: 10px 16px; border-radius: 10px; background: var(--card-bg); }
 
 /* 時間刻度與每條時間軸共用同一組欄寬 */
-.line { display: grid; grid-template-columns: 190px minmax(240px, 30%) minmax(0, 1fr); column-gap: 18px; align-items: center; }
-#axis { padding: 0 16px; margin-left: 256px; font-size: 13px; color: var(--muted); position: relative; }
+.line { display: grid; grid-template-columns: minmax(220px, 24%) minmax(260px, 34%) minmax(0, 1fr); column-gap: 18px; align-items: center; }
+#axis { padding: 0 16px 0 50px; font-size: 13px; color: var(--muted); }
 #now-title { grid-column: 2; }
-#ranges { position: absolute; left: -250px; display: flex; }
+#ranges { margin-left: -34px; display: flex; }
 #ranges button { min-height: 38px; padding: 0 10px; font-size: 13px; }
 #ranges [aria-pressed=true] { color: var(--fg); font-weight: 700; }
 #ticks { grid-column: 3; position: relative; height: 38px; line-height: 38px; }
@@ -47,35 +52,38 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
 
 #active { display: flex; flex-direction: column; gap: 6px; }
 .project { --pbg: color-mix(in srgb, var(--fg) 5%, var(--bg)); --sub: var(--muted); --rail: var(--line); --seg-r: var(--run); --seg-w: var(--wait);
-  display: grid; grid-template-columns: 240px minmax(0, 1fr); column-gap: 16px; padding: 8px 16px; border-radius: 12px; background: var(--pbg); }
+  padding: 6px 16px 8px; border-radius: 12px; background: var(--pbg); }
 .project.unread { --pbg: color-mix(in srgb, var(--fg) 11%, var(--bg)); }
-.project.wait { --pbg: var(--wait); --sub: #4a2010; --rail: #c95a37; --seg-r: #7c3018; --seg-w: #1d0d07; --ring: #1d0d07; color: #1d0d07; padding-block: 14px; }
+.project.wait { --pbg: var(--wait); --sub: #4a2010; --rail: #c95a37; --seg-r: #7c3018; --seg-w: #1d0d07; --ring: #1d0d07; color: #1d0d07; padding-block: 10px; }
 .project h2 { font-size: 18px; font-weight: 700; line-height: 1.22; overflow-wrap: anywhere; }
 .project.wait h2 { font-size: 25px; }
-.head { padding-top: 6px; display: flex; align-items: flex-start; gap: 10px; }
-.badge { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; }
+.head { padding: 2px 0; display: flex; align-items: center; gap: 10px; }
+.head + div { margin-left: 34px; }
+.badge { flex: none; width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; line-height: 1; }
 .glyph { width: 14px; height: 14px; margin-right: 6px; vertical-align: -2px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .glyph.brand { width: 15px; height: 15px; stroke: none; fill: var(--brand, var(--fg)); vertical-align: -3px; }
 .project.wait .glyph.brand { fill: currentColor; }
-.head > div { flex: 1; }
-.branch { margin-top: 2px; font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
-.new { flex: none; width: 32px; height: 32px; margin-top: -4px; padding: 0; border-radius: 8px; font-size: 16px; color: var(--sub); }
+.head > div { flex: 0 1 auto; display: flex; align-items: baseline; gap: 10px; }
+.branch { font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
+.new { flex: none; width: 32px; height: 28px; padding: 0; border-radius: 8px; font-size: 16px; color: var(--sub); }
 .new:hover, .agent:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
 
-.agent { width: 100%; min-height: 50px; padding: 3px 0; border-radius: 8px; text-align: left; }
+.agent { width: 100%; min-height: 46px; padding: 3px 0; border-radius: 8px; text-align: left; }
 /* 間隔線獨立畫在工作之間，不影響滑過時的圓角底色 */
 .agent { position: relative; }
 .agent + .agent { margin-top: 5px; }
 .agent + .agent::before { content: ''; position: absolute; top: -3px; left: 0; right: 0; height: 1px; background: color-mix(in srgb, currentColor 14%, transparent); }
 .wait .agent { min-height: 58px; }
 .tag { display: inline-block; flex: none; max-width: 100%; padding: 1px 8px; border-radius: 9px; background: color-mix(in srgb, currentColor 14%, transparent); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.who { padding-left: 8px; }
+.who:has(.tag) { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; }
+.who .tag + small { flex: 1 0 100%; }
 .who b, .who small, .now small, .act { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .who small { font-size: 13px; color: var(--sub); }
 .now { padding-right: 8px; }
 .now small { font-size: 13px; color: var(--sub); }
 .now small b { margin-right: 8px; }
 .s-wait { color: var(--wait-text); } .s-run { color: var(--run-text); } .s-unread { color: var(--done-text); }
+.s-paused { color: var(--paused-text); }
 .project:not(.wait) .is-idle :is(.who b, .act) { color: var(--muted); font-weight: 500; }
 .project.wait .now b { color: inherit; }
 .project.wait .is-wait .act { font-size: 16px; font-weight: 700; }
@@ -119,24 +127,25 @@ h1 { font-size: 38px; font-weight: 900; line-height: 1.12; }
   header { padding: 14px 8px 8px; }
   h1 { font-size: 26px; }
   #sorts button { min-height: 34px; padding: 0 11px; }
-  #axis { margin: 0; padding: 0 8px; display: block; }
+  #axis { padding: 0 8px; display: block; }
   #now-title { display: none; }
-  #ranges { position: static; }
+  #ranges { margin-left: 0; }
   #ticks { height: 24px; line-height: 24px; margin: 0 16px; }
   #active { gap: 4px; }
-  .project { display: block; padding: 4px 6px; border-radius: 9px; }
+  .project { padding: 4px 6px; border-radius: 9px; }
   .project.wait { padding-block: 7px; }
   .project h2 { font-size: 15px; }
   .project.wait h2 { font-size: 19px; }
   .head { padding: 0 0 0 6px; align-items: center; gap: 8px; }
   .badge { width: 22px; height: 22px; border-radius: 6px; font-size: 11px; }
   .agent.line, .wait .agent.line { margin-left: 30px; width: calc(100% - 30px); }
-  .head > div { display: flex; align-items: baseline; gap: 8px; }
+  .head + div { margin-left: 0; }
+  .head > div { flex: 1; gap: 8px; }
   .head h2 { flex: 0 1 auto; }
-  .branch { flex: 1 1 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .new { width: 28px; height: 26px; margin: 0; }
+  .branch { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .new { width: 28px; height: 26px; }
   .agent.line, .wait .agent.line { grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; min-height: 0; padding: 7px 6px; }
-  .who { padding: 0; display: flex; align-items: baseline; gap: 7px; }
+  .who, .who:has(.tag) { display: flex; align-items: baseline; gap: 7px; }
   .who b { flex: none; max-width: 50%; }
   .who b:last-child { max-width: 100%; }
   /* 有分類時名稱優先，放不下就把分類換到下一行 */

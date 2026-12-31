@@ -4,7 +4,7 @@
   "id": "work-board",
   "publisher": "linkchain-corp",
   "name": "工作總覽",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "以專案視角看所有 Agent 的進度：越需要你的專案越大塊，每個 Agent 一條時間軸，點一下就切到那個工作，也可以直接開新工作。",
   "icon": "assets/icon.png",
   "cover": {
@@ -16,6 +16,11 @@
       "path": "assets/screenshots/01-overview.png",
       "alt": "工作總覽側欄：等你回覆的專案以橘色大塊排在最上面，每個 Agent 有一條時間軸，沒有動靜的專案收在最下面",
       "caption": "專案進度：等你回覆的排最前面，每個 Agent 一條時間軸（示範資料）"
+    },
+    {
+      "path": "assets/screenshots/02-wide.png",
+      "alt": "工作總覽寬螢幕：專案名稱在工作清單上方，已暫停的 Bot 以琥珀橘標示",
+      "caption": "寬螢幕：工作、進度與時間軸用滿整個寬度，可勾選顯示已暫停的 Bot（示範資料）"
     }
   ],
   "author": { "name": "人月", "url": "https://github.com/fuevaco" },
