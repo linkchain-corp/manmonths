@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import activate from '../worker/index.mjs';
+import { readBotFolders, showChat } from '../worker/orca-chat.mjs';
 import { PALETTE, assignColors, colorOf } from '../worker/colors.mjs';
 import { createHistory } from '../worker/history.mjs';
 import { buildBoard, statusOf } from '../worker/model.mjs';
@@ -64,16 +69,17 @@ test('時間軸：重新啟動後，還在跑的接回去，已停的不算關�
   assert.deepEqual(h.of('dead'), [[T, T + 100, 'r']]);
 });
 
-function start(worktrees) {
+function start(worktrees, { fail = () => false, show, folders = async () => new Map() } = {}) {
   const handlers = {};
   const calls = [];
   const cli = async (args) => {
     calls.push(args);
+    if (fail(args)) throw new Error('is a chat session, not a terminal');
     if (args[1] === 'installed') return { agents: [{ id: 'claude', name: 'Claude' }] };
     if (args[1] === 'ps') return { worktrees };
     return {};
   };
-  activate({ panels: { handle: (n, f) => { handlers[n] = f; }, post() {} }, events: { on() {} }, host: {}, log() {}, storage: { get: async () => null, set: async () => {} } }, { cli });
+  activate({ panels: { handle: (n, f) => { handlers[n] = f; }, post() {} }, events: { on() {} }, host: {}, log() {}, storage: { get: async () => null, set: async () => {} } }, { cli, show: show ?? (async (...a) => { calls.push(['show', ...a]); }), folders });
   return { handlers, calls, sent: () => calls.filter((c) => c[1] === 'launch') };
 }
 
@@ -84,6 +90,91 @@ test('點工作會切到它的終端機；沒有終端機時開啟工作區', as
   await handlers['job.focus']({ id: 'chat' });
   assert.deepEqual(calls.at(-1), ['worktree', 'activate', '--worktree', 'id:a::main']);
   await assert.rejects(handlers['job.focus']({ id: 'gone' }), /已經關閉/);
+});
+
+const chat = (id) => agent(id, { address: `orca_session_id:${id}` });
+
+test('點 Git 專案的聊天：先開啟工作區再選分頁，不當成終端機', async () => {
+  const { handlers, calls } = start([tree('a', 'main', [chat('c')])]);
+  assert.deepEqual(await handlers['job.focus']({ id: 'c' }), { ok: true, message: '' });
+  assert.deepEqual(calls.slice(-2), [['worktree', 'activate', '--worktree', 'id:a::main'], ['show', 'c', 'a::main']]);
+});
+
+test('選不到聊天分頁時仍開啟工作區並提示', async () => {
+  const { handlers, calls } = start([tree('a', 'main', [chat('c')])], { show: async () => { throw new Error('gone'); } });
+  assert.match((await handlers['job.focus']({ id: 'c' })).message, /已開啟工作區/);
+  assert.equal(calls.at(-1)[1], 'activate');
+});
+
+test('點 Bot 的聊天使用公開指令', async () => {
+  const { handlers, calls } = start([tree('a', '', [chat('c')], { bot: '小幫手' })]);
+  await handlers['job.focus']({ id: 'c' });
+  assert.deepEqual(calls.at(-1), ['bot', 'chats', 'open', 'c', '--bot', '小幫手', '--focus']);
+  assert.ok(!calls.some((c) => c[0] === 'show'));
+});
+
+test('Bot 標上分類，讀不到時不影響總覽', async () => {
+  const trees = [tree('a', 'main', [agent('t')]), tree('b', '', [chat('c')], { bot: '小幫手', worktreeId: 'folder:w1' }), tree('b', '', [chat('d')], { bot: '另一個', worktreeId: 'folder:w2' })];
+  const find = async (o) => Object.fromEntries((await start(trees, o).handlers['board.get']()).projects.flatMap((p) => p.jobs).map((j) => [j.id, j.folder]));
+  assert.deepEqual(await find({ folders: async () => new Map([['folder:w1', '管理類']]) }), { t: undefined, c: '管理類', d: '' });
+  assert.deepEqual(await find({ folders: async () => { throw new Error('gone'); } }), { t: undefined, c: '', d: '' });
+});
+
+test('切換失敗時顯示中文提示，不帶出 CLI 的英文', async () => {
+  const { handlers } = start([tree('a', 'main', [agent('t'), chat('g')]), tree('b', '', [chat('c')], { bot: '小幫手' })],
+    { fail: (a) => ['switch', 'activate', 'chats'].includes(a[1]) });
+  for (const id of ['t', 'g', 'c']) {
+    await assert.rejects(handlers['job.focus']({ id }), (e) => /^無法/.test(e.message) && !/session/.test(e.message));
+  }
+});
+
+test('切到聊天分頁：已有分頁、分頁已關閉、拒絕、逾時與讀不到連線資訊', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'work-board-'));
+  const win = process.platform === 'win32';
+  const endpoint = win ? `\\\\.\\pipe\\work-board-${process.pid}` : join(dir, 's');
+  const file = join(dir, 'orca-runtime.json');
+  await writeFile(file, JSON.stringify({ authToken: 'k', transports: [{ kind: 'websocket', endpoint: 'x' }, { kind: win ? 'named-pipe' : 'unix', endpoint }] }));
+  let tabs, answers, got;
+  const server = createServer((s) => s.on('data', (d) => {
+    const q = JSON.parse(d);
+    got.push(q);
+    const a = answers[q.method]?.(q.params);
+    if (a) s.write(`${JSON.stringify({ id: 'other', ok: true })}\n${JSON.stringify({ id: q.id, ...a })}\n`);
+  }));
+  const reset = (over = {}) => {
+    got = [];
+    tabs = [{ id: 'file' }, { id: 'tab-c', sessionId: 'c' }];
+    answers = { 'session.tabs.list': () => ({ ok: true, result: { tabs } }), 'session.tabs.activate': () => ({ ok: true, result: {} }), ...over };
+  };
+  await new Promise((r) => server.listen(endpoint, r));
+  t.after(async () => { server.close(); await rm(dir, { recursive: true, force: true }); });
+  const go = (o) => showChat('c', 'a::main', { file, ...o });
+
+  reset();
+  await go();
+  assert.deepEqual(got.map((q) => q.method), ['session.tabs.list', 'session.tabs.activate']);
+  assert.deepEqual(got[1].params, { worktree: 'id:a::main', tabId: 'tab-c', navigation: 'host' });
+  assert.equal(got[1].authToken, 'k');
+
+  reset({ 'agentSession.reveal': () => { tabs = [{ id: 'new', sessionId: 'c2' }]; return { ok: true, result: { ok: true, sessionId: 'c2' } }; } });
+  tabs = [];
+  await go();
+  assert.equal(got.at(-1).params.tabId, 'new');
+
+  reset({ 'agentSession.reveal': () => ({ ok: true, result: { ok: false, refusal: { message: 'gone' } } }) });
+  tabs = [];
+  await assert.rejects(go(), /gone/);
+  reset({ 'session.tabs.activate': () => ({ ok: false, error: { message: 'unknown method' } }) });
+  await assert.rejects(go(), /unknown method/);
+  reset({ 'bots.list': () => ({ ok: true, result: { bots: [{ id: '1', hostId: 'local', folderWorkspaceId: 'w1' }, { id: '2', folderWorkspaceId: 'w2' }, { id: '3', folderWorkspaceId: 'w3' }],
+    botSidebarFolders: { folders: [{ name: '管理類', keys: ['local/1', 'local/2'] }, { name: '別台', keys: ['other/3'] }] } } }) });
+  assert.deepEqual([...await readBotFolders({ file })], [['folder:w1', '管理類'], ['folder:w2', '管理類']]);
+  reset({ 'bots.list': () => ({ ok: true, result: { bots: [] } }) });
+  assert.equal((await readBotFolders({ file })).size, 0);
+
+  reset({ 'session.tabs.list': () => null });
+  await assert.rejects(go({ timeout: 50 }), /沒有在時間內/);
+  await assert.rejects(go({ file: join(dir, 'none') }), /連線資訊/);
 });
 
 test('開新工作只接受總覽上的專案、分支與 Agent', async () => {

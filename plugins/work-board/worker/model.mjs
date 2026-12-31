@@ -16,6 +16,10 @@ export function statusOf(agent) {
   return agent.activity?.unread ? 'unread' : 'idle';
 }
 
+// 聊天的位址是 orca_session_id:…，不能當成終端機切換
+const CHAT = 'orca_session_id:';
+const addressOf = (address) => (address?.startsWith(CHAT) ? { terminal: '', chat: address.slice(CHAT.length) } : { terminal: address || '', chat: '' });
+
 const branchOf = (w) => String(w.branch || '').replace(/^refs\/heads\//, '') || w.displayName || '';
 const rank = (s) => STATUS_ORDER.indexOf(s);
 
@@ -47,7 +51,8 @@ export function buildBoard(ps, agentNames = {}) {
       };
       project.jobs.push(job);
       details.set(id, {
-        terminal: a.address || '',
+        ...addressOf(a.address),
+        bot: w.bot || '',
         worktreeId: w.worktreeId
       });
     }
