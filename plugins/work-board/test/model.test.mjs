@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import activate from '../worker/index.mjs';
 import { readBotFolders, showChat } from '../worker/orca-chat.mjs';
+import { resolveCli } from '../worker/orca-cli.mjs';
 import { PALETTE, assignColors, colorOf } from '../worker/colors.mjs';
 import { createHistory } from '../worker/history.mjs';
 import { buildBoard, statusOf } from '../worker/model.mjs';
@@ -256,4 +257,19 @@ test('同專案執行中的 Agent 不因新一輪開始而互換', () => {
   assert.deepEqual(order(1, 2), ['x', 'y']);
   assert.deepEqual(order(50, 2), ['x', 'y']);
   assert.deepEqual(order(50, 90), ['x', 'y']);
+});
+
+test('找 Orca CLI：Windows 只接受 .exe，Linux 與 macOS 沒有副檔名', () => {
+  const find = (platform, env, ...files) => resolveCli(env, (p) => files.includes(p), '/app/orca', platform);
+  assert.equal(find('win32', { ORCA_CLI_COMMAND: 'C:/o/orca.exe' }, 'C:/o/orca.exe'), 'C:/o/orca.exe');
+  assert.equal(find('win32', { ORCA_CLI_COMMAND: 'C:/o/orca.cmd' }, 'C:/o/orca.cmd'), null);
+  const shim = '/home/u/.config/orca/linux-orca-cli-shim/orca';
+  const bundled = join('/app/resources', 'bin', 'orca-ide');
+  const local = join('/home/u', '.local', 'bin', 'orca-ide');
+  const env = { ORCA_CLI_COMMAND: shim, ORCA_APP_RESOURCES_PATH: '/app/resources', HOME: '/home/u' };
+  assert.equal(find('linux', env, shim, bundled, local), shim);
+  assert.equal(find('linux', env, bundled, local), bundled);
+  assert.equal(find('linux', env, local), local);
+  assert.equal(find('linux', { ORCA_CLI_COMMAND: 'orca' }, 'orca'), null, '不接受相對路徑');
+  assert.equal(find('darwin', env, join('/app/resources', 'bin', 'orca')), join('/app/resources', 'bin', 'orca'));
 });
