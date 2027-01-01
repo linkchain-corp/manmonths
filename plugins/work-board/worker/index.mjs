@@ -13,6 +13,7 @@ const PAUSED_KEY = 'showPaused.v1';
 const ALIVE_MS = 60000;
 const BADGES_MS = 5 * 60000;
 const BOTS_MS = 30000;
+const CHATS_TIMEOUT_MS = 5000;
 
 export default function activate(orca, { cli = runCli, show = showChat, folders = readBotFolders } = {}) {
   let snapshot = null;
@@ -30,6 +31,7 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
   let botFolders = new Map();
   let pausedBots = new Set();
   let botsAt = 0;
+  let chatChecks = new Map();
   let showPaused = orca.storage.get(PAUSED_KEY).catch(() => null).then((saved) => saved === true);
 
   /** 標上 Bot 的分類與是否暫停；讀不到時沿用上次的結果，不影響其他功能 */
@@ -52,9 +54,41 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
     }
   }
 
-  /** 從沒對話過的 Bot 不列出，有動靜或招呼語還沒看時例外 */
-  function dropUntouched({ board, details }) {
-    for (const p of board.projects) p.jobs = p.jobs.filter((j) => j.status !== 'idle' || j.held || !details.get(j.id).untouched);
+  /**
+   * 找出對話已清除的 Bot 聊天：最後提問與最後回覆都是空的。
+   * 只查停下來又沒有回覆的聊天，有新動靜才重查；讀不到時照常列出，過一會再試。
+   */
+  async function findCleared({ board, details }) {
+    const now = Date.now();
+    const checks = new Map();
+    const pending = new Map();
+    for (const j of board.projects.flatMap((p) => p.jobs)) {
+      const d = details.get(j.id);
+      if (j.status !== 'idle' || !d.local || !d.chat || !d.noReply || d.untouched) continue;
+      const old = chatChecks.get(j.id);
+      if (old?.updatedAt === d.updatedAt && (!old.failed || now - old.at < BOTS_MS)) { checks.set(j.id, old); continue; }
+      const check = { updatedAt: d.updatedAt, at: now, failed: true, cleared: false };
+      checks.set(j.id, check);
+      pending.set(d.bot, [...(pending.get(d.bot) ?? []), { chat: d.chat, check }]);
+    }
+    chatChecks = checks;
+    await Promise.all([...pending].map(async ([bot, items]) => {
+      try {
+        const { chats } = await cli(['bot', 'chats', '--bot', bot], CHATS_TIMEOUT_MS);
+        for (const { chat, check } of items) {
+          const c = chats.find((x) => x.id === chat);
+          if (!c) continue;
+          check.failed = false;
+          check.cleared = c.lastAsked === null && c.lastSaid === null;
+        }
+      } catch (e) { orca.log(`讀取 Bot 聊天失敗：${e?.message || e}`); }
+    }));
+  }
+
+  /** 從沒對話過、對話已清除的 Bot 不列出，有動靜或還沒看時例外 */
+  function dropEmpty({ board, details }) {
+    const empty = (j) => chatChecks.get(j.id)?.cleared || (details.get(j.id).untouched && !j.held);
+    for (const p of board.projects) p.jobs = p.jobs.filter((j) => j.status !== 'idle' || !empty(j));
     board.projects = board.projects.filter((p) => p.jobs.length);
   }
 
@@ -81,12 +115,12 @@ export default function activate(orca, { cli = runCli, show = showChat, folders 
       snapshot.board.installed = Object.entries(names ?? {}).map(([id, name]) => ({ id, name }));
       seats.arrange(snapshot.board.projects);
       await paint(snapshot.board.projects);
-      await label(snapshot);
+      await Promise.all([label(snapshot), findCleared(snapshot)]);
       const h = await history;
       const jobs = snapshot.board.projects.flatMap((p) => p.jobs);
       if (h.record(jobs)) await saveHistory(h);
       for (const j of jobs) j.segs = h.of(j.id);
-      dropUntouched(snapshot);
+      dropEmpty(snapshot);
       loadedAt = Date.now();
       return snapshot;
     })().finally(() => { loading = null; });

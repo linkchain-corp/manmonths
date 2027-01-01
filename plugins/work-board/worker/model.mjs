@@ -58,6 +58,9 @@ export function buildBoard(ps, agentNames = {}) {
         bot: w.bot || '',
         local: !w.hostId || w.hostId === 'local',
         untouched: Boolean(w.bot) && a.prompt === GREETING,
+        // 對話清除後回覆會變空，提問卻還留著；是否真的清除要再查聊天清單
+        noReply: Boolean(w.bot) && !a.lastAssistantMessage,
+        updatedAt: Number(a.updatedAt) || 0,
         worktreeId: w.worktreeId
       });
     }
